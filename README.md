@@ -1,43 +1,46 @@
+<div align="center">
+
+<img src="site/public/logo.svg" width="96" height="96" alt="">
+
 # Podscope
 
-A desktop app for browsing and operating Kubernetes clusters, written in Rust
-with [Dioxus](https://dioxuslabs.com) and [kube-rs](https://kube.rs).
+**A desktop app for Kubernetes on Windows.**<br>
+See what is wrong in a cluster, find out why, and fix it in the same window.
 
-**[Website](https://woozchucky.github.io/Podscope/)** ·
-[Install](https://woozchucky.github.io/Podscope/install) ·
-[Features](https://woozchucky.github.io/Podscope/features)
+[![CI](https://github.com/WoozChucky/Podscope/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/WoozChucky/Podscope/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/WoozChucky/Podscope?label=release&color=0b6f66)](https://github.com/WoozChucky/Podscope/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/WoozChucky/Podscope/total?label=downloads&color=0b6f66)](https://github.com/WoozChucky/Podscope/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-0b6f66)](LICENSE)
 
-> **Status:** early, pre-1.0. Windows is the only supported platform today.
-> Settings and saved data may change between versions.
+[Download](#download) · [Features](#features) · [Ask AI](#ask-ai) · [Build it](#build-from-source) · [Contributing](CONTRIBUTING.md) · [Website](https://woozchucky.github.io/Podscope/)
 
 ![A tour: from a warning on the Overview to the events, state and YAML of the pod, then the actions of a Deployment and the details of a Helm release](docs/images/tour.gif)
 
+</div>
+
 ## Download
 
-**[Download Podscope for Windows](https://github.com/WoozChucky/Podscope/releases/latest/download/Podscope-Setup.msi)**
-(64-bit) or see [all releases](https://github.com/WoozChucky/Podscope/releases).
+**[Download the installer](https://github.com/WoozChucky/Podscope/releases/latest/download/Podscope-Setup.msi)** for 64-bit
+Windows 10 and 11, or see [all releases](https://github.com/WoozChucky/Podscope/releases).
 
 - It installs for your user only and needs no administrator rights.
-- The installer is not code-signed yet. If Windows shows "Windows protected your
-  PC", choose **More info**, then **Run anyway**. To check first that the file was
-  built from this repository, use the [GitHub CLI](https://cli.github.com):
+- It finds the clusters in your kubeconfig by itself.
+- When there is a newer version, Podscope tells you and installs it if you say so.
+- It is early: settings and saved data may change before 1.0.
 
-  ```powershell
-  gh attestation verify Podscope-Setup.msi --repo WoozChucky/Podscope
-  ```
+**"Windows protected your PC"?** The installer is not code-signed yet. Choose **More
+info**, then **Run anyway**. To check first that the file was built from this
+repository, use the [GitHub CLI](https://cli.github.com):
 
-- Podscope looks for a newer version when it starts, and installs it only if you
-  say so. You can leave out a day or a version, or turn this off: click the version
-  at the bottom right. Your settings are kept.
-- To remove it, use **Settings > Apps > Installed apps** in Windows. Your settings
-  stay in `%APPDATA%\podscope`.
+```powershell
+gh attestation verify Podscope-Setup.msi --repo WoozChucky/Podscope
+```
 
-You need Windows 11, or Windows 10 with the
-[WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/), and a
-kubeconfig for at least one cluster. These are optional:
-
-- the `helm` CLI on `PATH`, to change Helm releases
-- metrics-server or Prometheus in the cluster, for usage and cost data
+Windows 10 may need the
+[WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/). To change
+Helm releases you need the `helm` command on your `PATH`; usage and cost need
+metrics-server or Prometheus in the cluster. The [install page](https://woozchucky.github.io/Podscope/install)
+has more, including how to turn off the update check and how to uninstall.
 
 ## Screenshots
 
@@ -69,8 +72,9 @@ app.
 
 ## Build from source
 
-Install a current stable [Rust toolchain](https://rustup.rs) with the MSVC build
-tools, then:
+Podscope is written in Rust with [Dioxus](https://dioxuslabs.com) and
+[kube-rs](https://kube.rs). Install a current stable
+[Rust toolchain](https://rustup.rs) with the MSVC build tools, then:
 
 ```powershell
 cargo run --release
@@ -118,21 +122,6 @@ Point an MCP client at the executable with the `mcp-server` argument:
 ```
 
 It uses the kubeconfig available to the client process.
-
-## Repository layout
-
-| Path | Contents |
-|---|---|
-| `src/` | Desktop app and UI |
-| `crates/podscope-kube` | Connections, discovery and resource operations |
-| `crates/podscope-observability` | Metrics, Prometheus queries and cost |
-| `crates/podscope-integrations` | Helm, Flux and External Secrets Operator |
-| `crates/podscope-ai` | AI provider clients and prompts |
-| `crates/podscope-tools` | Read-only cluster tools and the MCP server |
-| `crates/podscope-settings` | Saved settings |
-| `crates/podscope-plugin-*`, `crates/podscope-marketplace` | Experimental plugin work |
-| `installer/` | WiX project for the MSI |
-| `site/` | The website |
 
 ## Contributing
 

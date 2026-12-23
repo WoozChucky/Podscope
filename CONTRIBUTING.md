@@ -40,6 +40,21 @@ cargo test --workspace --locked
 - Keep kubeconfigs, tokens, internal hostnames and cluster names out of commits,
   screenshots and test data.
 
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `src/` | Desktop app and UI |
+| `crates/podscope-kube` | Connections, discovery and resource operations |
+| `crates/podscope-observability` | Metrics, Prometheus queries and cost |
+| `crates/podscope-integrations` | Helm, Flux and External Secrets Operator |
+| `crates/podscope-ai` | AI provider clients and prompts |
+| `crates/podscope-tools` | Read-only cluster tools and the MCP server |
+| `crates/podscope-settings` | Saved settings |
+| `crates/podscope-plugin-*`, `crates/podscope-marketplace` | Experimental plugin work |
+| `installer/` | WiX project for the MSI |
+| `site/` | The website |
+
 ## Releasing
 
 For maintainers. The version is in one place, `Cargo.toml`.
