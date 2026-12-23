@@ -1,0 +1,14 @@
+<Project Sdk="WixToolset.Sdk/6.0.2">
+  <PropertyGroup>
+    <OutputName>Podscope-Setup</OutputName>
+    <!-- Match the x64 podscope.exe (PE machine 0x8664). Without this the
+         package defaults to x86 and Windows Installer registers the
+         Add/Remove Programs entry under HKLM\WOW6432Node instead of the
+         per-user HKCU hive. -->
+    <Platform>x64</Platform>
+    <!-- The version of the app, from the workspace in Cargo.toml. -->
+    <CargoToml>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)\..\..\Cargo.toml'))</CargoToml>
+    <AppVersion>$([System.Text.RegularExpressions.Regex]::Match($(CargoToml), '(?m)^version = "([0-9.]+)"').Result('%241'))</AppVersion>
+    <DefineConstants>$(DefineConstants);AppVersion=$(AppVersion)</DefineConstants>
+  </PropertyGroup>
+</Project>

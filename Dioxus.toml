@@ -1,0 +1,5 @@
+[application]
+name = "podscope"
+
+[application.bundle]
+identifier = "dev.podscope.app"

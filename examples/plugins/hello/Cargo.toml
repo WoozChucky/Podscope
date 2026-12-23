@@ -1,0 +1,13 @@
+[package]
+name = "podscope-example-hello-plugin"
+version = "0.1.0"
+edition = "2021"
+description = "Example declarative Podscope plugin with no host permissions"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+podscope-plugin-sdk = { path = "../../../crates/podscope-plugin-sdk" }

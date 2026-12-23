@@ -1,0 +1,6 @@
+// Experimental contract; not stable or enabled in the desktop.
+package podscope:plugin@0.1.0;
+
+world plugin {
+    export render: func() -> string;
+}

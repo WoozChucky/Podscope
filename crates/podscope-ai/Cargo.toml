@@ -1,0 +1,15 @@
+[package]
+name = "podscope-ai"
+version = "0.1.0"
+edition = "2021"
+description = "Podscope AI provider clients, prompts, and confirmed CLI integration"
+license = "MIT"
+publish = false
+
+[dependencies]
+podscope-settings = { path = "../podscope-settings" }
+anyhow = "1"
+futures = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls-no-provider"] }
+serde_json = "1"
+tokio = { version = "1", features = ["time"] }

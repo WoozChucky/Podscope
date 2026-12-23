@@ -1,0 +1,45 @@
+/* The colors of the app's own themes, see assets/main.css. */
+:root {
+  --vp-font-family-base: 'Archivo Variable', 'Segoe UI', system-ui, sans-serif;
+  --vp-font-family-mono: 'Cascadia Code', Consolas, ui-monospace, monospace;
+
+  --vp-c-brand-1: #0b6f66;
+  --vp-c-brand-2: #095a53;
+  --vp-c-brand-3: #0b6f66;
+  --vp-c-brand-soft: #0b6f661f;
+
+  --vp-c-bg: #ffffff;
+  --vp-c-bg-alt: #eef2f6;
+  --vp-c-bg-soft: #f4f7fa;
+  --vp-c-text-1: #121a24;
+  --vp-c-text-2: #4f5d70;
+  --vp-c-text-3: #586679;
+  --vp-c-divider: #c9d3de;
+  --vp-c-gutter: #dde4ec;
+  --alarm: #b3261e;
+}
+
+.dark {
+  --vp-c-brand-1: #4cc2b4;
+  --vp-c-brand-2: #6fd3c7;
+  --vp-c-brand-3: #4cc2b4;
+  --vp-c-brand-soft: #4cc2b424;
+
+  --vp-c-bg: #12161c;
+  --vp-c-bg-alt: #0d1015;
+  --vp-c-bg-soft: #1a2029;
+  --vp-c-bg-elv: #1a2029;
+  --vp-c-text-1: #f2f5f9;
+  --vp-c-text-2: #9aa6b5;
+  --vp-c-text-3: #98a5b6;
+  --vp-c-divider: #2a3340;
+  --vp-c-gutter: #0d1015;
+  --alarm: #f47c7c;
+}
+
+.vp-doc h1,
+.vp-doc h2,
+.vp-doc h3 {
+  font-stretch: 112%;
+  letter-spacing: -0.01em;
+}

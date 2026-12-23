@@ -1,0 +1,47 @@
+[package]
+name = "podscope-plugin-worker"
+version = "0.1.0"
+edition = "2021"
+description = "Experimental isolated WebAssembly component worker for Podscope plugins"
+license = "MIT"
+publish = false
+
+[features]
+test-fixtures = []
+
+[[bin]]
+name = "podscope-test-hanging-worker"
+path = "tests/fixtures/hanging_worker.rs"
+required-features = ["test-fixtures"]
+test = false
+
+[[bin]]
+name = "podscope-test-oversized-worker"
+path = "tests/fixtures/oversized_worker.rs"
+required-features = ["test-fixtures"]
+test = false
+
+[[bin]]
+name = "podscope-test-crashing-worker"
+path = "tests/fixtures/crashing_worker.rs"
+required-features = ["test-fixtures"]
+test = false
+
+[[bin]]
+name = "podscope-test-environment-worker"
+path = "tests/fixtures/environment_worker.rs"
+required-features = ["test-fixtures"]
+test = false
+
+[dependencies]
+podscope-plugin-api = { path = "../podscope-plugin-api" }
+anyhow = "1"
+serde_json = "1"
+# Keep patched; consult the RustSec database before updating or distributing.
+wasmtime = { version = "52.0.0", default-features = false, features = ["anyhow", "component-model", "cranelift", "runtime", "std"] }
+
+[dev-dependencies]
+podscope-plugin-host = { path = "../podscope-plugin-host" }
+semver = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+wat = "1"

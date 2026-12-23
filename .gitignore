@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+
+# WiX installer build output (MSI + intermediate objects)
+installer/wix/bin/
+installer/wix/obj/
+
+# The website (site/)
+/site/node_modules/
+/site/.vitepress/dist/
+/site/.vitepress/cache/

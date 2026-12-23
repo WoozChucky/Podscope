@@ -1,0 +1,16 @@
+[package]
+name = "podscope-plugin-sdk"
+version = "0.1.0"
+edition = "2021"
+description = "Experimental Rust SDK for Podscope declarative WebAssembly plugins"
+license = "MIT"
+publish = false
+
+[dependencies]
+podscope-plugin-api = { path = "../podscope-plugin-api" }
+serde_json = "1"
+wit-bindgen = "0.64.1"
+
+[dev-dependencies]
+anyhow = "1"
+wit-component = "0.264.0"

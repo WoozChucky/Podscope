@@ -1,0 +1,46 @@
+# Builds the installer for a version tag and attaches it to a draft release.
+# Nothing is public until someone publishes the draft.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    name: Installer
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag is the version in Cargo.toml
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages.Where({ $_.name -eq 'podscope' }).version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "The tag is $env:GITHUB_REF_NAME, but Cargo.toml says $version."
+          }
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable test --workspace --locked
+      - run: cargo +stable build --release --locked -p podscope
+      - run: dotnet build installer/wix/Podscope.wixproj -c Release
+      - name: Collect the files
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item installer/wix/bin/x64/Release/Podscope-Setup.msi dist
+          $hash = (Get-FileHash dist/Podscope-Setup.msi -Algorithm SHA256).Hash.ToLower()
+          "$hash  Podscope-Setup.msi" | Set-Content dist/Podscope-Setup.msi.sha256
+      # Proves that this workflow built the file. Needs a public repository.
+      - uses: actions/attest-build-provenance@v4
+        if: ${{ !github.event.repository.private }}
+        with:
+          subject-path: dist/Podscope-Setup.msi
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME dist/Podscope-Setup.msi dist/Podscope-Setup.msi.sha256 --draft --verify-tag --generate-notes --title "Podscope $env:GITHUB_REF_NAME"

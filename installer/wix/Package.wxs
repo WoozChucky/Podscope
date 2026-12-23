@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Per-user MSI for Podscope.
+
+     Per-user mechanism (WiX v4/v5/v6): Package/@Scope="perUser".
+     WiX's default scope is perMachine (v3 defaulted to per-user; v4 flipped
+     it), and the compiler then unconditionally bakes ALLUSERS=1 into the
+     Property table; a non-elevated install of a per-machine package fails
+     with error 1925 ("not sufficient privileges to ... for all users").
+     Scope="perUser" skips the ALLUSERS injection entirely AND sets bit 3 of
+     the Word Count summary property ("elevated privileges are not required"),
+     so no UAC prompt appears and no command-line override is needed.
+     Do NOT hand-author an ALLUSERS Property. The app installs under
+     %LocalAppData%\Podscope and the shortcut lands in the per-user Start
+     Menu (ProgramMenuFolder).
+
+     Per-user validation requirements addressed here:
+       * ICE38 - every component that installs into the user profile keys off an
+         HKCU registry value, never the file itself.
+       * ICE64 - the user-profile directory (AppDir) is declared with a
+         RemoveFolder entry so it is cleaned up on uninstall. RemoveFolder only
+         removes a folder when it is empty, so this is safe. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+   <Package Name="Podscope"
+            Language="1033"
+            Version="$(AppVersion)"
+            Manufacturer="Podscope"
+            UpgradeCode="72e9c96c-7aef-4237-9cc7-3869e2de5385"
+            InstallerVersion="200"
+            Scope="perUser">
+
+    <!-- Builds from source often keep the version. Without this they would be
+         installed side by side. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <!-- Without this the files end up in a separate cab1.cab next to the MSI. -->
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- No system restore point. Making one can take a minute, during which an
+         update from within Podscope would look like a crash. -->
+    <Property Id="MSIFASTINSTALL" Value="1" />
+
+    <Icon Id="AppIcon" SourceFile="..\..\assets\app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+
+    <Feature Id="ProductFeature" Title="Podscope" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <!-- Install root sits directly under LocalAppDataFolder (a per-user, no-UAC
+         location). We deliberately avoid the shared %LocalAppData%\Programs
+         folder so the only user-profile directory we own is AppDir itself. -->
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="AppDir" Name="Podscope" />
+    </StandardDirectory>
+  </Fragment>
+
+  <Fragment>
+    <ComponentGroup Id="AppFiles" Directory="AppDir">
+      <Component Id="MainExe" Guid="B2A9C454-0D9D-4E8A-AE63-AC1997F9BADC">
+        <File Id="ExeFile" Source="..\..\target\release\podscope.exe" />
+        <!-- ICE38: this component lives in the user profile, so its KeyPath must
+             be an HKCU registry value rather than the file. -->
+        <RegistryValue Root="HKCU"
+                       Key="Software\podscope\Podscope"
+                       Name="ExeInstalled"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+        <!-- ICE64: declare AppDir (a user-profile directory) for cleanup. On
+             uninstall the folder is removed once it is empty. -->
+        <RemoveFolder Id="RemoveAppDir" On="uninstall" />
+      </Component>
+      <Component Id="Licenses" Guid="DE2BBD5D-0656-4643-9641-5EA0D826A9F0">
+        <File Id="LicenseFile" Name="LICENSE.txt" Source="..\..\LICENSE" />
+        <File Id="NoticesFile" Source="..\..\THIRD_PARTY_NOTICES.txt" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\podscope\Podscope"
+                       Name="LicensesInstalled"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- WIX5436: reference the per-user Start Menu via StandardDirectory rather
+         than the deprecated DirectoryRef form. -->
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut" Guid="702552AB-8C92-4162-B2B6-5F154C9D4F0D">
+        <Shortcut Id="AppStartMenuShortcut"
+                  Name="Podscope"
+                  Description="Open Podscope"
+                  Target="[!ExeFile]"
+                  WorkingDirectory="AppDir"
+                  Icon="AppIcon"
+                  IconIndex="0" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\podscope\Podscope"
+                       Name="installed"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+  </Fragment>
+</Wix>

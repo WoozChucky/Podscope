@@ -1,0 +1,10 @@
+{
+  "id": "example.hello",
+  "publisher": "example",
+  "name": "Hello Podscope",
+  "description": "A no-permission example plugin.",
+  "version": "0.1.0",
+  "api": { "min": "0.1.0", "max": "0.1.0" },
+  "permissions": [],
+  "contributions": [{ "id": "hello", "title": "Hello", "kind": "page" }]
+}
