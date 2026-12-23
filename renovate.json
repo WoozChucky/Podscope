@@ -1,0 +1,111 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", ":dependencyDashboard"],
+  "labels": ["dependencies"],
+  "minimumReleaseAge": "3 days",
+  "nuget": {
+    "description": "The installer's project; .wixproj is not among the default patterns",
+    "managerFilePatterns": ["/\\.wixproj$/"]
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["before 6am on monday"]
+  },
+  "packageRules": [
+    {
+      "description": "One pull request for the GitHub Actions in the workflows",
+      "matchManagers": ["github-actions"],
+      "groupName": "GitHub Actions"
+    },
+    {
+      "description": "The website's minor and patch updates together; majors on their own",
+      "matchFileNames": ["site/**"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "website"
+    },
+    {
+      "description": "Rust crates: every update changes Cargo.lock, and with it the third-party notices that CI checks",
+      "matchManagers": ["cargo"],
+      "prBodyNotes": [
+        "If the **Licenses and advisories** check fails because `THIRD_PARTY_NOTICES.txt` is out of date, regenerate it on this branch and commit it:\n\n```\ncargo about generate --locked --fail about.hbs -o THIRD_PARTY_NOTICES.txt\n```"
+      ]
+    },
+    {
+      "description": "Rust crates: compatible updates together, once a week. A 0.x crate may break in a minor version, so those come on their own",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["patch"],
+      "groupName": "Rust crates",
+      "schedule": ["before 6am on monday"]
+    },
+    {
+      "description": "Rust crates: compatible updates together, once a week (1.x and later)",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor"],
+      "matchCurrentVersion": "!/^[~^=]?0/",
+      "groupName": "Rust crates",
+      "schedule": ["before 6am on monday"]
+    },
+    {
+      "description": "kube and k8s-openapi only work in matching versions",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["kube", "k8s-openapi"],
+      "matchUpdateTypes": ["major", "minor"],
+      "groupName": "kube",
+      "prBodyNotes": [
+        "A new k8s-openapi may drop the Kubernetes version feature the crates select (`v1_NN`). Pick one that it still has, in every `Cargo.toml` that names it."
+      ]
+    },
+    {
+      "description": "Dioxus draws the whole window, and keyboard-types has to be the version it uses, so an update waits for approval on the dashboard",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["dioxus", "keyboard-types"],
+      "matchUpdateTypes": ["major", "minor"],
+      "groupName": "Dioxus",
+      "dependencyDashboardApproval": true,
+      "prBodyNotes": [
+        "Tests do not see the window. Before merging, run Podscope and check tabs, a second window, context menus, the YAML editor, a pod's terminal and both themes."
+      ]
+    },
+    {
+      "description": "The updater: installed copies must still accept a release signed the way we sign it, so an update waits for approval on the dashboard",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["cargo-packager-updater"],
+      "matchUpdateTypes": ["major", "minor", "patch"],
+      "groupName": "updater",
+      "dependencyDashboardApproval": true,
+      "prBodyNotes": [
+        "Before merging, install a test build and update it from within the app, with a feed and a key made for the test."
+      ]
+    },
+    {
+      "description": "The WebAssembly tools of the experimental plugins",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["wasmtime", "wat", "wit-bindgen", "wit-component"],
+      "matchUpdateTypes": ["major", "minor"],
+      "groupName": "WebAssembly"
+    },
+    {
+      "description": "A new major of WiX can change the installer and its license terms, so it waits for approval on the dashboard",
+      "matchPackageNames": ["WixToolset.Sdk"],
+      "matchUpdateTypes": ["major"],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "cargo-about writes the notices; another version can write them differently",
+      "matchPackageNames": ["cargo-about"],
+      "prBodyNotes": [
+        "Install this version, regenerate `THIRD_PARTY_NOTICES.txt` and commit it on this branch."
+      ]
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "The cargo-about version of CI and of CONTRIBUTING.md",
+      "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/", "/^CONTRIBUTING\\.md$/"],
+      "matchStrings": ["cargo-about@(?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      "depNameTemplate": "cargo-about",
+      "datasourceTemplate": "crate"
+    }
+  ]
+}
