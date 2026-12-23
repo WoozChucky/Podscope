@@ -46,8 +46,18 @@ pub(crate) fn app_window(title: &str) -> dioxus::desktop::WindowBuilder {
         // Frameless: the bar carries the drag area and the window buttons. The
         // drop shadow is kept so the window doesn't look flat against the
         // desktop.
-        use dioxus::desktop::tao::platform::windows::WindowBuilderExtWindows;
-        window.with_decorations(false).with_undecorated_shadow(true)
+        use dioxus::desktop::tao::{
+            platform::windows::{IconExtWindows, WindowBuilderExtWindows},
+            window::Icon,
+        };
+        // The icon build.rs puts into the executable. Without one, Dioxus gives
+        // the window its own, and that is what the taskbar shows.
+        let icon = Icon::from_resource(1, None).ok();
+        window
+            .with_decorations(false)
+            .with_undecorated_shadow(true)
+            .with_window_icon(icon.clone())
+            .with_taskbar_icon(icon)
     };
     window
 }
