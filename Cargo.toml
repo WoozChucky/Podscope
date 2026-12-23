@@ -5,7 +5,7 @@ resolver = "2"
 
 [package]
 name = "podscope"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Podscope desktop application and composition of Kubernetes IDE services"
 license = "MIT"
