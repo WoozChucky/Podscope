@@ -1,10 +1,17 @@
-# Builds the installer for a version tag and attaches it to a draft release.
-# Nothing is public until someone publishes the draft.
+# Builds the installer for a version tag and attaches it to a draft release. Then,
+# once a maintainer approves it, signs the installer for updates and publishes.
+#
+# Run by hand with a version, it signs and publishes a draft that exists already.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version of the draft to sign and publish, such as 0.2.0
+        required: true
 
 permissions:
   contents: read
@@ -12,6 +19,7 @@ permissions:
 jobs:
   installer:
     name: Installer
+    if: github.event_name == 'push'
     runs-on: windows-latest
     permissions:
       contents: write
@@ -44,3 +52,30 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create $env:GITHUB_REF_NAME dist/Podscope-Setup.msi dist/Podscope-Setup.msi.sha256 --draft --verify-tag --generate-notes --title "Podscope $env:GITHUB_REF_NAME"
+
+  publish:
+    name: Sign and publish
+    needs: installer
+    if: ${{ !cancelled() && (needs.installer.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    # Waits for approval. Only this environment has the key that signs updates.
+    environment: release
+    concurrency: release
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable install --locked cargo-packager@0.11.8
+      # The only step that sees the key.
+      - name: Sign and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version || github.ref_name }}
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.UPDATER_PRIVATE_KEY }}
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.UPDATER_PRIVATE_KEY_PASSWORD }}
+        run: ./scripts/sign-release.ps1 -Version $env:VERSION.TrimStart('v') -Publish
