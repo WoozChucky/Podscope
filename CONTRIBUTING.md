@@ -63,11 +63,11 @@ For maintainers. The version is in one place, `Cargo.toml`.
 2. Push a tag with the same version, such as `v0.2.0`. The Release workflow tests
    and builds it, and attaches the installer to a draft release.
 3. Install the MSI from the draft, over the previous version, and try it.
-4. Edit the notes of the draft, then sign it with `scripts/sign-release.ps1`. It
-   adds `latest.json`, which installed copies read to find the update. Without it
-   they do not hear of the release.
-5. Publish the draft. The download link in the README leads to the newest release
-   that is published.
+4. Edit the notes of the draft. Installed copies show them with the update.
+5. Approve the waiting job of the Release workflow. It signs the installer, adds
+   `latest.json`, which installed copies read to find the update, and publishes.
+
+If only the last job failed, run the Release workflow by hand with the version.
 
 The key that signs updates cannot be replaced: installed copies accept no other. To
 try updates without a release, set `PODSCOPE_UPDATE_URL` and `PODSCOPE_UPDATE_KEY`

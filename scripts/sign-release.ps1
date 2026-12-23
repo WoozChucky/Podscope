@@ -9,8 +9,11 @@ that the workflow built it, signs it and adds latest.json to the draft. Installe
 copies read that file once the release is published. The notes of the release are
 copied into it, so finish them first.
 
-Needs the GitHub CLI, `cargo install --locked cargo-packager`, and the key in
+The Release workflow runs this once a maintainer approves the release. Needs the GitHub CLI, `cargo install --locked cargo-packager`, and the key in
 CARGO_PACKAGER_SIGN_PRIVATE_KEY and CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD.
+
+.PARAMETER Publish
+Publishes the release after signing it.
 
 .PARAMETER Installer
 Signs this file instead and writes latest.json next to it. Nothing is downloaded
@@ -20,7 +23,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
     [string]$Installer,
     [string]$Url = "https://github.com/WoozChucky/Podscope/releases/download/v$Version/Podscope-Setup.msi",
-    [string]$PublicKey
+    [string]$PublicKey,
+    [switch]$Publish
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -67,7 +71,7 @@ try {
         if (-not $release.isDraft) { throw "v$Version is published already." }
         $notes = $release.body
         gh release download "v$Version" --repo $repo --pattern Podscope-Setup.msi --dir $folder
-        gh attestation verify $file --repo $repo
+        gh attestation verify $file --repo $repo --signer-workflow "$repo/.github/workflows/release.yml" --source-ref "refs/tags/v$Version"
     }
     $built = Get-MsiVersion $file
     if ($built -ne $Version) { throw "The installer is for version $built, not $Version." }
@@ -92,7 +96,13 @@ try {
     }
     else {
         gh release upload "v$Version" $latest --repo $repo --clobber
-        Write-Host "Signed. Publish the draft when you are ready: gh release edit v$Version --draft=false --repo $repo"
+        if ($Publish) {
+            gh release edit "v$Version" --draft=false --latest --repo $repo
+            Write-Host 'Signed and published.'
+        }
+        else {
+            Write-Host "Signed. Publish the draft when you are ready: gh release edit v$Version --draft=false --repo $repo"
+        }
     }
 }
 finally {
