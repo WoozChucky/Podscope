@@ -36,6 +36,9 @@ export default defineConfig({
       text: 'Edit this page on GitHub'
     },
     socialLinks: [{ icon: 'github', link: repo }],
-    footer: { message: 'Released under the MIT License.' }
+    footer: {
+      message: `<a href="${repo}/issues/new/choose">Report a problem or suggest a feature</a>`,
+      copyright: 'Released under the MIT License.'
+    }
   }
 })

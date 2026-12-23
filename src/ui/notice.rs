@@ -82,17 +82,24 @@ pub fn run_to_end<T: Send + 'static, A: 'static>(
         let Some((ok, text)) = text(&result) else {
             return;
         };
-        let id = NOTICES.peek().last().map_or(0, |last| last.id + 1);
-        NOTICES.write().push(Notice {
-            id,
-            ok,
-            text: format!("{cluster}: {text}"),
-        });
+        let id = show(ok, format!("{cluster}: {text}"));
         if ok {
             tokio::time::sleep(SHOWN).await;
             NOTICES.write().retain(|notice| notice.id != id);
         }
     });
+}
+
+/// Adds a notice and returns its id.
+fn show(ok: bool, text: String) -> u64 {
+    let id = NOTICES.peek().last().map_or(0, |last| last.id + 1);
+    NOTICES.write().push(Notice { id, ok, text });
+    id
+}
+
+/// Tells about something that went wrong and has no page of its own.
+pub fn problem(text: String) {
+    show(false, text);
 }
 
 /// Shows the notices of this window.

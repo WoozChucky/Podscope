@@ -1,0 +1,20 @@
+name: Suggest a feature
+description: Something Podscope could do, or do better
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The [roadmap](https://github.com/WoozChucky/Podscope/blob/main/ROADMAP.md) lists what may come next.
+  - type: textarea
+    id: need
+    attributes:
+      label: What are you trying to do?
+      description: And what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help?
+      description: An idea, a sketch, or how another tool does it

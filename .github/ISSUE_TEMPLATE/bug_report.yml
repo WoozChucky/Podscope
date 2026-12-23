@@ -1,0 +1,42 @@
+name: Report a problem
+description: Something in Podscope does not work, or not as you expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for telling us. **Issues are public:** leave out kubeconfigs, tokens, and names of clusters or servers that others should not see, in screenshots too.
+
+        For a security problem, use the [private report](https://github.com/WoozChucky/Podscope/security/advisories/new) instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: And what did you expect? An error message or a screenshot helps.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we see it too?
+      placeholder: |
+        1. Open the details of a Deployment
+        2. Click ...
+  - type: input
+    id: version
+    attributes:
+      label: Podscope version
+      description: At the bottom right of the window
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: Windows 11 25H2
+  - type: input
+    id: cluster
+    attributes:
+      label: Kubernetes
+      description: The version and kind of cluster, if it may matter
+      placeholder: v1.37, k3s

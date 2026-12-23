@@ -46,6 +46,13 @@ To look for updates yourself, or to turn this off, click the version at the bott
   Looking at them works without it.
 - metrics-server or Prometheus in the cluster, for usage and cost.
 
+## Something wrong?
+
+Click the version at the bottom right of the window, then **Report a problem** or **Suggest a feature**.
+Both open a form on GitHub, where you need an account. You can also go there directly:
+[report a problem](https://github.com/WoozChucky/Podscope/issues/new?template=bug_report.yml) or
+[suggest a feature](https://github.com/WoozChucky/Podscope/issues/new?template=feature_request.yml).
+
 ## Uninstall
 
 Use **Settings > Apps > Installed apps** in Windows. Your settings stay in `%APPDATA%\podscope`, and AI

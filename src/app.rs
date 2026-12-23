@@ -25,6 +25,7 @@ use crate::ui::dock::{
 use crate::ui::eso_pages::{EsoDashboardPage, EsoListPage};
 use crate::ui::flux_pages::{FluxDashboardPage, FluxListPage};
 use crate::ui::helm_releases::HelmReleasesPage;
+use crate::ui::links;
 use crate::ui::loading::LoadingIndicator;
 use crate::ui::metrics_page::MetricsPage;
 use crate::ui::notice::Notices;
@@ -2221,6 +2222,8 @@ pub fn App() -> Element {
                 palette::ItemKind::RunPromptInBackground => {
                     background_prompt_open.set(true);
                 }
+                palette::ItemKind::ReportProblem => links::open(links::REPORT_PROBLEM),
+                palette::ItemKind::SuggestFeature => links::open(links::SUGGEST_FEATURE),
             }
         }
     };

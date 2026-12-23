@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use dioxus::prelude::*;
 
+use super::links;
 use super::markdown::Markdown;
 use super::notice;
 use crate::settings;
@@ -191,7 +192,7 @@ pub fn VersionButton() -> Element {
     rsx! {
         button {
             class: "status-process-button",
-            title: "About Podscope and its updates",
+            title: "About Podscope: updates, help and feedback",
             onclick: move |_| open.set(true),
             "{label}"
         }
@@ -268,6 +269,21 @@ fn AboutDialog(on_close: EventHandler<()>) -> Element {
                         },
                     }
                     span { class: "checkbox-label", "Look for updates on GitHub when Podscope starts" }
+                }
+            }
+            div { class: "about-links",
+                for (label, url) in [
+                    ("Report a problem", links::REPORT_PROBLEM),
+                    ("Suggest a feature", links::SUGGEST_FEATURE),
+                    ("Website", links::WEBSITE),
+                    ("Source code", links::SOURCE),
+                ] {
+                    button {
+                        class: "btn-link",
+                        title: "{url}",
+                        onclick: move |_| links::open(url),
+                        "{label}"
+                    }
                 }
             }
             div { class: "modal-buttons",

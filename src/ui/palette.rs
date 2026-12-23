@@ -29,6 +29,8 @@ pub enum ItemKind {
     ToggleSplit,
     AskAi,
     RunPromptInBackground,
+    ReportProblem,
+    SuggestFeature,
 }
 
 /// Stable settings key for a navigable page.
@@ -73,6 +75,8 @@ pub fn item_key(kind: &ItemKind) -> String {
         ItemKind::ToggleSplit => "toggle-split-view".to_string(),
         ItemKind::AskAi => "open-ask-ai".to_string(),
         ItemKind::RunPromptInBackground => "run-prompt-in-background".to_string(),
+        ItemKind::ReportProblem => "report-a-problem".to_string(),
+        ItemKind::SuggestFeature => "suggest-a-feature".to_string(),
     }
 }
 
@@ -308,6 +312,16 @@ pub fn all_items(contexts: &[String], discovery: &[NavEntry], theme: Theme) -> V
         kind: ItemKind::RunPromptInBackground,
         label: "Ask AI: Run Prompt in Background".to_string(),
         icon: "↗",
+    });
+    items.push(Item {
+        kind: ItemKind::ReportProblem,
+        label: "Report a problem".to_string(),
+        icon: "?",
+    });
+    items.push(Item {
+        kind: ItemKind::SuggestFeature,
+        label: "Suggest a feature".to_string(),
+        icon: "?",
     });
     items
 }

@@ -123,6 +123,13 @@ Point an MCP client at the executable with the `mcp-server` argument:
 
 It uses the kubeconfig available to the client process.
 
+## Help and feedback
+
+- [Report a problem](https://github.com/WoozChucky/Podscope/issues/new?template=bug_report.yml)
+- [Suggest a feature](https://github.com/WoozChucky/Podscope/issues/new?template=feature_request.yml)
+
+In Podscope, click the version at the bottom right for the same links.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately, as

@@ -10,6 +10,7 @@ pub mod helm_details;
 pub mod helm_ops;
 pub mod helm_releases;
 pub mod icons;
+pub mod links;
 pub mod loading;
 pub mod markdown;
 pub mod metrics_page;

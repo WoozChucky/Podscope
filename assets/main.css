@@ -2819,6 +2819,15 @@ table.ev-table .ev-msg {
     margin-top: 14px;
 }
 
+.about-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 18px;
+    margin-top: 16px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+}
+
 /* what a deletion of several objects includes */
 .delete-list {
     max-height: 40vh;
