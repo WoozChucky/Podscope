@@ -56,7 +56,7 @@ cargo-packager-updater = { version = "0.2.3", default-features = false, features
 
 [dev-dependencies]
 # The Helm diagnostic example inspects gzip/base64 release data.
-base64 = "0.22"
+base64 = "0.23"
 flate2 = "1"
 
 [build-dependencies]
