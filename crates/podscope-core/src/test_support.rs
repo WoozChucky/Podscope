@@ -1,7 +1,7 @@
 //! What tests of several modules need.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -25,9 +25,16 @@ use crate::rows::RowView;
 /// A connection to a cluster that never answers, so that no result comes
 /// between the steps of a test.
 pub fn conn() -> ClusterConn {
-    static SILENT: OnceLock<TcpListener> = OnceLock::new();
-    let silent = SILENT.get_or_init(|| TcpListener::bind("127.0.0.1:0").unwrap());
-    conn_to(&format!("http://{}", silent.local_addr().unwrap()))
+    static SILENT: OnceLock<SocketAddr> = OnceLock::new();
+    let silent = SILENT.get_or_init(|| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // Connections that nobody accepts are refused once too many of them
+        // wait. The kept ones stay open.
+        std::thread::spawn(move || listener.incoming().collect::<Vec<_>>());
+        address
+    });
+    conn_to(&format!("http://{silent}"))
 }
 
 /// A connection to a server that a test brings along. From then on, the helm

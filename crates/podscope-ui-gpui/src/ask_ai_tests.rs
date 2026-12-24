@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{point, px, ElementId, Role, ScrollDelta, SharedString, TestAppContext, Window};
+use gpui_kit::{
+    point, px, App, ElementId, Role, ScrollDelta, SharedString, TestAppContext, Window,
+};
 use podscope_core::ask_ai::AskAi;
 use podscope_core::chat::provider_label;
 use podscope_core::main_window::{Dialog, WindowMessage as W};
@@ -319,7 +321,12 @@ fn a_prompt_runs_in_the_background(cx: &mut TestAppContext) {
         assert!(is_disabled(window, "run-prompt"));
         window.input("Check it", cx);
     });
-    test.all.act(cx, |window, _| {
+    // The chats of the other tests count too, and only one runs at a time.
+    let main = test.all.main.clone();
+    let alone = |cx: &mut App| main.update(cx, |main, cx| main.send(W::AiRuns(0), cx));
+    test.all.act(cx, |window, cx| {
+        alone(cx);
+        window.render_frame(cx);
         assert!(!is_disabled(window, "run-prompt"));
         assert!(is_disabled(window, "save-command"), "it has no name");
     });
@@ -329,7 +336,10 @@ fn a_prompt_runs_in_the_background(cx: &mut TestAppContext) {
     });
     assert_eq!(typed, "Check it");
     // The button first reads the settings of the user, so this goes around it.
-    test.all.send(cx, W::CanRunPrompt(typed, true));
+    test.all.act(cx, |_, cx| {
+        alone(cx);
+        main.update(cx, |main, cx| main.send(W::CanRunPrompt(typed, true), cx));
+    });
     test.wait(cx, |chat| !chat.is_busy() && !chat.messages().is_empty());
     assert!(!test.all.is_there(cx, "ask-ai-panel"), "it stays closed");
     assert!(!test.all.is_there(cx, "background-prompt-dialog"));
