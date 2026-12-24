@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use podscope_core::clipboard::copy;
 use podscope_core::clusters::PICK_FILES;
+use podscope_core::helm_releases::HelmMessage;
 use podscope_core::integration_table::{IntegrationMessage, IntegrationTable, Source};
 use podscope_core::k8s::ClusterConn;
 use podscope_core::main_window::{Feature, MainWindow, WindowMessage as W, WindowRequest};
@@ -28,6 +29,7 @@ use podscope_integrations::flux::FluxView;
 
 use crate::dashboards::{self, DashboardPage};
 use crate::dock::DockPanel;
+use crate::helm_releases::{self, HelmPage};
 use crate::integration_list::IntegrationList;
 use crate::metrics_page::MetricsPage;
 use crate::missing::USE_WEB;
@@ -69,6 +71,7 @@ enum PageView {
     Integration(Entity<IntegrationList>),
     Dashboard(Entity<DashboardPage>),
     PortForwards(Entity<ForwardsPage>),
+    Helm(Entity<HelmPage>),
     /// Only the web interface has it so far.
     Missing,
 }
@@ -235,6 +238,10 @@ impl Frame {
                             let message = ForwardsMessage::Namespaces(namespaces);
                             page.update(cx, |page, cx| page.send(message, cx));
                         }
+                        PageView::Helm(page) => {
+                            let message = HelmMessage::Namespaces(namespaces);
+                            page.update(cx, |page, cx| page.send(message, cx));
+                        }
                         // These show the whole cluster.
                         PageView::Overview(_) | PageView::Dashboard(_) | PageView::Missing => {}
                     }
@@ -268,6 +275,7 @@ impl Frame {
                     | PageView::Metrics(_)
                     | PageView::Dashboard(_)
                     | PageView::PortForwards(_)
+                    | PageView::Helm(_)
                     | PageView::Missing,
                 )
                 | None => {}
@@ -322,8 +330,22 @@ impl Frame {
             | Page::Generic(_) => {
                 PageView::Table(self.open_table(conn, page.clone(), namespaces, window, cx))
             }
-            Page::CostMonitoring | Page::HelmReleases => PageView::Missing,
+            Page::HelmReleases => self.open_helm(conn, namespaces, window, cx),
+            Page::CostMonitoring => PageView::Missing,
         }
+    }
+
+    fn open_helm(
+        &self,
+        conn: ClusterConn,
+        namespaces: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PageView {
+        let frame = cx.weak_entity();
+        let jump = move |jump, cx: &mut App| later(&frame, cx, |frame, cx| frame.jump(jump, cx));
+        let releases = helm_releases::open(conn, namespaces, jump, cx);
+        PageView::Helm(cx.new(|cx| HelmPage::new(releases, window, cx)))
     }
 
     fn open_dashboard(&self, model: dashboards::Model, cx: &mut Context<Self>) -> PageView {
@@ -534,6 +556,7 @@ impl Frame {
                 PageView::Integration(list) => list.clone().into_any_element(),
                 PageView::Dashboard(page) => page.clone().into_any_element(),
                 PageView::PortForwards(page) => page.clone().into_any_element(),
+                PageView::Helm(page) => page.clone().into_any_element(),
                 PageView::Missing => self.missing(&open.page, cx),
             },
             (None, Some(tab)) if tab.connection().is_some() => {

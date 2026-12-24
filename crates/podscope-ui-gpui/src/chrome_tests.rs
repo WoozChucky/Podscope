@@ -303,5 +303,10 @@ fn the_window_stays_open_during_a_change_to_a_cluster(cx: &mut TestAppContext) {
     let running = Running::new();
     assert!(!all.act(cx, may_close));
     drop(running);
-    assert!(all.act(cx, may_close));
+    // Other tests can have changes of their own, which end soon.
+    let start = Instant::now();
+    while !all.act(cx, may_close) {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::yield_now();
+    }
 }

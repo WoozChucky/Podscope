@@ -224,14 +224,14 @@ fn resource_row(
                     Some(jump) => rsx! {
                         button {
                             class: "sum-link",
-                            title: "Open {kind} {name}",
+                            title: helm_view::open_resource(resource),
                             onclick: move |_| page.send(M::Jump(jump.clone())),
                             "{name}"
                         }
                     },
                     None => rsx! { "{name}" },
                 }
-                if is_elsewhere { div { class: "dim", "in {namespace}" } }
+                if is_elsewhere { div { class: "dim", {helm_view::elsewhere_text(resource)} } }
             }
             td { "{kind}" }
             td {

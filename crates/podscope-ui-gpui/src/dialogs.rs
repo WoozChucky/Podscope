@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use gpui_kit::base::Dialog;
+use gpui_kit::base::{Dialog, TestSupportExt};
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Editor, Input, InputState};
 use gpui_kit::component::{ActiveTheme, Disableable, Sizable};
@@ -237,10 +237,13 @@ pub fn text(text: impl Into<SharedString>, cx: &App) -> Div {
         .child(text)
 }
 
-pub fn error(text: String, cx: &App) -> Stateful<Div> {
+pub fn error(text: String, cx: &App) -> impl IntoElement + use<> {
     let p = colors(cx);
     div()
         .id("dialog-error-scroll")
+        .test_support()
+        .role(Role::Alert)
+        .aria_label(text.clone())
         .max_h(px(140.0))
         .overflow_y_scroll()
         .mt(px(10.0))

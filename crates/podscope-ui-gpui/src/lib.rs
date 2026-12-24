@@ -11,7 +11,13 @@ mod dialogs;
 mod dock;
 #[cfg(test)]
 mod dock_tests;
+mod form_fields;
 mod frame;
+mod helm_details;
+mod helm_forms;
+mod helm_releases;
+#[cfg(test)]
+mod helm_tests;
 mod hotbar;
 mod integration_list;
 mod keys;

@@ -392,7 +392,9 @@ mod tests {
         Counter::default().update(Message::Change, &mut cx);
         assert_eq!(cx.changes(), 1);
         runner.run(cx);
-        let mut notices = notice::subscribe();
+        // Other tests can show notices of their own.
+        let mut notices = notice::subscribe()
+            .filter(|notice| futures::future::ready(notice.text.contains("changed by")));
         drop((runner, inbox));
         is_gone
             .recv_timeout(Duration::from_secs(5))

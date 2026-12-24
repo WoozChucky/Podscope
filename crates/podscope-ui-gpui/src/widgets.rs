@@ -116,12 +116,13 @@ pub fn selectable(id: impl Into<ElementId>, text: impl Into<SharedString>) -> ba
     base::SelectableText::new(id, text)
 }
 
-pub fn loading(text: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+pub fn loading<T: Into<SharedString>>(text: T, cx: &App) -> impl IntoElement + use<T> {
     let p = colors(cx);
     let text = text.into();
     row()
         // A page can wait for more than one thing.
         .id(SharedString::from(format!("loading-{text}")))
+        .test_support()
         .role(Role::Status)
         .aria_label(text.clone())
         .justify_center()

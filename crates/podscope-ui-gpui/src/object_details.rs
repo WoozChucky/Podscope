@@ -4,6 +4,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::base::TestSupportExt;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::FluentBuilder;
@@ -141,21 +142,19 @@ impl ObjectDetails {
                     column().children(conditions).into_any_element()
                 }
                 Content::Table(columns, rows) => {
-                    let line = || {
-                        let line = row().items_start().gap(px(12.0)).py(px(5.0)).border_b_1();
-                        line.border_color(rgba(p.border_faint))
-                    };
                     let cell = || div().flex_1().min_w_0();
                     let names = columns
                         .into_iter()
                         .map(|name| cell().child(name.to_string()));
-                    let head = line().text_color(rgba(p.text_secondary)).children(names);
+                    let head = table_line(cx)
+                        .text_color(rgba(p.text_secondary))
+                        .children(names);
                     let rows = rows.into_iter().enumerate().map(|(place, fields)| {
                         let fields = fields.into_iter().enumerate().map(|(column, field)| {
                             let value = self.value(column, field, cx);
                             cell().text_color(rgba(p.text_accent)).child(value)
                         });
-                        line().id(place).children(fields)
+                        table_line(cx).id(place).children(fields)
                     });
                     let table = column().id(id).text_size(px(12.5)).child(head);
                     table.children(rows).into_any_element()
@@ -194,7 +193,6 @@ impl ObjectDetails {
 
     /// A value, which leads to the object it names if there is a page for it.
     fn value(&self, place: usize, field: Field, cx: &Context<Self>) -> AnyElement {
-        let p = colors(cx);
         let jump = field.link.as_ref().and_then(|to| {
             Jump::to_object(
                 &to.group,
@@ -211,20 +209,10 @@ impl ObjectDetails {
             true => format!("Open {} {}", field.label, field.value),
             false => field.exact,
         };
-        div()
-            .id(place)
-            .role(Role::Link)
-            .aria_label(tip.clone())
-            .tab_index(0)
-            .text_color(rgba(p.accent))
-            .cursor_pointer()
-            .hover(|style| style.underline())
-            .focus_visible(|style| style.underline())
-            .tooltip(hint(tip))
+        link(place, field.value, tip, cx)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.send(PanelMessage::Jump(jump.clone()), cx);
             }))
-            .child(field.value)
             .into_any_element()
     }
 
@@ -422,6 +410,33 @@ pub fn plain_value(place: usize, field: Field) -> AnyElement {
     }
 }
 
+/// Text that leads somewhere, which still has to do so when it is clicked.
+pub fn link<I: Into<ElementId>>(
+    id: I,
+    text: String,
+    tip: String,
+    cx: &App,
+) -> impl StatefulInteractiveElement + IntoElement + use<I> {
+    div()
+        .id(id.into())
+        .test_support()
+        .role(Role::Link)
+        .aria_label(tip.clone())
+        .tab_index(0)
+        .text_color(rgba(colors(cx).accent))
+        .cursor_pointer()
+        .hover(|style| style.underline())
+        .focus_visible(|style| style.underline())
+        .tooltip(hint(tip))
+        .child(text)
+}
+
+/// A line of a small table.
+pub fn table_line(cx: &App) -> Div {
+    let line = row().items_start().gap(px(12.0)).py(px(5.0)).border_b_1();
+    line.border_color(rgba(colors(cx).border_faint))
+}
+
 /// A short remark with a border in its own color.
 pub fn badge(text: String, color: Rgba) -> Div {
     div()
@@ -508,6 +523,9 @@ pub fn state_band(
     });
     row()
         .id(id)
+        .test_support()
+        .role(Role::Status)
+        .aria_label(text.clone())
         .flex_none()
         .items_start()
         .gap(px(10.0))

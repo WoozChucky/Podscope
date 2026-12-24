@@ -419,6 +419,16 @@ pub fn is_elsewhere(resource: &ReleaseResource, release_namespace: &str) -> bool
     !resource.namespace.is_empty() && resource.namespace != release_namespace
 }
 
+/// Where a resource is, for one that [`is_elsewhere`].
+pub fn elsewhere_text(resource: &ReleaseResource) -> String {
+    format!("in {}", resource.namespace)
+}
+
+/// What a click on a resource does, if there is a [`resource_jump`].
+pub fn open_resource(resource: &ReleaseResource) -> String {
+    format!("Open {} {}", resource.kind, resource.name)
+}
+
 /// To the details of a resource, if it has any and there is a page for it.
 pub fn resource_jump(resource: &ReleaseResource, discovery: &DiscoveryCache) -> Option<Jump> {
     let (kind, namespace) = (&resource.kind, &resource.namespace);
