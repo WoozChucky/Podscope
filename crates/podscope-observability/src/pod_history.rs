@@ -72,7 +72,7 @@ pub async fn fetch_history(
     let handle = prometheus::find_service(client)
         .await
         .map_err(|e| format!("{e:#}"))?
-        .ok_or_else(|| "No Prometheus service was discovered.".to_string())?;
+        .ok_or_else(|| prometheus::NOT_FOUND.to_string())?;
     let source = format!("{}/{}:{}", handle.namespace, handle.name, handle.port);
     let end = prometheus::unix_now();
     let start = end - WINDOW;

@@ -8,6 +8,7 @@ use std::time::Duration;
 use k8s_openapi::jiff::Timestamp;
 use keyboard_types::Key;
 use podscope_observability::cluster_history::{self, Points};
+use podscope_observability::is_absent;
 use podscope_observability::metrics::{self, PodMetric, Usage};
 use podscope_observability::{node_history, pod_history};
 use serde_json::Value;
@@ -262,6 +263,9 @@ pub fn history_error_text(error: &str, has_history: bool) -> String {
     } else {
         ""
     };
+    if is_absent(error) {
+        return format!("{shown}No history: {error}");
+    }
     format!("{shown}History refresh failed: {error}")
 }
 
@@ -603,6 +607,11 @@ mod tests {
         assert_eq!(
             history_error_text("down", false),
             "History refresh failed: down"
+        );
+        let absent = podscope_observability::prometheus::NOT_FOUND;
+        assert_eq!(
+            history_error_text(absent, false),
+            "No history: this cluster has no Prometheus"
         );
         assert_eq!(
             sample_error_text("down", true),

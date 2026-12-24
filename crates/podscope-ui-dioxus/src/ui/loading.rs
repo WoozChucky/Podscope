@@ -11,3 +11,17 @@ pub fn LoadingIndicator(message: String) -> Element {
         }
     }
 }
+
+/// Says why numbers are missing. Quietly, if the cluster just has no such
+/// source: that is no error.
+#[component]
+pub fn NoNumbers(error: String, text: String) -> Element {
+    let class = if podscope_observability::is_absent(&error) {
+        "dim node-resource-hint"
+    } else {
+        "drawer-tab-error"
+    };
+    rsx! {
+        div { class, "{text}" }
+    }
+}

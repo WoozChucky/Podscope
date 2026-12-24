@@ -80,7 +80,7 @@ pub async fn fetch_history(client: &kube::Client, addresses: &[IpAddr]) -> Resul
     let handle = prometheus::find_service(client)
         .await
         .map_err(|e| format!("{e:#}"))?
-        .ok_or_else(|| "No Prometheus service was discovered.".to_string())?;
+        .ok_or_else(|| prometheus::NOT_FOUND.to_string())?;
     let end = prometheus::unix_now();
     let start = end - HISTORY_SECONDS;
     let (cpu, memory) = tokio::join!(

@@ -5,7 +5,7 @@ use podscope_core::charts::{fetch_pod_history, history_error_text, HISTORY_REFRE
 use podscope_observability::pod_history::History;
 
 use crate::k8s::ClusterConn;
-use crate::ui::loading::LoadingIndicator;
+use crate::ui::loading::{LoadingIndicator, NoNumbers};
 use crate::ui::node_metrics::HistoryChart;
 
 #[component]
@@ -42,7 +42,7 @@ pub fn PodMetricsHistory(conn: ClusterConn, namespace: String, name: String) -> 
                 LoadingIndicator { message: "Loading historical pod metrics…".to_string() }
             }
             if let Some(error) = error {
-                div { class: "drawer-tab-error", {history_error_text(&error, history.is_some())} }
+                NoNumbers { text: history_error_text(&error, history.is_some()), error }
             }
             if let Some(history) = history {
                 div { class: "dim node-resource-hint", "Source: {history.source}" }

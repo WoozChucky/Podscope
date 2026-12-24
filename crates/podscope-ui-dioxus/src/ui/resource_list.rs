@@ -408,11 +408,13 @@ fn column_header(
         sort,
         key,
         width,
+        hint,
     } = header;
     let dragged = key.clone();
     rsx! {
         th {
             class: "sortable resizable-column",
+            title: hint,
             style: "width: {width}px;",
             onclick: move |_| table.send(M::Sort(sort)),
             "{text}"

@@ -40,6 +40,9 @@ const LOOKUPS: [Lookup; 4] = [
     },
 ];
 
+/// The cluster has no Prometheus that could be found.
+pub const NOT_FOUND: &str = "this cluster has no Prometheus";
+
 /// One time series of a range query.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Series {

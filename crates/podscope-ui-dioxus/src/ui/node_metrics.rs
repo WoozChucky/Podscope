@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::k8s::ClusterConn;
 use crate::metrics::{self, NodeSample};
-use crate::ui::loading::LoadingIndicator;
+use crate::ui::loading::{LoadingIndicator, NoNumbers};
 
 #[component]
 pub(crate) fn HistoryChart(
@@ -124,7 +124,7 @@ pub fn NodeMetrics(conn: ClusterConn, object: Value) -> Element {
             div { class: "drawer-section-title", "Current usage" }
             div { class: "dim node-resource-hint", "metrics.k8s.io · refreshed every 15 seconds" }
             if let Some(error) = error {
-                div { class: "drawer-tab-error", {sample_error_text(&error, current.is_some())} }
+                NoNumbers { text: sample_error_text(&error, current.is_some()), error }
             }
             if !usage_done() {
                 LoadingIndicator { message: "Loading current metrics…".to_string() }
@@ -144,7 +144,7 @@ pub fn NodeMetrics(conn: ClusterConn, object: Value) -> Element {
                 LoadingIndicator { message: "Loading historical metrics…".to_string() }
             }
             if let Some(error) = history_error_value {
-                div { class: "drawer-tab-error", {history_error_text(&error, history_value.is_some())} }
+                NoNumbers { text: history_error_text(&error, history_value.is_some()), error }
             }
             if let Some(history) = history_value {
                 if let Some(note) = history.note { div { class: "dim node-resource-hint", "{note}" } }

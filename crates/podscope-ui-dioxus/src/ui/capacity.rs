@@ -5,9 +5,10 @@ use std::collections::HashMap;
 
 use dioxus::prelude::*;
 use podscope_core::capacity_view::{
-    is_in, known_scope, latest_usage, load_history, missing_text, no_line_text, node_groups,
-    percent, pods_bar, points_of, resource_bars, sample_usage, usage_now, Bar, Mark, Source, Tone,
-    Unit, UsagePlot, ALL, HISTORY_EVERY, LIMITS_HINT, RANGES, REQUESTED_HINT, SAMPLE_EVERY,
+    is_in, known_scope, latest_usage, load_history, missing_text, no_line_text, no_source_text,
+    node_groups, percent, pods_bar, points_of, resource_bars, sample_usage, usage_now, Bar, Mark,
+    Source, Tone, Unit, UsagePlot, ALL, HISTORY_EVERY, LIMITS_HINT, RANGES, REQUESTED_HINT,
+    SAMPLE_EVERY,
 };
 use podscope_core::charts::{Frame, HOUR};
 use podscope_observability::capacity::{self, NodeCapacity};
@@ -97,6 +98,9 @@ pub fn CapacitySection(conn: ClusterConn, nodes: Vec<NodeCapacity>) -> Element {
     let found = history.as_ref().map(|(_, history)| history);
     let cpu = points_of(found, &shown, |n| &n.cpu);
     let memory = points_of(found, &shown, |n| &n.memory);
+    let no_source = source
+        .filter(|_| cpu.is_empty() && memory.is_empty())
+        .and_then(|source| no_source_text(source, usage_error.read().as_deref()));
     let frame = found.map(|history| Frame::new(history, utc_offset()));
 
     let usage = usage.read();
@@ -140,7 +144,9 @@ pub fn CapacitySection(conn: ClusterConn, nodes: Vec<NodeCapacity>) -> Element {
                 }
             }
             span { class: "cap-source",
-                {source.map_or("", Source::text)}
+                if no_source.is_none() {
+                    {source.map_or("", Source::text)}
+                }
             }
         }
         div { class: "cap-cards",
@@ -149,7 +155,9 @@ pub fn CapacitySection(conn: ClusterConn, nodes: Vec<NodeCapacity>) -> Element {
                 if let Some(error) = history_error() {
                     div { class: "cap-note", role: "status", "The history could not be loaded: {error}" }
                 }
-                if let (Some(source), Some(frame)) = (source, frame) {
+                if let Some(text) = no_source {
+                    div { class: "cap-note", "{text}" }
+                } else if let (Some(source), Some(frame)) = (source, frame) {
                     UsageChart { label: "CPU", unit: Unit::Cores, points: cpu, frame, hovered, source }
                     UsageChart { label: "Memory", unit: Unit::Bytes, points: memory, frame, hovered, source }
                 } else if loading() {

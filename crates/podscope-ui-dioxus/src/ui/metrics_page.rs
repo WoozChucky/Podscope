@@ -8,6 +8,8 @@ use podscope_core::charts::{
     POLL,
 };
 
+use podscope_observability::is_absent;
+
 use crate::k8s::ClusterConn;
 use crate::metrics;
 use crate::ui::loading::LoadingIndicator;
@@ -62,6 +64,21 @@ pub fn MetricsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
 
     let node_error = nodes_error.read().clone();
     let pod_error = pods_error.read().clone();
+    // Without the metrics API there is nothing to list, and nothing is broken.
+    let absent = |error: &Option<String>| error.clone().filter(|error| is_absent(error));
+    let nothing_yet = !nodes_loaded() && !pods_loaded();
+    if let (Some(reason), Some(_), true) = (absent(&node_error), absent(&pod_error), nothing_yet) {
+        return rsx! {
+            div { class: "page",
+                div { class: "page-toolbar", h2 { "Metrics" } }
+                div { class: "page-placeholder",
+                    div { class: "placeholder-icon", "∿" }
+                    div { "Nothing to show: {reason}" }
+                    div { class: "dim", "This page shows the CPU and memory that nodes and pods use now. Everything else works without it." }
+                }
+            }
+        };
+    }
     let hist = history.read().clone();
     let nodes = node_rows.read().clone();
     // Namespace scoping is client-side, like the resource lists (one fetch
@@ -79,7 +96,7 @@ pub fn MetricsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
                 div { class: "dim node-resource-hint", "Trends are sampled while this page is open; metrics-server may return the same sample on multiple polls. For historical node charts, open a node and select Metrics." }
                 div { class: "ov-section-title", "Nodes" }
                 if let Some(e) = &node_error {
-                    div { class: "page-error", {table_error_text("node", e, nodes_loaded())} }
+                    div { class: error_class(e), {table_error_text("node", e, nodes_loaded())} }
                 } else if !nodes_loaded() {
                     LoadingIndicator { message: "Loading node metrics…".to_string() }
                 }
@@ -106,7 +123,7 @@ pub fn MetricsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
 
                 div { class: "ov-section-title", "Pods" }
                 if let Some(e) = &pod_error {
-                    div { class: "page-error", {table_error_text("pod", e, pods_loaded())} }
+                    div { class: error_class(e), {table_error_text("pod", e, pods_loaded())} }
                 } else if !pods_loaded() {
                     LoadingIndicator { message: "Loading pod metrics…".to_string() }
                 }
@@ -133,6 +150,15 @@ pub fn MetricsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
                 }
             }
         }
+    }
+}
+
+/// Red is for errors only.
+fn error_class(error: &str) -> &'static str {
+    if is_absent(error) {
+        "dim node-resource-hint"
+    } else {
+        "page-error"
     }
 }
 

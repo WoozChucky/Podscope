@@ -4,11 +4,16 @@
 //! k8s-openapi does not model metrics.k8s.io, so objects are read as
 //! [`DynamicObject`] and the `usage` map picked out manually.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use kube::api::DynamicObject;
 use kube::core::GroupVersionKind;
 use kube::discovery::ApiResource;
 use kube::{Api, Client};
+
+/// The cluster does not have the metrics API.
+pub const NOT_INSTALLED: &str = "this cluster has no metrics-server";
+/// The user has no permission for the metrics API.
+pub const NOT_ALLOWED: &str = "your user may not read metrics in this cluster";
 
 /// One usage sample: CPU in cores, memory in bytes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,11 +46,31 @@ fn api_res(kind: &str) -> Result<ApiResource> {
 async fn fetch_all(client: &Client, kind: &str) -> Result<Vec<DynamicObject>> {
     let res = api_res(kind)?;
     let api: Api<DynamicObject> = Api::all_with(client.clone(), &res);
-    Ok(api
-        .list(&Default::default())
-        .await
-        .with_context(|| format!("fetching {kind} (is metrics-server installed?)"))?
-        .items)
+    let list = api.list(&Default::default()).await;
+    Ok(list.map_err(|error| read_error(kind, error))?.items)
+}
+
+fn read_error(kind: &str, error: kube::Error) -> anyhow::Error {
+    match &error {
+        kube::Error::Api(status) if status.code == 404 => anyhow::anyhow!(NOT_INSTALLED),
+        kube::Error::Api(status) if status.code == 403 => anyhow::anyhow!(NOT_ALLOWED),
+        _ => anyhow::Error::new(error).context(format!("fetching {kind}")),
+    }
+}
+
+/// The metrics of one object, or `None` if there is no sample of it.
+fn found(
+    kind: &str,
+    result: std::result::Result<DynamicObject, kube::Error>,
+) -> Result<Option<DynamicObject>> {
+    match result {
+        Ok(object) => Ok(Some(object)),
+        // Without the metrics API the answer is also 404, but not with this reason.
+        Err(kube::Error::Api(status)) if status.code == 404 && status.reason == "NotFound" => {
+            Ok(None)
+        }
+        Err(error) => Err(read_error(kind, error)),
+    }
 }
 
 /// The top-level `usage` map of a NodeMetrics object as (cpu, mem).
@@ -96,10 +121,7 @@ pub async fn fetch_nodes(client: &Client) -> Result<Vec<(String, Usage)>> {
 pub async fn fetch_node(client: &Client, name: &str) -> Result<Option<NodeSample>> {
     let res = api_res("NodeMetrics")?;
     let api: Api<DynamicObject> = Api::all_with(client.clone(), &res);
-    Ok(api
-        .get_opt(name)
-        .await
-        .context("fetching node metrics")?
+    Ok(found("NodeMetrics", api.get(name).await)?
         .as_ref()
         .and_then(|object| {
             Some(NodeSample {
@@ -122,10 +144,7 @@ pub async fn fetch_node(client: &Client, name: &str) -> Result<Option<NodeSample
 pub async fn fetch_pod(client: &Client, namespace: &str, name: &str) -> Result<Option<Usage>> {
     let res = api_res("PodMetrics")?;
     let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), namespace, &res);
-    Ok(api
-        .get_opt(name)
-        .await
-        .context("fetching pod metrics")?
+    Ok(found("PodMetrics", api.get(name).await)?
         .as_ref()
         .and_then(pod_usage_of))
 }

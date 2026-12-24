@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use podscope_observability::capacity::NodeCapacity;
 use podscope_observability::cluster_history::{self, History, NodeUsage, Points};
+use podscope_observability::is_absent;
 use podscope_observability::metrics::{self, Usage};
 use podscope_observability::prometheus::unix_now;
 
@@ -121,6 +122,14 @@ pub async fn load_history(
         Ok(Err(e)) => Err(format!("{e:#}")),
         Err(_) => Err("Prometheus did not answer in time".into()),
     }
+}
+
+/// Why there will be no line over time: neither source is there.
+pub fn no_source_text(source: Source, usage_error: Option<&str>) -> Option<String> {
+    let error = usage_error.filter(|error| is_absent(error))?;
+    (source == Source::Samples).then(|| {
+        format!("Nothing to show: {error}, and no Prometheus was found. Everything else works without them.")
+    })
 }
 
 /// The sum of the shown nodes over time.
@@ -418,6 +427,15 @@ pub fn no_line_text(source: Source) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cluster_without_sources_says_so_once() {
+        let absent = Some(metrics::NOT_INSTALLED);
+        assert!(no_source_text(Source::Samples, absent).is_some());
+        assert_eq!(no_source_text(Source::Prometheus, absent), None);
+        assert_eq!(no_source_text(Source::Samples, Some("down")), None);
+        assert_eq!(no_source_text(Source::Samples, None), None);
+    }
 
     fn node(name: &str, is_control_plane: bool) -> NodeCapacity {
         NodeCapacity {

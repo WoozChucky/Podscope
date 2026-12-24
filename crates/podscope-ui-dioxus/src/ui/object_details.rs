@@ -7,6 +7,7 @@ use std::time::Duration;
 use dioxus::prelude::*;
 use podscope_kube::summary::{Card, Condition, Content, Field, State, Tone};
 
+use podscope_core::charts::sample_error_text;
 use podscope_core::object_details::{
     fetch_events_for, sum_container_quantity, tab_for, tabs, yaml_of, EventRow, SummaryPage,
 };
@@ -19,7 +20,7 @@ use crate::rows::RowView;
 use crate::settings;
 use crate::ui::context_menu::{ctx_menu_event, use_menu_ctx, MenuState};
 use crate::ui::icons::Icon;
-use crate::ui::loading::LoadingIndicator;
+use crate::ui::loading::{LoadingIndicator, NoNumbers};
 use crate::ui::object_menu::{toolbar, Jump, Tool, ToolIcon, ToolRun};
 use crate::ui::shell::AssistantIcon;
 use crate::ui::yaml::YamlView;
@@ -588,8 +589,8 @@ fn DrawerMetrics(
     rsx! {
         div { class: "drawer-metrics",
             div { class: "dim node-resource-hint", "metrics.k8s.io · sampled every 15 seconds while this tab is open; samples can repeat." }
-            if let Some(err) = error_value {
-                div { class: "drawer-tab-error", "{err}" }
+            if let Some(error) = error_value {
+                NoNumbers { text: sample_error_text(&error, false), error }
             } else if !loaded_value {
                 LoadingIndicator { message: "Loading metrics…".to_string() }
             } else {

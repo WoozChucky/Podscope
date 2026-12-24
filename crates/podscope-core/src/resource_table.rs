@@ -14,6 +14,7 @@ use kube::Client;
 use podscope_kube::deployment_status::{self, DeploymentStatus};
 use podscope_kube::manifest::{self, Created};
 use podscope_kube::related::Members;
+use podscope_observability::is_absent;
 use podscope_observability::metrics::{self, Usage};
 use serde_json::Value;
 
@@ -120,6 +121,8 @@ pub struct Header {
     /// What the messages about widths take.
     pub key: String,
     pub width: u16,
+    /// Why the column has no values, if that is so in the whole cluster.
+    pub hint: Option<String>,
 }
 
 /// A cell of a column that the user chose.
@@ -362,11 +365,14 @@ impl ResourceTable {
     }
 
     /// Why the table has no CPU and memory: whether it is an error, and the text.
+    /// A cluster without metrics is normal, so only the heads of the columns
+    /// say so, see [`Header::hint`].
     pub fn metrics_text(&self) -> Option<(bool, String)> {
         if !self.has_metrics() {
             return None;
         }
         match &self.metrics_error {
+            Some(e) if is_absent(e) => None,
             Some(e) => Some((true, format!("CPU and memory metrics unavailable: {e}"))),
             None if !self.metrics_loaded => {
                 Some((false, "Loading CPU and memory metrics…".to_string()))
@@ -402,10 +408,17 @@ impl ResourceTable {
                     Some(width) => clamp_column_width((*width).into()),
                     None => default_column_width(&key, label),
                 },
+                hint: self.column_hint(label),
                 key,
             }
         });
         headers.collect()
+    }
+
+    fn column_hint(&self, label: &str) -> Option<String> {
+        let is_usage = self.has_metrics() && matches!(label, "CPU" | "Memory");
+        let error = self.metrics_error.as_ref().filter(|_| is_usage)?;
+        is_absent(error).then(|| format!("No values: {error}"))
     }
 
     /// The chosen columns with their place in the cells of a row.
@@ -1525,6 +1538,29 @@ mod tests {
         );
         assert_eq!(names(&table), ["one", "two", "three"]);
         assert!(table.metrics_text().unwrap().0);
+    }
+
+    #[test]
+    fn a_cluster_without_metrics_is_not_an_error() {
+        let mut table = pods();
+        let hints = |table: &ResourceTable| {
+            let headers = table.headers().into_iter();
+            let hints = headers.filter_map(|h| Some(format!("{}: {}", h.label, h.hint?)));
+            hints.collect::<Vec<_>>()
+        };
+        assert!(hints(&table).is_empty());
+        let absent = Err(anyhow::anyhow!(metrics::NOT_INSTALLED));
+        send(&mut table, TableMessage::Metrics(absent));
+        assert_eq!(table.metrics_text(), None);
+        assert_eq!(
+            hints(&table),
+            [
+                "CPU: No values: this cluster has no metrics-server",
+                "Memory: No values: this cluster has no metrics-server"
+            ]
+        );
+        send(&mut table, TableMessage::Metrics(Ok(HashMap::new())));
+        assert!(hints(&table).is_empty());
     }
 
     #[test]
