@@ -250,7 +250,7 @@ impl PriceList {
             .into_iter()
             .find_map(|(core, gib)| {
                 let listed = size.cores * core + size.gib * gib;
-                (listed > 0.0).then(|| UnitPrices {
+                (listed > 0.0).then_some(UnitPrices {
                     core: core * hourly / listed,
                     gib: gib * hourly / listed,
                 })

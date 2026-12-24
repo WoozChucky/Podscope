@@ -187,7 +187,7 @@ fn weighted_mean(values: [(Option<f64>, f64); 2]) -> Option<f64> {
             weights += weight;
         }
     }
-    (weights > 0.0).then(|| sum / weights)
+    (weights > 0.0).then_some(sum / weights)
 }
 
 fn allocation(window: Window, tallies: HashMap<String, Tally>) -> Allocation {

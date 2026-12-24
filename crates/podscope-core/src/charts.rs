@@ -36,7 +36,7 @@ pub fn axis_ticks(max: f64) -> Vec<f64> {
 
 /// A part of a whole, unless there is no whole.
 pub fn share(part: f64, whole: f64) -> Option<f64> {
-    (whole > 0.0).then(|| part / whole)
+    (whole > 0.0).then_some(part / whole)
 }
 
 // -------------------------------------------------------- time charts ---
