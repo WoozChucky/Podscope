@@ -130,14 +130,18 @@ impl Note {
         let name = format!("{}-{now}-{}.json", interface.name(), std::process::id());
         let path = folder.join(name);
         let file = File::create(&path)?;
-        file.lock()?;
         let mut note = Self {
             path,
             file,
             ended,
             is_failed: false,
         };
-        note.write(None)?;
+        let written = note.file.lock().and_then(|()| note.write(None));
+        if let Err(error) = written {
+            // Nobody could tell what became of this start.
+            note.remove();
+            return Err(error);
+        }
         Ok(note)
     }
 
