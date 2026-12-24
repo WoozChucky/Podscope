@@ -24,3 +24,26 @@ pub fn Icon(name: IconName) -> Element {
         }
     }
 }
+
+/// The symbol of a page or a command, like [`podscope_core::symbols`].
+#[component]
+pub fn Symbol(symbol: String) -> Element {
+    let Some(strokes) = podscope_core::symbols::strokes(&symbol) else {
+        return rsx! { "{symbol}" };
+    };
+    rsx! {
+        svg {
+            class: "symbol",
+            view_box: "0 0 24 24",
+            fill: "none",
+            stroke: "currentColor",
+            stroke_width: "1.8",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            "aria-hidden": "true",
+            for d in strokes {
+                path { d: "{d}" }
+            }
+        }
+    }
+}

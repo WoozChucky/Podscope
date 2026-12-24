@@ -4,14 +4,16 @@
 
 use dioxus::prelude::*;
 
+use podscope_core::grid::{Cell, Shown};
 use podscope_core::helm_releases::{HelmDialog, HelmMessage as M, HelmReleases, HelmRequest};
 use podscope_core::helm_view::{self, ReleaseCommand, ReleaseMenuEntry};
 use podscope_core::k8s::ClusterConn;
-use podscope_integrations::helm::{self, Release};
+use podscope_integrations::helm::Release;
 
 use crate::app::Page;
 use crate::part::{use_part, Part};
 use crate::ui::context_menu::{ctx_menu_event, use_menu_ctx, MenuItem, MenuState};
+use crate::ui::grid_view::{cell_order, fill_cell, text_cell, use_grid_view, Look};
 use crate::ui::helm_details::{copy_items, HelmDetails};
 use crate::ui::helm_ops::{
     HelmInstallDialog, HelmRollbackDialog, HelmUninstallDialog, HelmUpgradeDialog,
@@ -39,13 +41,27 @@ pub fn HelmReleasesPage(
         page.send(M::Namespaces(namespaces));
     }));
     let menu = use_menu_ctx();
+    let grid = use_grid_view(move |message| page.send(M::Grid(message)));
     let state = page.read();
+    let sheet = state.sheet();
+    let columns = cell_order(&sheet.grid);
 
     rsx! {
         div { class: "page",
             div { class: "page-toolbar",
-                h2 { {Page::HelmReleases.title()} }
+                h2 { title: helm_view::VERSIONS_HINT, {Page::HelmReleases.title()} }
+                if state.loaded {
+                    span { class: "toolbar-meta", "{sheet.count_text()}" }
+                }
                 div { class: "toolbar-spacer" }
+                input {
+                    class: "search-box",
+                    r#type: "text",
+                    placeholder: "Filter…",
+                    value: "{sheet.filter()}",
+                    oninput: move |ev: FormEvent| page.send(M::Filter(ev.value())),
+                }
+                {grid.chooser(&sheet.grid)}
                 if state.has_helm() {
                     button {
                         class: "btn primary",
@@ -59,31 +75,25 @@ pub fn HelmReleasesPage(
                         "{helm_view::HELM_MISSING}"
                     }
                 }
-                span { class: "toolbar-meta dim", {helm_view::VERSIONS_HINT} }
             }
             if let Some(e) = &state.error {
                 div { class: "page-error", "{e}" }
             }
-            div { class: "page-body",
+            div { class: "page-body", onresize: move |ev| grid.measured(ev),
                 if !state.loaded {
                     div { class: "page-placeholder",
                         div { class: "spinner" }
                         div { {helm_view::LOADING_RELEASES} }
                     }
                 } else {
-                    table { class: "res-table",
-                        thead {
-                            tr {
-                                for column in helm_view::COLUMNS {
-                                    th { {column} }
+                    if !sheet.is_empty() {
+                        {grid.table(&sheet.grid, Look::default(), rsx! {
+                            tbody {
+                                for (release, cells) in sheet.shown() {
+                                    {release_row(release, cells, &columns, state.is_selected(release), page, menu)}
                                 }
                             }
-                        }
-                        tbody {
-                            for release in state.shown() {
-                                {release_row(release, state.is_selected(release), page, menu)}
-                            }
-                        }
+                        })}
                     }
                     if let Some(text) = state.empty_text() {
                         div { class: "page-placeholder",
@@ -123,11 +133,17 @@ pub fn HelmReleasesPage(
 
 fn release_row(
     release: &Release,
+    cells: &[Cell],
+    columns: &[Shown],
     is_selected: bool,
     page: Part<HelmReleases>,
     menu: MenuState,
 ) -> Element {
-    let dot = helm::status_dot(&release.status);
+    let cell = |column: &Shown| {
+        // The column says how long ago it was, and the tooltip when.
+        let tip = (column.name == "Updated").then(|| release.updated.clone());
+        text_cell(&cells[column.index].view, column.is_number, tip)
+    };
     let (opened, target) = (release.clone(), release.clone());
     rsx! {
         tr {
@@ -137,18 +153,8 @@ fn release_row(
             oncontextmenu: move |ev: MouseEvent| {
                 ctx_menu_event(ev, menu, row_menu(&target, page));
             },
-            td { span { class: "dim", "{release.namespace}" } }
-            td { "{release.name}" }
-            td { "{release.revision}" }
-            td {
-                div { class: "cell-status",
-                    span { class: "status-dot {dot}" }
-                    span { "{release.status}" }
-                }
-            }
-            td { {helm_view::chart_text(release)} }
-            td { "{release.app_version}" }
-            td { span { class: "dim", title: "{release.updated}", {helm::when(&release.updated)} } }
+            {columns.iter().map(cell)}
+            {fill_cell()}
         }
     }
 }

@@ -19,7 +19,7 @@ use podscope_settings::{load_panel_width, save_panel_width, PanelKind};
 
 use crate::frame::Main;
 use crate::theme::colors;
-use crate::widgets::{button, column, dot, focus_line, hint, row, sends};
+use crate::widgets::{button, column, dot, focus_line, hint, row, sends, symbol};
 use crate::{cluster_menu, hotbar};
 
 /// The title of the first part.
@@ -120,7 +120,9 @@ impl Sidebar {
             .h(ROW_HEIGHT)
             .w_full()
             .gap(px(9.0))
-            .px(px(14.0))
+            .pl(px(14.0))
+            // The scrollbar lies over the end of the row.
+            .pr(px(18.0))
             .text_size(px(13.5))
             .cursor_pointer()
             .hover(|style| style.bg(rgba(p.hover)))
@@ -165,20 +167,21 @@ impl Sidebar {
         };
         let indent = [14.0, 30.0, 46.0][nav.depth.min(2)];
         let icon = nav.icon.map(|icon| {
-            let icon = div().w(px(16.0)).text_size(px(13.0)).child(icon);
-            icon.flex_none().text_center().opacity(0.85)
+            symbol(&icon, 16.0)
+                .w(px(16.0))
+                .when(!is_active, |this| this.text_color(rgba(p.text_secondary)))
         });
         let id = format!("nav-{index}-{}", nav.label);
+        let room = f32::from(self.width) - indent - 18.0 - 48.0;
+        let is_cut = nav.label.chars().count() as f32 * 7.0 > room;
         let entry = self
             .entry(id, &nav.label, is_active, cx)
             .test_support()
             .pl(px(indent))
+            .when(is_cut, |this| this.tooltip(hint(nav.label.clone())))
             .children(icon)
             .child(div().flex_1().truncate().child(nav.label))
-            .children(caret.map(|caret| {
-                let caret = div().text_size(px(10.0)).child(caret);
-                caret.text_color(rgba(p.text_dimmed))
-            }));
+            .children(caret.map(|caret| symbol(caret, 14.0).text_color(rgba(p.text_dimmed))));
         match nav.action {
             NavAction::Show(page) => hotbar::draggable(entry, &page)
                 .on_click(sends(&self.main, move || M::ShowPage(page.clone())))

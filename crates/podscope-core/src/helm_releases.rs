@@ -6,6 +6,7 @@ use anyhow::Result;
 use podscope_integrations::helm::{self, Release, ReleaseResource};
 use podscope_integrations::helm_cli::{self, HistoryEntry};
 
+use crate::grid::{Cell, Column, Grid, GridMessage, Sheet};
 use crate::helm_view::{
     self, find_release, install_namespace, no_releases_text, notes_text, release_resources,
     release_tabs, revision_key, same_release, shown_tab, user_values, visible_releases, HelmTab,
@@ -31,6 +32,7 @@ pub struct HelmReleases {
     conn: ClusterConn,
     namespaces: Vec<String>,
     releases: Vec<Release>,
+    sheet: Sheet<Release>,
     /// Whether the first list is there, or has failed. It carries the history
     /// of every release and can take seconds.
     pub loaded: bool,
@@ -46,6 +48,9 @@ pub struct HelmReleases {
 
 pub enum HelmMessage {
     Namespaces(Vec<String>),
+    Filter(String),
+    /// Something about the columns.
+    Grid(GridMessage),
     Listed(Result<Vec<Release>>),
     Open(Release),
     CloseDetails,
@@ -75,6 +80,10 @@ impl HelmReleases {
             conn,
             namespaces,
             releases: Vec::new(),
+            sheet: Sheet::new(Grid::load(
+                "helm:releases",
+                Column::all(&helm_view::COLUMNS),
+            )),
             loaded: false,
             error: None,
             selected: None,
@@ -93,9 +102,28 @@ impl HelmReleases {
         helm_cli::available()
     }
 
-    /// The releases in the chosen namespaces.
-    pub fn shown(&self) -> Vec<&Release> {
-        visible_releases(&self.releases, &self.namespaces)
+    /// The releases in the chosen namespaces, as the table has them.
+    pub fn sheet(&self) -> &Sheet<Release> {
+        &self.sheet
+    }
+
+    fn fill_sheet(&mut self) {
+        let shown = visible_releases(&self.releases, &self.namespaces);
+        let rows = shown.into_iter().map(|release| {
+            let updated = helm::when(&release.updated).to_string();
+            let cells = vec![
+                Cell::dim(&release.namespace),
+                Cell::text(&release.name),
+                Cell::text(release.revision.to_string()),
+                Cell::state(&release.status, helm::status_dot(&release.status)),
+                Cell::text(helm_view::chart_text(release)),
+                Cell::text(&release.app_version),
+                Cell::dim(updated),
+            ];
+            (release.clone(), cells)
+        });
+        let rows = rows.collect();
+        self.sheet.set_rows(rows);
     }
 
     pub fn is_selected(&self, release: &Release) -> bool {
@@ -105,8 +133,11 @@ impl HelmReleases {
 
     /// What to show instead of rows, if there are none and nothing went wrong.
     pub fn empty_text(&self) -> Option<&'static str> {
-        let is_empty = self.loaded && self.error.is_none() && self.shown().is_empty();
-        is_empty.then(|| no_releases_text(&self.namespaces))
+        let is_empty = self.loaded && self.error.is_none() && self.sheet.is_empty();
+        is_empty.then(|| match self.sheet.total() {
+            0 => no_releases_text(&self.namespaces),
+            _ => "No Helm releases match the filter",
+        })
     }
 
     /// Lists the releases now and from time to time.
@@ -130,6 +161,7 @@ impl HelmReleases {
         }
         self.releases = releases;
         self.error = None;
+        self.fill_sheet();
     }
 
     fn select_tab(&mut self, tab: HelmTab) {
@@ -161,7 +193,12 @@ impl Model for HelmReleases {
     fn update(&mut self, message: HelmMessage, cx: &mut Context<Self>) {
         use HelmMessage as M;
         match message {
-            M::Namespaces(namespaces) => self.namespaces = namespaces,
+            M::Namespaces(namespaces) => {
+                self.namespaces = namespaces;
+                self.fill_sheet();
+            }
+            M::Filter(text) => self.sheet.set_filter(text),
+            M::Grid(message) => self.sheet.update(message, cx),
             M::Listed(result) => {
                 self.loaded = true;
                 match result {
@@ -360,15 +397,18 @@ mod tests {
         );
         assert_eq!(page.error, None);
         send(&mut page, HelmMessage::Listed(Err(anyhow!("timeout"))));
-        assert_eq!(page.shown().len(), 1);
+        assert_eq!(page.sheet().len(), 1);
     }
 
     #[test]
     fn the_page_shows_the_chosen_namespaces() {
         let mut page = page(vec![release("shop", "web"), release("blog", "web")]);
-        assert_eq!(page.shown().len(), 2);
+        assert_eq!(page.sheet().len(), 2);
         send(&mut page, HelmMessage::Namespaces(vec!["blog".into()]));
-        assert_eq!(page.shown(), [&release("blog", "web")]);
+        assert_eq!(page.sheet().row(0).unwrap().0, &release("blog", "web"));
+        send(&mut page, HelmMessage::Filter("shop".into()));
+        assert_eq!(page.empty_text(), Some("No Helm releases match the filter"));
+        send(&mut page, HelmMessage::Filter(String::new()));
         send(&mut page, HelmMessage::Namespaces(vec!["empty".into()]));
         assert_eq!(
             page.empty_text(),

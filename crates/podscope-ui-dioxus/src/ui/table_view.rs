@@ -132,10 +132,9 @@ impl TableView {
         self.focused.set(Some(place));
     }
 
-    /// What to draw of a table with this many rows. `keep` are places that are
-    /// always drawn.
-    pub fn pieces(self, len: usize, keep: &[usize]) -> Vec<Piece> {
-        pieces(len, *self.seen.read(), *self.focused.peek(), keep)
+    /// What to draw of a table with this many rows.
+    pub fn pieces(self, len: usize) -> Vec<Piece> {
+        pieces(len, *self.seen.read(), *self.focused.peek())
     }
 
     /// An empty row in the place of those that are left out. Its stripes let it
@@ -159,7 +158,7 @@ impl TableView {
     }
 }
 
-fn pieces(len: usize, seen: Seen, focused: Option<usize>, keep: &[usize]) -> Vec<Piece> {
+fn pieces(len: usize, seen: Seen, focused: Option<usize>) -> Vec<Piece> {
     if len <= FEW {
         return vec![Piece::Rows(0..len)];
     }
@@ -169,7 +168,6 @@ fn pieces(len: usize, seen: Seen, focused: Option<usize>, keep: &[usize]) -> Vec
     let in_view = first.saturating_sub(SPARE)..first + seen.count + SPARE;
     let mut wanted = vec![0..NEAR, in_view, len - NEAR..len];
     wanted.extend(focused.map(|place| around(place, NEAR)));
-    wanted.extend(keep.iter().map(|place| around(*place, 0)));
     wanted.sort_by_key(|places| places.start);
 
     let mut pieces = Vec::new();
@@ -198,41 +196,6 @@ pub fn row_class(place: usize, is_selected: bool) -> &'static str {
     }
 }
 
-/// The places of the texts that need the most room, a few for each column. They
-/// decide how wide the columns of a table without fixed widths are.
-pub fn widest<'a>(rows: impl Iterator<Item = Vec<&'a str>>) -> Vec<usize> {
-    const FOR_EACH: usize = 2;
-    let mut columns: Vec<Vec<(usize, usize)>> = Vec::new();
-    for (place, texts) in rows.enumerate() {
-        columns.resize(columns.len().max(texts.len()), Vec::new());
-        for (widest, text) in columns.iter_mut().zip(texts) {
-            let width = rough_width(text);
-            let before = widest.iter().take_while(|(other, _)| *other >= width);
-            let at = before.count();
-            if at < FOR_EACH {
-                widest.insert(at, (width, place));
-                widest.truncate(FOR_EACH);
-            }
-        }
-    }
-    let mut places: Vec<_> = columns.into_iter().flatten().map(|(_, p)| p).collect();
-    places.sort_unstable();
-    places.dedup();
-    places
-}
-
-/// How wide a text is compared with others. Letters differ a lot in that.
-fn rough_width(text: &str) -> usize {
-    let width = |letter| match letter {
-        'i' | 'j' | 'l' | 'I' | '.' | ',' | ':' | ';' | '\'' | '|' => 2,
-        'f' | 'r' | 't' | ' ' | '-' | '/' | '(' | ')' => 3,
-        'm' | 'w' | 'M' | 'W' | '@' | '%' => 7,
-        'A'..='Z' => 6,
-        _ => 5,
-    };
-    text.chars().map(width).sum()
-}
-
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -258,15 +221,15 @@ mod tests {
 
     #[test]
     fn a_short_table_has_all_its_rows() {
-        assert_eq!(pieces(0, seen(0), None, &[]), [Piece::Rows(0..0)]);
-        let all = pieces(FEW, seen(100), Some(3), &[7]);
+        assert_eq!(pieces(0, seen(0), None), [Piece::Rows(0..0)]);
+        let all = pieces(FEW, seen(100), Some(3));
         assert_eq!(all, [Piece::Rows(0..FEW)]);
     }
 
     #[test]
     fn a_long_table_has_the_rows_in_view_and_its_ends() {
         assert_eq!(
-            pieces(5000, seen(0), None, &[]),
+            pieces(5000, seen(0), None),
             [
                 Piece::Rows(0..70),
                 Piece::Space(70..4992),
@@ -274,7 +237,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            pieces(5000, seen(1000), None, &[]),
+            pieces(5000, seen(1000), None),
             [
                 Piece::Rows(0..8),
                 Piece::Space(8..960),
@@ -284,7 +247,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            pieces(5000, seen(4970), None, &[]),
+            pieces(5000, seen(4970), None),
             [
                 Piece::Rows(0..8),
                 Piece::Space(8..4930),
@@ -294,11 +257,10 @@ mod tests {
     }
 
     #[test]
-    fn the_focus_and_the_widest_texts_stay() {
-        let pieces = pieces(5000, seen(1000), Some(2000), &[3, 500]);
+    fn the_row_with_the_focus_stays() {
+        let pieces = pieces(5000, seen(1000), Some(2000));
         assert!(pieces.contains(&Piece::Rows(1992..2009)));
-        assert!(pieces.contains(&Piece::Rows(500..501)));
-        assert_eq!(drawn(&pieces), 8 + 1 + 110 + 17 + 8);
+        assert_eq!(drawn(&pieces), 8 + 110 + 17 + 8);
     }
 
     #[test]
@@ -307,7 +269,7 @@ mod tests {
             for first in [0, 8, 48, 160, 240, 4999, 9000] {
                 for focused in [None, Some(0), Some(100), Some(6000)] {
                     let mut next = 0;
-                    for piece in pieces(len, seen(first), focused, &[0, 150, 7000]) {
+                    for piece in pieces(len, seen(first), focused) {
                         let (Piece::Rows(places) | Piece::Space(places)) = piece;
                         assert_eq!(places.start, next);
                         assert!(places.end > next);
@@ -322,7 +284,7 @@ mod tests {
     /// Rows can go while the page still tells what was in view before.
     #[test]
     fn a_table_that_became_shorter_shows_its_end() {
-        let pieces = pieces(300, seen(4000), None, &[]);
+        let pieces = pieces(300, seen(4000), None);
         assert_eq!(pieces.last(), Some(&Piece::Rows(260..300)));
     }
 
@@ -334,7 +296,7 @@ mod tests {
         fn table(shared: Rc<Cell<Option<TableView>>>) -> Element {
             let view = use_table_view();
             shared.set(Some(view));
-            let rows = view.pieces(5000, &[]).into_iter();
+            let rows = view.pieces(5000).into_iter();
             let rows = rows.flat_map(|piece| match piece {
                 Piece::Space(places) => vec![view.space(&places, 1)],
                 Piece::Rows(places) => places
@@ -372,19 +334,5 @@ mod tests {
         assert_eq!(row_class(0, false), "");
         assert_eq!(row_class(1, false), "stripe");
         assert_eq!(row_class(1, true), "selected");
-    }
-
-    #[test]
-    fn the_widest_texts_are_found_for_each_column() {
-        let rows = [
-            vec!["a", "Ready"],
-            vec!["mmmm", "Not ready"],
-            vec!["iiiiii", "Ready"],
-            vec!["a-long-name", "Ready"],
-            vec!["b", ""],
-        ];
-        // The two widest names, and the two widest states.
-        assert_eq!(widest(rows.into_iter()), [0, 1, 3]);
-        assert!(widest(std::iter::empty()).is_empty());
     }
 }

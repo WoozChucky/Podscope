@@ -4,18 +4,20 @@
 use std::rc::Rc;
 
 use dioxus::prelude::*;
+use podscope_core::grid::Shown;
 use podscope_core::object_panel::PanelMessage;
 use podscope_core::resource_table::{
-    ColumnChoice, Creating, Header, Insights, ResourceTable, TableCell, TableMessage as M,
+    Creating, Insights, ResourceTable, TableCell, TableMessage as M,
 };
 
 use crate::actions;
 use crate::app::{AskSeed, Page};
 use crate::k8s::ClusterConn;
 use crate::part::{use_part, Part};
-use crate::rows::{CellView, RowView};
+use crate::rows::RowView;
 use crate::ui::context_menu::{ctx_menu_event, use_menu_ctx, MenuState};
 use crate::ui::dock::DockRequest;
+use crate::ui::grid_view::{cell_order, fill_cell, grid_cell, use_grid_view, GridView, Look};
 use crate::ui::loading::LoadingIndicator;
 use crate::ui::object_details::ObjectDetails;
 use crate::ui::object_menu::{
@@ -31,14 +33,6 @@ pub struct SeparateWindow;
 
 pub fn use_main_window() -> bool {
     use_hook(|| try_consume_context::<SeparateWindow>().is_none())
-}
-
-/// A column that is being resized with the mouse.
-#[derive(Clone, Debug, PartialEq)]
-struct ColumnDrag {
-    key: String,
-    start_x: f64,
-    start_width: u16,
 }
 
 #[component]
@@ -74,8 +68,7 @@ pub fn ResourceListPage(
     let send = use_callback(move |message| table.send(M::Panel(message)));
 
     let menu = use_menu_ctx();
-    let columns_open = use_signal(|| false);
-    let mut drag = use_signal(|| None::<ColumnDrag>);
+    let grid = use_grid_view(move |message| table.send(M::Grid(message)));
 
     let state = table.read();
     let panel = &state.panel;
@@ -101,25 +94,25 @@ pub fn ResourceListPage(
 
     rsx! {
         div { class: "page",
-            {toolbar(&state, table, columns_open)}
+            {toolbar(&state, table, grid)}
             if let Some(error) = &state.error {
                 div { class: "page-error", "{error}" }
             }
             match state.metrics_text() {
                 Some((true, text)) => rsx! { div { class: "page-error", "{text}" } },
                 Some((false, text)) => rsx! {
-                    div { class: "toolbar-meta dim", role: "status", "{text}" }
+                    div { class: "page-note", role: "status", "{text}" }
                 },
                 None => rsx! {},
             }
             if let Some((ok, text)) = &panel.status {
                 div { class: if *ok { "page-status ok" } else { "page-status err" }, "{text}" }
             }
-            div { class: "page-body",
+            div { class: "page-body", onresize: move |ev| grid.measured(ev),
                 if let Some(insights) = state.insights() {
                     {insights_bar(insights)}
                 }
-                {rows_table(&state, table, menu, drag, send)}
+                {rows_table(&state, table, grid, menu, send)}
                 if let Some(message) = state.loading_text() {
                     LoadingIndicator { message }
                 } else if let Some(text) = state.empty_text() {
@@ -132,36 +125,16 @@ pub fn ResourceListPage(
             {details}
             {panel_dialogs(panel, send)}
             if let Some(creating) = state.creating.clone() {
-                {create_dialog(creating, table)}
+                {create_dialog(creating, state.example(), table)}
             }
             if state.asking_to_delete {
                 {delete_dialog(&state, table)}
-            }
-            if drag().is_some() {
-                div {
-                    class: "table-resize-overlay",
-                    onmousemove: move |ev: MouseEvent| {
-                        if let Some(drag) = drag() {
-                            let moved = ev.client_coordinates().x - drag.start_x;
-                            let width = f64::from(drag.start_width) + moved;
-                            table.send(M::SetWidth(drag.key, width.round() as i32));
-                        }
-                    },
-                    onmouseup: move |_| {
-                        drag.set(None);
-                        table.send(M::SaveWidths);
-                    },
-                }
             }
         }
     }
 }
 
-fn toolbar(
-    state: &ResourceTable,
-    table: Part<ResourceTable>,
-    mut columns_open: Signal<bool>,
-) -> Element {
+fn toolbar(state: &ResourceTable, table: Part<ResourceTable>, grid: GridView) -> Element {
     let deleting = state.deleting;
     rsx! {
         div { class: "page-toolbar",
@@ -203,98 +176,12 @@ fn toolbar(
                 value: "{state.filter}",
                 oninput: move |ev: FormEvent| table.send(M::Filter(ev.value())),
             }
-            div { class: "column-chooser",
-                button {
-                    class: "btn column-chooser-button",
-                    title: "Choose visible columns",
-                    aria_label: "Choose visible columns",
-                    onclick: move |_| columns_open.toggle(),
-                    "Columns ▾"
-                }
-                if columns_open() {
-                    div {
-                        class: "column-chooser-backdrop",
-                        onclick: move |_| columns_open.set(false),
-                    }
-                    div {
-                        class: "column-chooser-panel",
-                        onkeydown: move |ev: KeyboardEvent| {
-                            if ev.key() == keyboard_types::Key::Escape {
-                                columns_open.set(false);
-                            }
-                        },
-                        div { class: "column-chooser-title", "Visible columns" }
-                        for choice in state.column_choices() {
-                            {column_choice(choice, table)}
-                        }
-                        button {
-                            class: "column-chooser-reset",
-                            onclick: move |_| table.send(M::ResetColumns),
-                            "Reset visible columns"
-                        }
-                        button {
-                            class: "column-chooser-reset",
-                            onclick: move |_| table.send(M::ResetWidths),
-                            "Reset column widths"
-                        }
-                    }
-                }
-            }
+            {grid.chooser(state.grid())}
             button {
                 class: "btn primary",
                 title: "Create a resource from a YAML manifest",
                 onclick: move |_| table.send(M::OpenCreate),
                 "+ Create"
-            }
-        }
-    }
-}
-
-fn column_choice(choice: ColumnChoice, table: Part<ResourceTable>) -> Element {
-    let ColumnChoice {
-        name,
-        shown,
-        can_move_up,
-        can_move_down,
-    } = choice;
-    let shift = {
-        let name = name.clone();
-        move |later| {
-            let name = name.clone();
-            move |_: MouseEvent| {
-                let name = name.clone();
-                table.send(M::MoveColumn { name, later });
-            }
-        }
-    };
-    let toggled = name.clone();
-    rsx! {
-        div { key: "{name}", class: "column-chooser-entry",
-            label { class: "column-chooser-row",
-                input {
-                    r#type: "checkbox",
-                    checked: shown,
-                    onchange: move |ev: FormEvent| {
-                        table.send(M::ShowColumn(toggled.clone(), ev.checked()));
-                    },
-                }
-                span { "{name}" }
-            }
-            div { class: "column-reorder-buttons",
-                button {
-                    class: "column-reorder-button",
-                    title: "Move column earlier",
-                    disabled: !can_move_up,
-                    onclick: shift(false),
-                    "↑"
-                }
-                button {
-                    class: "column-reorder-button",
-                    title: "Move column later",
-                    disabled: !can_move_down,
-                    onclick: shift(true),
-                    "↓"
-                }
             }
         }
     }
@@ -354,116 +241,46 @@ fn insights_bar(insights: &Insights) -> Element {
 fn rows_table(
     state: &ResourceTable,
     table: Part<ResourceTable>,
+    grid: GridView,
     menu: MenuState,
-    drag: Signal<Option<ColumnDrag>>,
     send: Callback<PanelMessage>,
 ) -> Element {
-    let headers = state.headers();
-    let widths = headers.iter().map(|header| u32::from(header.width));
-    let table_width = 34 + widths.sum::<u32>();
-    // Those with the tick boxes and the rest of the width, too.
-    let columns = headers.len() + 2;
-    rsx! {
-        table {
-            class: "res-table res-table-resizable res-table-placed",
-            style: "width: 100%; min-width: {table_width}px; table-layout: fixed;",
-            // Not all rows are there, so screen readers need their number.
-            aria_rowcount: state.len() as i64 + 1,
-            colgroup {
-                col { style: "width: 34px;" }
-                for header in &headers {
-                    col { style: "width: {header.width}px;" }
-                }
-                col {}
+    let look = Look {
+        class: "res-table-placed",
+        hint: &|name| state.column_hint(name),
+        ticks: Some(rsx! {
+            input {
+                r#type: "checkbox",
+                title: "Select all visible resources",
+                checked: state.all_checked(),
+                disabled: state.deleting,
+                onchange: move |ev: FormEvent| table.send(M::CheckAll(ev.checked())),
             }
-            thead {
-                tr { aria_rowindex: 1,
-                    th { class: "select-col",
-                        input {
-                            r#type: "checkbox",
-                            title: "Select all visible resources",
-                            checked: state.all_checked(),
-                            disabled: state.deleting,
-                            onchange: move |ev: FormEvent| table.send(M::CheckAll(ev.checked())),
-                        }
-                    }
-                    for header in headers {
-                        {column_header(header, table, drag)}
-                    }
-                    th { class: "table-fill-column" }
-                }
-            }
-            TableRows { table, columns, menu, send }
-        }
-    }
-}
-
-fn column_header(
-    header: Header,
-    table: Part<ResourceTable>,
-    mut drag: Signal<Option<ColumnDrag>>,
-) -> Element {
-    let Header {
-        text,
-        label,
-        sort,
-        key,
-        width,
-        hint,
-    } = header;
-    let dragged = key.clone();
-    rsx! {
-        th {
-            class: "sortable resizable-column",
-            title: hint,
-            style: "width: {width}px;",
-            onclick: move |_| table.send(M::Sort(sort)),
-            "{text}"
-            button {
-                r#type: "button",
-                class: "column-resizer",
-                title: "Resize {label} column",
-                aria_label: "Resize {label} column",
-                onmousedown: move |ev: MouseEvent| {
-                    ev.stop_propagation();
-                    drag.set(Some(ColumnDrag {
-                        key: dragged.clone(),
-                        start_x: ev.client_coordinates().x,
-                        start_width: width,
-                    }));
-                },
-                onclick: move |ev: MouseEvent| ev.stop_propagation(),
-                onkeydown: move |ev: KeyboardEvent| {
-                    let by = match ev.key() {
-                        keyboard_types::Key::ArrowLeft => -16,
-                        keyboard_types::Key::ArrowRight => 16,
-                        _ => return,
-                    };
-                    ev.prevent_default();
-                    table.send(M::ChangeWidth(key.clone(), by));
-                },
-            }
-        }
-    }
+        }),
+        // Not all rows are there, so screen readers need their number.
+        rows: Some(state.len()),
+        ..Look::default()
+    };
+    grid.table(state.grid(), look, rsx! { TableRows { table, menu, send } })
 }
 
 /// The rows in view. Scrolling draws only these again and not the whole page.
 #[component]
-fn TableRows(
-    table: Part<ResourceTable>,
-    columns: usize,
-    menu: MenuState,
-    send: Callback<PanelMessage>,
-) -> Element {
+fn TableRows(table: Part<ResourceTable>, menu: MenuState, send: Callback<PanelMessage>) -> Element {
     let view = use_table_view();
     let state = table.read();
-    let pieces = view.pieces(state.len(), &[]).into_iter();
+    let columns = cell_order(state.grid());
+    // With the tick boxes and what is left over.
+    let count = columns.len() + 2;
+    let pieces = view.pieces(state.len()).into_iter();
     let rows = pieces.flat_map(|piece| match piece {
-        Piece::Space(places) => vec![view.space(&places, columns)],
+        Piece::Space(places) => vec![view.space(&places, count)],
         Piece::Rows(places) => {
             let rows = places.filter_map(|place| Some((place, state.row(place)?)));
-            rows.map(|(place, row)| table_row(&state, table, place, row, view, menu, send))
-                .collect()
+            rows.map(|(place, row)| {
+                table_row(&state, table, place, row, &columns, view, menu, send)
+            })
+            .collect()
         }
     });
     rsx! {
@@ -471,11 +288,13 @@ fn TableRows(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn table_row(
     state: &ResourceTable,
     table: Part<ResourceTable>,
     place: usize,
     row: &RowView,
+    columns: &[Shown],
     view: TableView,
     menu: MenuState,
     send: Callback<PanelMessage>,
@@ -512,22 +331,18 @@ fn table_row(
                     onchange: move |ev: FormEvent| table.send(M::Check(key.clone(), ev.checked())),
                 }
             }
-            if state.namespaced() {
-                td { span { class: "dim", "{row.namespace}" } }
+            for column in columns {
+                {used_cell(state.cell_at(row, column.index), column)}
             }
-            td { "{row.name}" }
-            for cell in state.cells(row) {
-                {used_cell(cell)}
-            }
-            td { class: "table-fill-column" }
+            {fill_cell()}
         }
     }
 }
 
 /// A cell, with a bar for how much of a node is used.
-fn used_cell(cell: TableCell) -> Element {
+fn used_cell(cell: TableCell, column: &Shown) -> Element {
     let Some(percent) = cell.used else {
-        return render_cell(&cell.cell);
+        return grid_cell(&cell.cell, column);
     };
     let text = &cell.cell.text;
     let width = percent.clamp(0.0, 100.0);
@@ -549,28 +364,16 @@ fn used_cell(cell: TableCell) -> Element {
     }
 }
 
-/// Render one table cell (optionally with a leading status dot).
-pub fn render_cell(c: &CellView) -> Element {
-    match c.dot {
-        Some(dot) => rsx! {
-            td {
-                div { class: "cell-status",
-                    span { class: "status-dot {dot}" }
-                    span { class: "{c.class}", "{c.text}" }
-                }
-            }
-        },
-        None => rsx! {
-            td { span { class: "{c.class}", "{c.text}" } }
-        },
-    }
-}
-
-fn create_dialog(creating: Creating, table: Part<ResourceTable>) -> Element {
+fn create_dialog(
+    creating: Creating,
+    example: Option<String>,
+    table: Part<ResourceTable>,
+) -> Element {
     rsx! {
         YamlEditorModal {
             title: "Create resource from YAML".to_string(),
             initial: String::new(),
+            example,
             apply_label: creating.apply_label(),
             error: creating.error,
             busy: creating.busy,

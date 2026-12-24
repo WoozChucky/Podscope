@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use podscope_core::actions::{also_deleted, with_replicas, Action};
 use podscope_core::clipboard::copy;
+use podscope_core::example;
 use podscope_core::object_menu::{kind_of, ValueEntry};
 use podscope_core::object_panel::{ObjectPanel, PanelMessage, Values};
 use podscope_core::port_forward_view::forward_request;
@@ -60,6 +61,7 @@ pub fn draw(table: &Table, window: &mut Window, cx: &mut App) -> Vec<AnyElement>
     let mut open = draw_panel(&Owner::Resources(table.clone()), window, cx);
     let model = table.read(cx).model();
     let creating = model.creating.clone();
+    let example = creating.as_ref().and_then(|_| model.example());
     let deleting = model.asking_to_delete.then(|| delete_list(model));
     let sends = |message: fn() -> M| -> Cancel {
         let table = table.clone();
@@ -71,6 +73,7 @@ pub fn draw(table: &Table, window: &mut Window, cx: &mut App) -> Vec<AnyElement>
             id: "create-yaml",
             title: "Create resource from YAML".into(),
             initial: String::new(),
+            example,
             apply_label: creating.apply_label(),
             error: creating.error,
             busy: creating.busy,
@@ -113,6 +116,7 @@ pub fn draw_panel(owner: &Owner, window: &mut Window, cx: &mut App) -> Vec<AnyEl
             initial: editing.initial,
             error: editing.error,
             busy: editing.busy,
+            example: None,
             apply_label: "Apply",
             apply: Rc::new(move |yaml, cx| owner.send(PanelMessage::ApplyEdit(yaml), cx)),
             cancel: sends(|| PanelMessage::CancelEdit),
@@ -400,6 +404,8 @@ struct YamlForm {
     id: &'static str,
     title: String,
     initial: String,
+    /// What can be put in as long as there is no text.
+    example: Option<String>,
     error: Option<String>,
     busy: bool,
     apply_label: &'static str,
@@ -427,6 +433,21 @@ impl YamlForm {
         } else {
             self.apply_label
         };
+        let is_empty = editor.read(cx).value().is_empty();
+        let example = self.example.filter(|_| is_empty).map(|text| {
+            let editor = editor.clone();
+            row()
+                .mt(px(8.0))
+                .gap(px(8.0))
+                .text_size(px(12.0))
+                .text_color(rgba(p.text_dimmed))
+                .child(example::HINT)
+                .child(
+                    button("example", example::INSERT).on_click(move |_, window, cx| {
+                        editor.update(cx, |editor, cx| editor.set_value(text.clone(), window, cx));
+                    }),
+                )
+        });
         let buttons = vec![
             cancel_button(&cancel),
             button("apply", label)
@@ -443,6 +464,7 @@ impl YamlForm {
                     .h(px(440.0))
                     .bg(rgba(p.bg_code)),
             )
+            .children(example)
             .children(self.error.map(|text| error(text, cx)));
         let modal = Modal {
             id: self.id,

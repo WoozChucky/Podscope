@@ -14,13 +14,14 @@ use podscope_core::cost_page::{
 use podscope_core::cost_view::{
     bucket_tick, efficiency_detail, efficiency_note, efficiency_text, fmt_if_measured, fmt_percent,
     fmt_tick, fmt_usd, is_over, moved, namespace_label, no_cost_text, reading_text, refresh_text,
-    stack, totals_note, window_label, Chart, Column, Entry, Figures, Readout, Series, Sort, Stats,
-    View, INSTALL_URL, NAMED, OVER_MARK, OVER_REQUESTS, PROVIDERS,
+    stack, totals_note, window_label, Chart, Column, Entry, Figures, Readout, Series, Stats, View,
+    INSTALL_URL, NAMED, OVER_MARK, OVER_REQUESTS, PROVIDERS,
 };
 
 use crate::cost::{self, estimate, Trend};
 use crate::k8s::ClusterConn;
 use crate::part::{use_part, Part};
+use crate::ui::grid_view::{cell_order, fill_cell, use_grid_view, GridView, Look};
 use crate::ui::loading::LoadingIndicator;
 
 #[component]
@@ -36,6 +37,7 @@ pub fn CostMonitoringPage(conn: ClusterConn) -> Element {
             }
         },
     );
+    let grid = use_grid_view(move |message| page.send(M::Grid(message)));
     let state = page.read();
     let window = state.window();
     rsx! {
@@ -72,7 +74,7 @@ pub fn CostMonitoringPage(conn: ClusterConn) -> Element {
                     {COST_SETTINGS}
                 }
             }
-            div { class: "page-body", {content(&state, page)} }
+            div { class: "page-body", {content(&state, grid, page)} }
             if state.settings.is_some() {
                 CostSettingsDialog { page }
             }
@@ -80,7 +82,7 @@ pub fn CostMonitoringPage(conn: ClusterConn) -> Element {
     }
 }
 
-fn content(state: &CostPage, page: Part<CostPage>) -> Element {
+fn content(state: &CostPage, grid: GridView, page: Part<CostPage>) -> Element {
     let window = state.window();
     match state.view() {
         View::Looking => rsx! {
@@ -130,7 +132,7 @@ fn content(state: &CostPage, page: Part<CostPage>) -> Element {
             if let Some(shown) = state.shown() {
                 {stat_row(figures, &shown.stats)}
                 CostChart { chart: shown.chart.clone(), trend: figures.trend.clone() }
-                {cost_table(shown, figures.measured, state.sort(), page)}
+                {cost_table(state, shown, figures.measured, grid)}
             }
         },
     }
@@ -445,54 +447,31 @@ fn series_class(series: Series) -> &'static str {
     }
 }
 
-fn cost_table(shown: &Shown, measured: bool, sort: Sort, page: Part<CostPage>) -> Element {
+fn cost_table(state: &CostPage, shown: &Shown, measured: bool, view: GridView) -> Element {
     let rows = &shown.rows;
+    let grid = state.grid();
+    let columns = cell_order(grid);
+    let look = Look {
+        class: "cost-table",
+        ..Look::default()
+    };
     rsx! {
-        div { class: "ov-section-title", {TABLE_TITLE} }
-        table { class: "res-table cost-table",
-            thead {
-                tr {
-                    for column in Column::ALL {
-                        th {
-                            key: "{column.label()}",
-                            class: if column != Column::Namespace { "num" },
-                            aria_sort: aria_sort(sort, column),
-                            button {
-                                r#type: "button",
-                                class: "cost-sort",
-                                onclick: move |_| page.send(M::Sort(column)),
-                                if column == Column::Namespace { "{column.label()}" }
-                                span { class: "cost-sort-arrow", aria_hidden: "true", {sort.arrow(column)} }
-                                // Numbers end at the right edge, so their
-                                // label does too.
-                                if column != Column::Namespace { "{column.label()}" }
-                            }
-                        }
-                    }
-                }
-            }
+        div { class: "section-head",
+            div { class: "ov-section-title", {TABLE_TITLE} }
+            {view.chooser(grid)}
+        }
+        {view.boxed(grid, look, rsx! {
             tbody {
                 for row in rows.iter() {
                     tr { key: "{row.namespace}",
-                        td {
-                            class: if row.is_idle { "dim" },
-                            title: "{row.namespace}",
-                            "{namespace_label(&row.namespace)}"
+                        for column in &columns {
+                            {cost_cell(row, Column::ALL[column.index], measured)}
                         }
-                        td { class: "num", "{fmt_usd(row.cpu_cost)}" }
-                        td { class: "num", "{fmt_usd(row.ram_cost)}" }
-                        td { class: "num", "{fmt_if_measured(row.pv_cost, measured)}" }
-                        td { class: "num", "{fmt_if_measured(row.network_cost, measured)}" }
-                        td { class: "num cost-total", "{fmt_usd(row.total_cost)}" }
-                        td {
-                            class: "num",
-                            title: if !row.is_idle { efficiency_detail(row.cpu_efficiency, row.ram_efficiency) },
-                            Efficiency { value: row.efficiency }
-                        }
+                        {fill_cell()}
                     }
                 }
             }
-        }
+        })}
         div { class: "cost-footnotes",
             if rows.is_empty() {
                 p { {NO_NAMESPACES} }
@@ -508,11 +487,32 @@ fn cost_table(shown: &Shown, measured: bool, sort: Sort, page: Part<CostPage>) -
     }
 }
 
-fn aria_sort(sort: Sort, column: Column) -> &'static str {
-    match (sort.column == column, sort.descending) {
-        (false, _) => "none",
-        (true, true) => "descending",
-        (true, false) => "ascending",
+fn cost_cell(row: &cost::NamespaceCost, column: Column, measured: bool) -> Element {
+    let cost = match column {
+        Column::Namespace => {
+            return rsx! {
+                td { class: if row.is_idle { "dim" }, title: "{row.namespace}",
+                    "{namespace_label(&row.namespace)}"
+                }
+            };
+        }
+        Column::Efficiency => {
+            return rsx! {
+                td {
+                    class: "num",
+                    title: if !row.is_idle { efficiency_detail(row.cpu_efficiency, row.ram_efficiency) },
+                    Efficiency { value: row.efficiency }
+                }
+            };
+        }
+        Column::Cpu => fmt_usd(row.cpu_cost),
+        Column::Memory => fmt_usd(row.ram_cost),
+        Column::Storage => fmt_if_measured(row.pv_cost, measured),
+        Column::Network => fmt_if_measured(row.network_cost, measured),
+        Column::Total => fmt_usd(row.total_cost),
+    };
+    rsx! {
+        td { class: if column == Column::Total { "num cost-total" } else { "num" }, "{cost}" }
     }
 }
 

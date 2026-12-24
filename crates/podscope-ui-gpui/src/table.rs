@@ -4,21 +4,23 @@
 
 use std::rc::Rc;
 
-use gpui_kit::base::{layer_priority, TestSupportExt, POPUP_PRIORITY};
+use gpui_kit::base::{layer_priority, ElementExt, TestSupportExt, POPUP_PRIORITY};
 use gpui_kit::component::menu::{PopupMenu, ShowContextMenu};
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use podscope_core::grid::GridMessage;
 use podscope_core::rows::CellView;
 
+use crate::columns::Columns;
 use crate::theme::colors;
 use crate::widgets::{class_color, column, dot, focus_line, row};
 
 pub const ROW_HEIGHT: Pixels = px(35.0);
 pub const HEADER_HEIGHT: Pixels = px(36.0);
-/// Left and right of the text of a cell.
-const CELL_PADDING: Pixels = px(12.0);
+/// Before the first column, so that its text is right below the title.
+pub const START: Pixels = px(4.0);
 
 /// The rows of a table, as they are scrolled and focused.
 pub struct Rows {
@@ -29,11 +31,14 @@ pub struct Rows {
     at: Option<SharedString>,
     focus: FocusHandle,
     menu: Entity<RowMenu>,
+    pub columns: Columns,
 }
 
 impl Rows {
-    pub fn new(cx: &mut App) -> Self {
+    /// `send` takes what is done with the columns.
+    pub fn new(send: impl Fn(GridMessage, &mut App) + 'static, cx: &mut App) -> Self {
         Self {
+            columns: Columns::new(send, cx),
             down: UniformListScrollHandle::new(),
             across: ScrollHandle::new(),
             at: None,
@@ -87,6 +92,8 @@ impl Rows {
             )
             .child(Scrollbar::horizontal(&self.across))
             .child(self.menu.clone())
+            .child(self.columns.overlay())
+            .on_prepaint(self.columns.measured())
     }
 
     /// A row without its cells.
@@ -113,6 +120,7 @@ impl Rows {
             .aria_selected(selected)
             .w_full()
             .h(ROW_HEIGHT)
+            .pl(START)
             .border_b_1()
             .border_color(rgba(p.row_border))
             .text_size(px(13.0))
@@ -267,73 +275,13 @@ pub fn head(cx: &App) -> Stateful<Div> {
         .role(Role::Row)
         .flex_none()
         .h(HEADER_HEIGHT)
+        .pl(START)
         .bg(rgba(p.bg_primary))
         .border_b_1()
         .border_color(rgba(p.border))
         .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgba(p.text_secondary))
-}
-
-/// The columns of a table that nobody can change: as wide as what is in them,
-/// and what is left over is shared.
-pub struct Columns {
-    /// Columns that come before the others on every page of its kind.
-    first: &'static [&'static str],
-    names: &'static [&'static str],
-    widths: Vec<Pixels>,
-}
-
-impl Columns {
-    /// `rows` are the texts of the cells.
-    pub fn fit<'a, R: IntoIterator<Item = &'a str>>(
-        first: &'static [&'static str],
-        names: &'static [&'static str],
-        rows: impl IntoIterator<Item = R>,
-    ) -> Self {
-        // Capitals are wider.
-        let heads = first.iter().chain(names);
-        let mut chars: Vec<f32> = heads
-            .map(|name| name.chars().count() as f32 * 1.15)
-            .collect();
-        for cells in rows {
-            for (longest, text) in chars.iter_mut().zip(cells) {
-                *longest = longest.max(text.chars().count() as f32);
-            }
-        }
-        let width = |chars: f32| px((chars * 7.2).min(340.0)) + CELL_PADDING * 2.0;
-        Self {
-            first,
-            names,
-            widths: chars.into_iter().map(width).collect(),
-        }
-    }
-
-    pub fn width(&self) -> Pixels {
-        self.widths.iter().fold(px(0.0), |sum, width| sum + *width)
-    }
-
-    /// Makes cells of these, which are those of a row in their order.
-    pub fn cells(&self, cells: impl IntoIterator<Item = Div>) -> Vec<AnyElement> {
-        let cells = cells.into_iter().zip(&self.widths);
-        let cells = cells.enumerate().map(|(place, (cell, width))| {
-            cell.id(place)
-                .role(Role::Cell)
-                .w(*width)
-                // In proportion, so that a head is as wide as its cells.
-                .flex_grow(f32::from(*width))
-                .flex_shrink(1.0)
-                .min_w_0()
-                .px(CELL_PADDING)
-                .into_any_element()
-        });
-        cells.collect()
-    }
-
-    pub fn heads(&self) -> Vec<AnyElement> {
-        let names = self.first.iter().chain(self.names);
-        self.cells(names.map(|name| div().truncate().child(name.to_uppercase())))
-    }
 }
 
 /// What is in a cell, with a dot before it if it has a state.

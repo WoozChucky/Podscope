@@ -3,12 +3,14 @@
 
 use dioxus::prelude::*;
 use podscope_core::charts::{sparkline_heights, UsageRow, WAITING};
+use podscope_core::grid::{Cell, Shown};
 use podscope_core::metrics_page::{
-    MetricsMessage, MetricsPage as Page, UsageTable, HINT, SOURCE_TEXT,
+    MetricsMessage, MetricsPage as Page, UsageOf, CPU_TREND, HINT, MEMORY_TREND, SOURCE_TEXT,
 };
 
 use crate::k8s::ClusterConn;
 use crate::part::use_part;
+use crate::ui::grid_view::{cell_order, fill_cell, grid_cell, use_grid_view, GridView, Look};
 use crate::ui::loading::LoadingIndicator;
 
 #[component]
@@ -20,6 +22,12 @@ pub fn MetricsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
     use_effect(use_reactive((&ns_filter,), move |(namespaces,)| {
         page.send(MetricsMessage::Namespaces(namespaces));
     }));
+    let nodes = use_grid_view(move |message| {
+        page.send(MetricsMessage::Grid(UsageOf::Nodes, message));
+    });
+    let pods = use_grid_view(move |message| {
+        page.send(MetricsMessage::Grid(UsageOf::Pods, message));
+    });
     let state = page.read();
     if let Some((text, hint)) = state.nothing_text() {
         return rsx! {
@@ -41,33 +49,42 @@ pub fn MetricsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
                 span { class: "toolbar-meta dim", "{SOURCE_TEXT}" }
             }
             div { class: "page-body",
-                div { class: "dim node-resource-hint", "{HINT}" }
-                {usage_table(&state, state.nodes())}
-                {usage_table(&state, state.pods())}
+                div { class: "page-note", "{HINT}" }
+                {usage_table(&state, UsageOf::Nodes, nodes)}
+                {usage_table(&state, UsageOf::Pods, pods)}
             }
         }
     }
 }
 
-fn usage_table(page: &Page, table: UsageTable) -> Element {
+fn usage_table(page: &Page, of: UsageOf, grid: GridView) -> Element {
+    let table = page.table(of);
+    let sheet = table.sheet;
+    let columns = cell_order(&sheet.grid);
+    let look = Look {
+        unsorted: &[CPU_TREND, MEMORY_TREND],
+        ..Look::default()
+    };
     rsx! {
-        div { class: "ov-section-title", "{table.title}" }
+        div { class: "section-head",
+            div { class: "ov-section-title", "{table.title}" }
+            if !sheet.is_empty() {
+                {grid.chooser(&sheet.grid)}
+            }
+        }
         if let Some(note) = &table.note {
             div { class: error_class(note.is_error), "{note.text}" }
         } else if let Some(text) = table.loading {
             LoadingIndicator { message: text.to_string() }
         }
-        table { class: "res-table",
-            thead {
-                tr {
-                    for column in table.columns {
-                        th { "{column}" }
+        if !sheet.is_empty() {
+            {grid.boxed(&sheet.grid, look, rsx! {
+                tbody {
+                    for (row, cells) in sheet.shown() {
+                        {metric_row(page, row, cells, &columns)}
                     }
                 }
-            }
-            tbody {
-                {table.rows.iter().map(|row| metric_row(page, row))}
-            }
+            })}
         }
         if let Some(text) = table.empty {
             div { class: "page-placeholder",
@@ -83,29 +100,22 @@ fn error_class(is_error: bool) -> &'static str {
     if is_error {
         "page-error"
     } else {
-        "dim node-resource-hint"
+        "page-note"
     }
 }
 
-/// One node/pod row: identity, current usage and the two sparklines.
-fn metric_row(page: &Page, r: &UsageRow) -> Element {
-    let key = r.key.clone();
-    let ns = r.namespace.clone();
-    let name = r.name.clone();
-    let cpu = r.cpu();
-    let mem = r.memory();
-    let (cpu_series, mem_series) = page.trends(r);
+/// One node or pod: its usage now, and how it was while the page was open.
+fn metric_row(page: &Page, row: &UsageRow, cells: &[Cell], columns: &[Shown]) -> Element {
+    let (cpu, memory) = page.trends(row);
+    let cell = |column: &Shown| match column.name.as_str() {
+        CPU_TREND => rsx! { td { {sparkline(&cpu, "var(--accent)")} } },
+        MEMORY_TREND => rsx! { td { {sparkline(&memory, "var(--ok)")} } },
+        _ => grid_cell(&cells[column.index].view, column),
+    };
     rsx! {
-        tr {
-            key: "{key}",
-            if !ns.is_empty() {
-                td { span { class: "dim", "{ns}" } }
-            }
-            td { "{name}" }
-            td { "{cpu}" }
-            td { "{mem}" }
-            td { {sparkline(&cpu_series, "var(--accent)")} }
-            td { {sparkline(&mem_series, "var(--ok)")} }
+        tr { key: "{row.key}",
+            {columns.iter().map(cell)}
+            {fill_cell()}
         }
     }
 }

@@ -5,14 +5,18 @@ use std::time::Duration;
 use kube::Client;
 use podscope_integrations::eso::{
     self,
-    dashboard::{self, Activity, Dashboard, Figure, ManagedSecret, Snapshot},
-    ListProblem, ListTarget,
+    dashboard::{self, Activity, Attention, Dashboard, Figure, ManagedSecret, Snapshot, StoreRow},
+    EsoView, ListProblem, ListTarget,
 };
 use podscope_integrations::VersionCache;
 
+use crate::dashboard::{jump, Board, Card, Section};
+use crate::grid::{Cell, GridMessage};
 use crate::k8s::ClusterConn;
 use crate::model::{Context, Model};
-use crate::rows::RowView;
+use crate::object_menu::{DetailTab, Jump};
+use crate::page::Page;
+use crate::rows::{format_age, RowView};
 
 /// Stands for External Secrets on pages without anything to list.
 pub const ICON: &str = "☁";
@@ -188,6 +192,7 @@ pub const SECRET_COLUMNS: [&str; 4] = [
 pub struct EsoDashboard {
     conn: ClusterConn,
     snapshot: Option<Snapshot>,
+    board: Board,
     /// Why the last attempt failed.
     pub error: Option<String>,
 }
@@ -201,7 +206,7 @@ pub enum EsoStatus<'a> {
     NotAllowed,
     /// The operator is there, but has nothing to do.
     Unused,
-    Known(&'a Dashboard),
+    Known(&'a Board),
 }
 
 impl EsoDashboard {
@@ -209,6 +214,27 @@ impl EsoDashboard {
         Self {
             conn,
             snapshot: None,
+            board: Board {
+                sections: vec![
+                    Section::new(
+                        "Needs attention",
+                        "external-secrets:attention",
+                        &ATTENTION_COLUMNS,
+                    ),
+                    Section::new("Stores", "external-secrets:stores", &STORE_COLUMNS),
+                    Section::new(
+                        "Recent operator events",
+                        "external-secrets:events",
+                        &EVENT_COLUMNS,
+                    ),
+                    Section::new(
+                        "Managed Kubernetes Secrets",
+                        "external-secrets:managed",
+                        &SECRET_COLUMNS,
+                    ),
+                ],
+                ..Board::default()
+            },
             error: None,
         }
     }
@@ -218,10 +244,28 @@ impl EsoDashboard {
             Some(Snapshot::NotInstalled) => EsoStatus::NotInstalled,
             Some(Snapshot::NotAllowed) => EsoStatus::NotAllowed,
             Some(Snapshot::Empty) => EsoStatus::Unused,
-            Some(Snapshot::Figures(dashboard)) => EsoStatus::Known(dashboard),
+            Some(Snapshot::Figures(_)) => EsoStatus::Known(&self.board),
             None | Some(Snapshot::Unreachable(_)) if self.error.is_some() => EsoStatus::Failed,
             None | Some(Snapshot::Unreachable(_)) => EsoStatus::Loading,
         }
+    }
+
+    fn show(&mut self, dashboard: &Dashboard) {
+        let board = &mut self.board;
+        board.warning = dashboard.incomplete.clone();
+        board.cards = dashboard.figures.iter().map(card).collect();
+        board.sections[0].badge = dashboard.attention.len();
+        let rows = dashboard.attention.iter().map(attention_row);
+        board.fill(0, attention_note(dashboard), rows);
+        let stores = dashboard.stores.iter().flatten().map(store_row);
+        board.fill(1, stores_note(dashboard), stores);
+        let events = dashboard.activity.as_deref().unwrap_or_default();
+        let rows = events.iter().take(SHOWN_EVENTS).map(event_row);
+        board.fill(2, activity_note(dashboard), rows);
+        board.sections[2].more = hidden_events_text(events.len());
+        let secrets = dashboard.managed_secrets.iter().flatten();
+        let note = Some(managed_secrets_note(dashboard));
+        board.fill(3, note, secrets.map(secret_row));
     }
 
     /// Says so when the status is not that of right now.
@@ -231,8 +275,14 @@ impl EsoDashboard {
     }
 }
 
+pub enum EsoMessage {
+    Read(Snapshot),
+    /// Something about the columns of a section.
+    Grid(usize, GridMessage),
+}
+
 impl Model for EsoDashboard {
-    type Message = Snapshot;
+    type Message = EsoMessage;
     type Request = ();
 
     /// Looks now and every ten seconds from then on.
@@ -240,17 +290,23 @@ impl Model for EsoDashboard {
         let client = self.conn.client.clone();
         let versions = self.conn.integration_versions.clone();
         cx.start("status", move |out| async move {
-            while out.send(dashboard::snapshot(&client, &versions).await) {
+            while out.send(EsoMessage::Read(
+                dashboard::snapshot(&client, &versions).await,
+            )) {
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
         });
     }
 
-    fn update(&mut self, message: Snapshot, _: &mut Context<Self>) {
+    fn update(&mut self, message: EsoMessage, cx: &mut Context<Self>) {
         match message {
+            EsoMessage::Grid(section, message) => self.board.update(section, message, cx),
             // Older figures say more than none.
-            Snapshot::Unreachable(error) => self.error = Some(error),
-            current => {
+            EsoMessage::Read(Snapshot::Unreachable(error)) => self.error = Some(error),
+            EsoMessage::Read(current) => {
+                if let Snapshot::Figures(dashboard) = &current {
+                    self.show(dashboard);
+                }
                 self.snapshot = Some(current);
                 self.error = None;
             }
@@ -261,18 +317,14 @@ impl Model for EsoDashboard {
 /// Operator events shown, newest first. Busy clusters have one per secret.
 const SHOWN_EVENTS: usize = 30;
 
-pub fn shown_events(events: &[Activity]) -> &[Activity] {
-    &events[..events.len().min(SHOWN_EVENTS)]
-}
-
 /// What to say about the events beyond [`SHOWN_EVENTS`], if there are any.
-pub fn hidden_events_text(total: usize) -> Option<String> {
+fn hidden_events_text(total: usize) -> Option<String> {
     let hidden = total.saturating_sub(SHOWN_EVENTS);
     (hidden > 0).then(|| format!("{hidden} older entries are not shown"))
 }
 
 /// What to say instead of the list of what needs attention.
-pub fn attention_note(dashboard: &Dashboard) -> Option<String> {
+fn attention_note(dashboard: &Dashboard) -> Option<String> {
     let text = if !dashboard.attention.is_empty() {
         return None;
     } else if dashboard.incomplete.is_some() {
@@ -284,7 +336,7 @@ pub fn attention_note(dashboard: &Dashboard) -> Option<String> {
 }
 
 /// What to say instead of the stores.
-pub fn stores_note(dashboard: &Dashboard) -> Option<String> {
+fn stores_note(dashboard: &Dashboard) -> Option<String> {
     match &dashboard.stores {
         Err(problem) => Some(problem_text("stores", problem)),
         Ok(stores) if stores.is_empty() && dashboard.incomplete.is_some() => {
@@ -296,7 +348,7 @@ pub fn stores_note(dashboard: &Dashboard) -> Option<String> {
 }
 
 /// What to say instead of the operator events.
-pub fn activity_note(dashboard: &Dashboard) -> Option<String> {
+fn activity_note(dashboard: &Dashboard) -> Option<String> {
     match &dashboard.activity {
         Err(problem) => Some(problem.clone()),
         Ok(activity) if activity.is_empty() => Some("No recent events".to_string()),
@@ -305,7 +357,7 @@ pub fn activity_note(dashboard: &Dashboard) -> Option<String> {
 }
 
 /// What to say above the managed Secrets, or instead of them.
-pub fn managed_secrets_note(dashboard: &Dashboard) -> String {
+fn managed_secrets_note(dashboard: &Dashboard) -> String {
     match &dashboard.managed_secrets {
         Err(problem) => problem_text("external secrets", problem),
         Ok(secrets) if secrets.is_empty() => "The operator has not written any Secrets".to_string(),
@@ -331,7 +383,7 @@ fn usage_text(secrets: &[ManagedSecret], pods_problem: Option<&str>) -> String {
 }
 
 /// Whether a pod refers to a managed Secret, in a word.
-pub fn used_text(used: Option<bool>) -> &'static str {
+fn used_text(used: Option<bool>) -> &'static str {
     match used {
         Some(true) => "Yes",
         Some(false) => "No",
@@ -340,12 +392,12 @@ pub fn used_text(used: Option<bool>) -> &'static str {
 }
 
 /// How many external secrets read from a store.
-pub fn used_by_text(used_by: Option<usize>) -> String {
+fn used_by_text(used_by: Option<usize>) -> String {
     used_by.map_or("Unknown".to_string(), |n| n.to_string())
 }
 
 /// The number on a card and what it says below its title.
-pub fn figure_text(figure: &Figure) -> (String, String) {
+fn figure_text(figure: &Figure) -> (String, String) {
     match &figure.counts {
         Ok(counts) if counts.total == 0 => ("0".to_string(), "None exist".to_string()),
         Ok(counts) => {
@@ -367,10 +419,104 @@ pub fn figure_text(figure: &Figure) -> (String, String) {
     }
 }
 
+fn card(figure: &Figure) -> Card {
+    let (count, detail) = figure_text(figure);
+    let counts = figure.counts.as_ref().ok();
+    // The most serious one comes first.
+    let worst = counts.and_then(|counts| counts.by_health.first());
+    Card {
+        count,
+        label: figure.title,
+        detail,
+        state: worst.map(|(health, _)| match *health {
+            "Ready" => "ok",
+            "Not ready" => "error",
+            _ => "warning",
+        }),
+        page: Page::ExternalSecrets(figure.view),
+    }
+}
+
+fn page_of(kind: &str) -> Page {
+    Page::ExternalSecrets(EsoView::of_kind(kind))
+}
+
+fn attention_row(object: &Attention) -> (Jump, Vec<Cell>) {
+    let Attention {
+        status,
+        kind,
+        namespace,
+        name,
+        message,
+    } = object;
+    let cells = vec![
+        Cell::from(status.clone()),
+        Cell::text(*kind),
+        Cell::dim(namespace),
+        Cell::text(name),
+        Cell::dim(message),
+    ];
+    let to = jump(page_of(kind), kind, namespace, name, DetailTab::Summary);
+    (to, cells)
+}
+
+fn store_row(row: &StoreRow) -> (Jump, Vec<Cell>) {
+    let (kind, store) = (row.store.kind, &row.store);
+    let cells = vec![
+        Cell::from(row.status.clone()),
+        Cell::text(kind),
+        Cell::dim(&store.namespace),
+        Cell::text(&store.name),
+        Cell::dim(&row.provider),
+        Cell::text(used_by_text(row.used_by)),
+    ];
+    let page = Page::ExternalSecrets(EsoView::SecretStores);
+    let to = jump(
+        page,
+        kind,
+        &store.namespace,
+        &store.name,
+        DetailTab::Summary,
+    );
+    (to, cells)
+}
+
+fn event_row(event: &Activity) -> (Jump, Vec<Cell>) {
+    let Activity {
+        kind,
+        namespace,
+        name,
+        reason,
+        ..
+    } = event;
+    let cells = vec![
+        Cell::state(reason, if event.warning { "warning" } else { "ok" }),
+        Cell::text(format!("{kind}/{name}")),
+        Cell::dim(namespace),
+        Cell::text(event.count.to_string()),
+        Cell::dim(format_age(event.last_seen)),
+        Cell::dim(&event.message),
+    ];
+    let to = jump(page_of(kind), kind, namespace, name, DetailTab::Events);
+    (to, cells)
+}
+
+fn secret_row(secret: &ManagedSecret) -> (Jump, Vec<Cell>) {
+    let (namespace, name) = (&secret.namespace, &secret.name);
+    let cells = vec![
+        Cell::text(used_text(secret.used)),
+        Cell::dim(namespace),
+        Cell::text(name),
+        Cell::dim(secret.external_secrets.join(", ")),
+    ];
+    let to = jump(Page::Secrets, "Secret", namespace, name, DetailTab::Summary);
+    (to, cells)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use podscope_integrations::eso::{dashboard::Counts, EsoView};
+    use podscope_integrations::eso::dashboard::Counts;
     use serde_json::json;
 
     fn row(kind: &str, namespace: &str, name: &str) -> RowView {
@@ -486,7 +632,7 @@ mod tests {
     fn earlier_figures_stay_when_the_cluster_cannot_be_reached() {
         let mut page = EsoDashboard::new(crate::test_support::conn());
         let send = |page: &mut EsoDashboard, message| {
-            page.update(message, &mut Context::default());
+            page.update(EsoMessage::Read(message), &mut Context::default());
         };
         assert!(matches!(page.status(), EsoStatus::Loading));
         send(&mut page, Snapshot::Unreachable("timeout".into()));

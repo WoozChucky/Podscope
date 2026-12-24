@@ -20,7 +20,7 @@ use crate::dialogs::{cancel_button, text, Modal};
 use crate::frame::Main;
 use crate::hotbar;
 use crate::theme::colors;
-use crate::widgets::{button, column, cover, key, over_all, row, sends};
+use crate::widgets::{button, column, cover, key, over_all, row, sends, symbol};
 
 const ROW_HEIGHT: Pixels = px(33.0);
 const MAX_HEIGHT: Pixels = px(340.0);
@@ -206,12 +206,9 @@ impl PaletteView {
             }))
             .on_click(sends(&self.main, move || W::Run(kind.clone())))
             .child(
-                div()
-                    .flex_none()
+                symbol(item.item.icon, 16.0)
                     .w(px(18.0))
-                    .text_center()
-                    .text_color(rgba(p.text_dimmed))
-                    .child(item.item.icon),
+                    .text_color(rgba(p.text_dimmed)),
             )
             .child(div().flex_1().truncate().child(item.item.label.clone()))
             .children(pin)

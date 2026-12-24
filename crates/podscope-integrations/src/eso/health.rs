@@ -165,9 +165,29 @@ fn overdue_message(data: &Value, now_ms: i64) -> Option<String> {
         .unwrap_or(DEFAULT_REFRESH_INTERVAL);
     let interval_ms = parse_duration_ms(interval).filter(|ms| *ms > 0)?;
     let refreshed = data["status"]["refreshTime"].as_str()?;
-    let late_ms = now_ms - parse_rfc3339_ms(refreshed)? - interval_ms;
-    (late_ms > REFRESH_TOLERANCE_MS)
-        .then(|| format!("Not refreshed since {refreshed}, although it is due every {interval}"))
+    let age_ms = now_ms - parse_rfc3339_ms(refreshed)?;
+    (age_ms - interval_ms > REFRESH_TOLERANCE_MS).then(|| {
+        let (age, interval) = (duration_text(age_ms), duration_text(interval_ms));
+        format!("Last refreshed {age} ago, although it is due every {interval}")
+    })
+}
+
+/// The two largest units, such as "1d 4h".
+fn duration_text(ms: i64) -> String {
+    let seconds = ms / 1000;
+    let units = [
+        (seconds / 86_400, "d"),
+        (seconds / 3600 % 24, "h"),
+        (seconds / 60 % 60, "m"),
+        (seconds % 60, "s"),
+    ];
+    let first = units.iter().position(|(count, _)| *count > 0).unwrap_or(3);
+    let parts = units.iter().skip(first).take(2);
+    let parts = parts.filter(|(count, unit)| *count > 0 || *unit == "s" && first == 3);
+    let parts: Vec<String> = parts
+        .map(|(count, unit)| format!("{count}{unit}"))
+        .collect();
+    parts.join(" ")
 }
 
 /// Health of a SecretStore, ClusterSecretStore, PushSecret or generator.
@@ -304,8 +324,11 @@ mod tests {
     #[test]
     fn overdue_message_says_since_when_and_how_often() {
         let status = external_secret(&synced(json!({})), refreshed_ms() + 3 * HOUR);
-        assert!(status.message.contains(REFRESHED), "{}", status.message);
-        assert!(status.message.contains("1h0m0s"), "{}", status.message);
+        let message = "Last refreshed 3h ago, although it is due every 1h";
+        assert_eq!(status.message, message);
+        for (ms, text) in [(0, "0s"), (30_000, "30s"), (100_000_000, "1d 3h")] {
+            assert_eq!(duration_text(ms), text);
+        }
         // The operator's "SecretSynced" would contradict the health.
         assert_eq!(status.reason, "");
     }

@@ -6,6 +6,7 @@ use anyhow::Result;
 use kube::Client;
 use podscope_kube::portforward::{self, ForwardInfo, ForwardRequest};
 
+use crate::grid::{Cell, Column, Grid, GridMessage, Sheet};
 use crate::k8s::ClusterConn;
 use crate::model::{Context, Model};
 use crate::object_panel::{describe, Status};
@@ -75,6 +76,9 @@ pub const NOTHING_FORWARDED_HINT: &str =
 /// The columns of the table. A button to stop comes after them.
 pub const COLUMNS: [&str; 5] = ["Cluster", "Namespace", "Pod", "Local address", "Pod port"];
 
+/// The column with the button of each forward.
+pub const STOP_COLUMN: &str = "Actions";
+
 pub const ADD_HINT: &str = "Forward a local port to a pod";
 pub const STOP_HINT: &str = "Stop this forward and close the local port";
 
@@ -109,7 +113,7 @@ impl ForwardCommand {
 pub struct PortForwards {
     conn: ClusterConn,
     namespaces: Vec<String>,
-    forwards: Vec<ForwardInfo>,
+    sheet: Sheet<ForwardInfo>,
     /// Whether the form is open.
     pub adding: bool,
     pub status: Status,
@@ -117,6 +121,8 @@ pub struct PortForwards {
 
 pub enum ForwardsMessage {
     Namespaces(Vec<String>),
+    /// Something about the columns.
+    Grid(GridMessage),
     Listed(Vec<ForwardInfo>),
     OpenForm,
     CloseForm,
@@ -137,18 +143,18 @@ impl PortForwards {
         Self {
             conn,
             namespaces,
-            forwards: Vec::new(),
+            sheet: Sheet::new(load_grid()),
             adding: false,
             status: None,
         }
     }
 
-    pub fn forwards(&self) -> &[ForwardInfo] {
-        &self.forwards
+    pub fn sheet(&self) -> &Sheet<ForwardInfo> {
+        &self.sheet
     }
 
     pub fn count_text(&self) -> String {
-        format!("{} active", self.forwards.len())
+        format!("{} active", self.sheet.total())
     }
 
     /// What the form has as the namespace when it opens.
@@ -193,6 +199,28 @@ impl PortForwards {
     }
 }
 
+fn load_grid() -> Grid {
+    let mut columns = Column::all(&COLUMNS);
+    // It has the button to stop the forward.
+    columns.push(Column::new(STOP_COLUMN).at_least(100.0));
+    for column in &mut columns {
+        column.is_needed = column.name == STOP_COLUMN || column.name == "Pod";
+        column.takes_rest = column.name == "Pod";
+    }
+    Grid::load("port-forwards", columns)
+}
+
+fn cells(forward: &ForwardInfo) -> Vec<Cell> {
+    vec![
+        Cell::text(&forward.cluster),
+        Cell::dim(&forward.namespace),
+        Cell::text(&forward.pod),
+        Cell::styled(local_address(forward), "mono"),
+        Cell::text(forward.pod_port.to_string()),
+        Cell::text(""),
+    ]
+}
+
 impl Model for PortForwards {
     type Message = ForwardsMessage;
     type Request = ForwardsRequest;
@@ -205,7 +233,14 @@ impl Model for PortForwards {
         use ForwardsMessage as M;
         match message {
             M::Namespaces(namespaces) => self.namespaces = namespaces,
-            M::Listed(forwards) => self.forwards = forwards,
+            M::Grid(message) => self.sheet.update(message, cx),
+            M::Listed(forwards) => {
+                let rows = forwards
+                    .into_iter()
+                    .map(|forward| (cells(&forward), forward));
+                let rows = rows.map(|(cells, forward)| (forward, cells)).collect();
+                self.sheet.set_rows(rows);
+            }
             M::OpenForm => {
                 self.status = None;
                 self.adding = true;

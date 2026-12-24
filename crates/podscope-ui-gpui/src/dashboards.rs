@@ -1,31 +1,36 @@
 //! The dashboards of Flux and External Secrets, drawn from
 //! [`podscope_core::flux_view`] and [`podscope_core::eso_view`].
 
+use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::base::TestSupportExt;
+use gpui_kit::base::{ElementExt, TestSupportExt};
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use podscope_core::eso_view::{self, EsoDashboard, EsoStatus};
-use podscope_core::flux_view::{self, FluxDashboard, FluxStatus};
+use podscope_core::dashboard::{Board, Card, Section};
+use podscope_core::eso_view::{self, EsoDashboard, EsoMessage, EsoStatus};
+use podscope_core::flux_view::{self, FluxDashboard, FluxMessage, FluxStatus};
+use podscope_core::grid::GridMessage;
 use podscope_core::integration_table::Source;
 use podscope_core::k8s::ClusterConn;
 use podscope_core::main_window::WindowMessage;
+use podscope_core::object_menu::Jump;
 use podscope_core::page::Page;
-use podscope_core::rows::{format_age, CellView};
-use podscope_integrations::eso::{dashboard::Dashboard, EsoView};
-use podscope_integrations::flux::{FluxSnapshot, FluxView};
+use podscope_integrations::eso::EsoView;
+use podscope_integrations::flux::FluxView;
 
+use crate::columns::{self, Columns};
 use crate::frame::Main;
 use crate::integration_list::{not_installed, notice};
+use crate::overview::{columns as columns_of_cards, SIDE};
 use crate::part::Part;
-use crate::table::{self, Columns};
+use crate::table;
 use crate::theme::colors;
 use crate::widgets::{
-    button, column, focus_line, hint, loading, meta, outcome, row, title, toolbar, warning,
+    button, column, dot, focus_line, hint, loading, meta, outcome, row, title, toolbar, warning,
 };
 
 #[derive(Clone)]
@@ -34,31 +39,32 @@ pub enum Model {
     ExternalSecrets(Entity<Part<EsoDashboard>>),
 }
 
-/// A number that leads to a page.
-struct Card {
-    count: String,
-    label: &'static str,
-    /// What the number is made of.
-    detail: Option<String>,
-    page: Page,
+/// A part of the page from top to bottom, so that only those in view are drawn.
+/// Those of a section have its place among the sections.
+#[derive(Clone, Copy)]
+enum Line {
+    Warning,
+    Cards,
+    Title(usize),
+    Note(usize),
+    Head(usize),
+    Row(usize, usize),
+    More(usize),
+    /// So that the last table does not end at the edge of the window.
+    End,
 }
 
-/// A part of the page from top to bottom, so that only those in view are drawn.
-enum Line {
-    Warning(String),
-    /// A heading, with the number of things to look at.
-    Title(&'static str, usize),
-    Cards(Rc<Vec<Card>>),
-    Note(String),
-    Head(Rc<Columns>),
-    /// A row of the table above it, and the page it leads to.
-    Row(Rc<Columns>, Vec<CellView>, Option<Page>),
-}
+type Leave = Rc<dyn Fn(Jump, &mut App)>;
 
 pub struct DashboardPage {
     main: Main,
+    leave: Leave,
     model: Model,
     lines: Vec<Line>,
+    /// Of each section.
+    columns: Vec<Columns>,
+    /// The room for the cards, which decides how many are in a row.
+    width: Rc<Cell<Pixels>>,
     list: ListState,
     focus: FocusHandle,
     _model: Subscription,
@@ -74,16 +80,56 @@ pub fn external_secrets(conn: ClusterConn, cx: &mut App) -> Model {
     Model::ExternalSecrets(cx.new(|cx| Part::new(model, |_, (), _| {}, cx)))
 }
 
+impl Model {
+    /// What there is to show, if the page is not about something else.
+    fn board<'a>(&self, cx: &'a App) -> Option<&'a Board> {
+        match self {
+            Self::Flux(part) => match part.read(cx).model().status() {
+                FluxStatus::Known(board) => Some(board),
+                FluxStatus::Loading | FluxStatus::Failed(_) | FluxStatus::NotInstalled => None,
+            },
+            Self::ExternalSecrets(part) => match part.read(cx).model().status() {
+                EsoStatus::Known(board) => Some(board),
+                EsoStatus::Loading
+                | EsoStatus::Failed
+                | EsoStatus::NotInstalled
+                | EsoStatus::NotAllowed
+                | EsoStatus::Unused => None,
+            },
+        }
+    }
+
+    fn change_columns(&self, section: usize, message: GridMessage, cx: &mut App) {
+        match self {
+            Self::Flux(part) => part.update(cx, |part, cx| {
+                part.send(FluxMessage::Grid(section, message), cx);
+            }),
+            Self::ExternalSecrets(part) => part.update(cx, |part, cx| {
+                part.send(EsoMessage::Grid(section, message), cx);
+            }),
+        }
+    }
+}
+
 impl DashboardPage {
-    pub fn new(main: Main, model: Model, cx: &mut Context<Self>) -> Self {
+    /// `leave` goes to the object of a row.
+    pub fn new(
+        main: Main,
+        leave: impl Fn(Jump, &mut App) + 'static,
+        model: Model,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut page = Self {
             main,
+            leave: Rc::new(leave),
             _model: match &model {
                 Model::Flux(part) => cx.observe(part, |this, _, cx| this.read(cx)),
                 Model::ExternalSecrets(part) => cx.observe(part, |this, _, cx| this.read(cx)),
             },
             model,
             lines: Vec::new(),
+            columns: Vec::new(),
+            width: Rc::default(),
             // Rows out of view cannot have the focus.
             list: ListState::new(0, ListAlignment::Top, px(0.0)),
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
@@ -94,22 +140,14 @@ impl DashboardPage {
 
     /// Takes the lines from the model, and stays where the user scrolled to.
     fn read(&mut self, cx: &mut Context<Self>) {
-        self.lines = match &self.model {
-            Model::Flux(part) => match part.read(cx).model().status() {
-                FluxStatus::Known(snapshot) => flux_lines(snapshot),
-                FluxStatus::Loading | FluxStatus::Failed(_) | FluxStatus::NotInstalled => {
-                    Vec::new()
-                }
-            },
-            Model::ExternalSecrets(part) => match part.read(cx).model().status() {
-                EsoStatus::Known(dashboard) => eso_lines(dashboard),
-                EsoStatus::Loading
-                | EsoStatus::Failed
-                | EsoStatus::NotInstalled
-                | EsoStatus::NotAllowed
-                | EsoStatus::Unused => Vec::new(),
-            },
-        };
+        let board = self.model.board(cx);
+        self.lines = board.map(lines).unwrap_or_default();
+        let sections = board.map_or(0, |board| board.sections.len());
+        for section in self.columns.len()..sections {
+            let model = self.model.clone();
+            let send = move |message, cx: &mut App| model.change_columns(section, message, cx);
+            self.columns.push(Columns::new(send, cx));
+        }
         let top = self.list.logical_scroll_top();
         self.list.reset(self.lines.len());
         self.list.scroll_to(top);
@@ -125,96 +163,159 @@ impl DashboardPage {
     }
 
     fn line(&self, place: usize, cx: &Context<Self>) -> AnyElement {
-        let p = colors(cx);
-        let Some(line) = self.lines.get(place) else {
+        let line = self.lines.get(place).copied();
+        let (Some(line), Some(board)) = (line, self.model.board(cx)) else {
             return div().into_any_element();
         };
-        match line {
-            Line::Warning(text) => div()
-                .px(px(16.0))
-                .pt(px(12.0))
-                .child(warning("warning", text.clone(), cx))
-                .into_any_element(),
-            Line::Title(text, count) => row()
-                .gap(px(8.0))
-                .px(px(16.0))
-                .pt(px(16.0))
-                .pb(px(8.0))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgba(p.text_dimmed))
-                .child(text.to_uppercase())
-                .when(*count > 0, |this| {
-                    this.child(
-                        div()
-                            .px(px(8.0))
-                            .rounded(px(10.0))
-                            .bg(rgba(p.error))
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgba(p.on_error))
-                            .child(count.to_string()),
-                    )
-                })
-                .into_any_element(),
-            Line::Cards(cards) => row()
-                .items_stretch()
-                .flex_wrap()
-                .gap(px(10.0))
-                .px(px(16.0))
+        let note = |text: &Option<String>| {
+            let text = text.clone().unwrap_or_default();
+            div()
+                .px(px(SIDE))
                 .py(px(8.0))
-                .children(cards.iter().map(|card| self.card(card, cx)))
-                .into_any_element(),
-            Line::Note(text) => div()
-                .px(px(16.0))
-                .pb(px(8.0))
                 .text_size(px(13.0))
-                .text_color(rgba(p.text_dimmed))
-                .child(text.clone())
+                .text_color(rgba(colors(cx).text_dimmed))
+                .child(text)
+                .into_any_element()
+        };
+        match line {
+            Line::Warning => div()
+                .px(px(SIDE))
+                .pt(px(12.0))
+                .child(warning(
+                    "warning",
+                    board.warning.clone().unwrap_or_default(),
+                    cx,
+                ))
                 .into_any_element(),
-            Line::Head(columns) => table::head(cx).children(columns.heads()).into_any_element(),
-            Line::Row(columns, cells, page) => {
-                let cells = cells.iter().map(|cell| {
-                    let text = table::cell(cell, cx);
-                    text.whitespace_normal()
-                });
-                row()
-                    .id(("line", place))
-                    .test_support()
-                    .role(Role::Row)
-                    .items_start()
-                    .py(px(7.0))
-                    .border_b_1()
-                    .border_color(rgba(p.row_border))
-                    .text_size(px(13.0))
-                    .hover(|style| style.bg(rgba(p.hover)))
-                    .when_some(page.as_ref(), |this, page| {
-                        this.tab_index(0)
-                            .cursor_pointer()
-                            .focus_visible(|style| style.shadow(focus_line(p)))
-                            .on_click(self.opens(page))
-                    })
-                    .children(columns.cells(cells))
+            Line::Cards => div()
+                .w_full()
+                .grid()
+                .grid_cols(
+                    columns_of_cards(self.width.get(), 200.0, 10.0).min(board.cards.len() as u16),
+                )
+                .gap(px(10.0))
+                .px(px(SIDE))
+                .pt(px(14.0))
+                .children(board.cards.iter().map(|card| self.card(card, cx)))
+                .into_any_element(),
+            Line::Title(section) => self.title(section, &board.sections[section], cx),
+            Line::Note(section) => note(&board.sections[section].note),
+            Line::More(section) => note(&board.sections[section].more),
+            Line::Head(section) => {
+                let columns = &self.columns[section];
+                let shown = columns.layout_fitted(&board.sections[section].sheet.grid);
+                table::head(cx)
+                    .id(("header", section))
+                    .border_t_1()
+                    .children(columns.heads(&shown, |_| None, cx))
                     .into_any_element()
             }
+            Line::Row(section, row) => self.row(place, section, row, board, cx),
+            Line::End => div().h(px(24.0)).into_any_element(),
         }
+    }
+
+    fn title(&self, place: usize, section: &Section, cx: &Context<Self>) -> AnyElement {
+        let p = colors(cx);
+        let model = self.model.clone();
+        let choices = move |cx: &App| {
+            let section = model.board(cx).and_then(|board| board.sections.get(place));
+            section.map_or_else(Vec::new, |section| section.sheet.grid.choices())
+        };
+        let chooser = (section.sheet.total() > 0).then(|| {
+            let id = SharedString::from(format!("columns-{place}"));
+            self.columns[place].chooser(id, choices)
+        });
+        row()
+            .w_full()
+            .gap(px(8.0))
+            .px(px(SIDE))
+            .pt(px(22.0))
+            .pb(px(8.0))
+            .text_size(px(14.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgba(p.text_primary))
+            .child(section.title)
+            .when(section.badge > 0, |this| {
+                this.child(
+                    div()
+                        .px(px(8.0))
+                        .rounded(px(10.0))
+                        .bg(rgba(p.error))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgba(p.on_error))
+                        .child(section.badge.to_string()),
+                )
+            })
+            .child(div().flex_1())
+            .children(chooser)
+            .into_any_element()
+    }
+
+    fn row(
+        &self,
+        place: usize,
+        section: usize,
+        at: usize,
+        board: &Board,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let p = colors(cx);
+        let sheet = &board.sections[section].sheet;
+        let Some((jump, cells)) = sheet.row(at) else {
+            return div().into_any_element();
+        };
+        let shown = self.columns[section].layout_fitted(&sheet.grid);
+        let content = shown.iter().filter_map(|shown| {
+            let cell = &cells.get(shown.index)?.view;
+            Some(match shown.name == "Message" {
+                // It is what one is here for, so it may take some lines.
+                true => {
+                    let text = table::cell(cell, cx).whitespace_normal().line_clamp(3);
+                    columns::place(shown, text)
+                }
+                false => columns::text(shown, cell, cx),
+            })
+        });
+        let label = cells.iter().map(|cell| cell.view.text.as_str());
+        let label: Vec<&str> = label.filter(|text| !text.is_empty()).collect();
+        let (leave, jump) = (self.leave.clone(), jump.clone());
+        row()
+            .id(("line", place))
+            .test_support()
+            .role(Role::Row)
+            .aria_label(label.join(", "))
+            .items_start()
+            .pl(table::START)
+            .py(px(7.0))
+            .border_b_1()
+            .border_color(rgba(p.row_border))
+            .when(at % 2 == 1, |this| this.bg(rgba(p.stripe)))
+            .text_size(px(13.0))
+            .tab_index(0)
+            .cursor_pointer()
+            .hover(|style| style.bg(rgba(p.hover)))
+            .focus_visible(|style| style.shadow(focus_line(p)))
+            .on_click(move |_, _, cx| leave(jump.clone(), cx))
+            .children(content)
+            .into_any_element()
     }
 
     fn card(&self, card: &Card, cx: &Context<Self>) -> impl IntoElement {
         let p = colors(cx);
-        let detail = card.detail.clone().map(|detail| {
-            let detail = div().mt(px(2.0)).child(detail);
-            detail.text_size(px(12.0)).text_color(rgba(p.text_dimmed))
-        });
+        let detail = div()
+            .mt(px(2.0))
+            .text_size(px(12.0))
+            .text_color(rgba(p.text_dimmed))
+            .child(card.detail.clone());
         column()
             .id(SharedString::from(card.label))
             .test_support()
             .role(Role::Button)
             .aria_label(format!("{}: {}", card.label, card.count))
             .tab_index(0)
-            .flex_1()
-            .min_w(px(200.0))
-            .max_w(px(320.0))
+            .min_w_0()
             .gap(px(2.0))
             .px(px(14.0))
             .py(px(10.0))
@@ -228,10 +329,12 @@ impl DashboardPage {
             .tooltip(hint(format!("Open {}", card.page.title())))
             .on_click(self.opens(&card.page))
             .child(
-                div()
+                row()
+                    .gap(px(8.0))
                     .text_size(px(22.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgba(p.text_accent))
+                    .children(card.state.map(|state| dot(state, p)))
                     .child(card.count.clone()),
             )
             .child(
@@ -240,7 +343,7 @@ impl DashboardPage {
                     .text_color(rgba(p.text_secondary))
                     .child(card.label),
             )
-            .children(detail)
+            .child(detail)
     }
 
     /// The lines, which the keys scroll wherever the focus is among them.
@@ -283,7 +386,24 @@ impl DashboardPage {
             }))
             .child(lines.size_full())
             .child(Scrollbar::vertical(&self.list))
+            .children(self.columns.iter().map(Columns::overlay))
+            .on_prepaint(self.measured())
             .into_any_element()
+    }
+
+    /// Takes over how wide the page is, which is only known when it is drawn.
+    fn measured(&self) -> impl Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static {
+        let tables: Vec<_> = self.columns.iter().map(Columns::measured).collect();
+        let (width, list) = (self.width.clone(), self.list.clone());
+        move |bounds, window, cx| {
+            if width.replace(bounds.size.width) != bounds.size.width {
+                // The heights of the lines were for another width.
+                list.remeasure();
+            }
+            for table in &tables {
+                table(bounds, window, cx);
+            }
+        }
     }
 
     fn flux(&self, model: &FluxDashboard, cx: &Context<Self>) -> Vec<AnyElement> {
@@ -341,168 +461,21 @@ impl DashboardPage {
     }
 }
 
-fn cell(text: impl Into<String>, class: &'static str) -> CellView {
-    CellView {
-        text: text.into(),
-        class,
-        dot: None,
-    }
-}
-
-/// A cell that says whether an event is a warning.
-fn event(text: &str, is_warning: bool) -> CellView {
-    CellView {
-        dot: Some(if is_warning { "warning" } else { "ok" }),
-        ..cell(text, "")
-    }
-}
-
-/// Adds a table to the lines.
-fn add_table(
-    lines: &mut Vec<Line>,
-    names: &'static [&'static str],
-    rows: Vec<(Vec<CellView>, Option<Page>)>,
-) {
-    let texts = rows
-        .iter()
-        .map(|(cells, _)| cells.iter().map(|cell| cell.text.as_str()));
-    let columns = Rc::new(Columns::fit(&[], names, texts));
-    lines.push(Line::Head(columns.clone()));
-    let rows = rows.into_iter();
-    lines.extend(rows.map(|(cells, page)| Line::Row(columns.clone(), cells, page)));
-}
-
-fn flux_lines(snapshot: &FluxSnapshot) -> Vec<Line> {
+/// The page from top to bottom.
+fn lines(board: &Board) -> Vec<Line> {
     let mut lines = Vec::new();
-    let banner = flux_view::attention_banner(snapshot.attention.len());
-    lines.extend(banner.map(Line::Warning));
-    lines.push(Line::Title("Overview", 0));
-    let cards = flux_view::cards(snapshot).map(|card| Card {
-        count: card.count,
-        label: card.label,
-        detail: None,
-        page: Page::Flux(card.view),
-    });
-    lines.push(Line::Cards(Rc::new(cards.into())));
-
-    lines.push(Line::Title("Needs attention", 0));
-    if snapshot.attention.is_empty() {
-        lines.push(Line::Note(flux_view::NO_ATTENTION.into()));
-    } else {
-        let rows = snapshot.attention.iter().map(|object| {
-            let cells = vec![
-                cell(&object.kind, ""),
-                cell(&object.namespace, "dim"),
-                cell(&object.name, ""),
-                cell(&object.message, "dim"),
-            ];
-            (cells, None)
-        });
-        add_table(&mut lines, &flux_view::ATTENTION_COLUMNS, rows.collect());
-    }
-
-    lines.push(Line::Title("Recent activity", 0));
-    if snapshot.activity.is_empty() {
-        lines.push(Line::Note(flux_view::NO_ACTIVITY.into()));
-    } else {
-        let rows = snapshot.activity.iter().map(|activity| {
-            let cells = vec![
-                cell(&activity.age, "dim"),
-                event(flux_view::event_type(activity), activity.warning),
-                cell(&activity.object, "dim mono"),
-                cell(&activity.message, "dim"),
-            ];
-            (cells, None)
-        });
-        add_table(&mut lines, &flux_view::ACTIVITY_COLUMNS, rows.collect());
-    }
-    lines
-}
-
-fn eso_lines(dashboard: &Dashboard) -> Vec<Line> {
-    let mut lines = Vec::new();
-    lines.extend(dashboard.incomplete.clone().map(Line::Warning));
-    let cards = dashboard.figures.iter().map(|figure| {
-        let (count, detail) = eso_view::figure_text(figure);
-        Card {
-            count,
-            label: figure.title,
-            detail: Some(detail),
-            page: Page::ExternalSecrets(figure.view),
+    lines.extend(board.warning.is_some().then_some(Line::Warning));
+    lines.push(Line::Cards);
+    for (place, section) in board.sections.iter().enumerate() {
+        lines.push(Line::Title(place));
+        lines.extend(section.note.is_some().then_some(Line::Note(place)));
+        if section.sheet.total() > 0 {
+            lines.push(Line::Head(place));
+            lines.extend((0..section.sheet.len()).map(|row| Line::Row(place, row)));
         }
-    });
-    lines.push(Line::Cards(Rc::new(cards.collect())));
-    let leads_to = |view| Some(Page::ExternalSecrets(view));
-
-    lines.push(Line::Title("Needs attention", dashboard.attention.len()));
-    if let Some(text) = eso_view::attention_note(dashboard) {
-        lines.push(Line::Note(text));
-    } else {
-        let rows = dashboard.attention.iter().map(|object| {
-            let cells = vec![
-                object.status.clone(),
-                cell(object.kind, ""),
-                cell(&object.namespace, "dim"),
-                cell(&object.name, ""),
-                cell(&object.message, "dim"),
-            ];
-            (cells, leads_to(EsoView::of_kind(object.kind)))
-        });
-        add_table(&mut lines, &eso_view::ATTENTION_COLUMNS, rows.collect());
+        lines.extend(section.more.is_some().then_some(Line::More(place)));
     }
-
-    lines.push(Line::Title("Stores", 0));
-    if let Some(text) = eso_view::stores_note(dashboard) {
-        lines.push(Line::Note(text));
-    } else if let Ok(stores) = &dashboard.stores {
-        let rows = stores.iter().map(|row| {
-            let cells = vec![
-                row.status.clone(),
-                cell(row.store.kind, ""),
-                cell(&row.store.namespace, "dim"),
-                cell(&row.store.name, ""),
-                cell(&row.provider, "dim"),
-                cell(eso_view::used_by_text(row.used_by), ""),
-            ];
-            (cells, leads_to(EsoView::SecretStores))
-        });
-        add_table(&mut lines, &eso_view::STORE_COLUMNS, rows.collect());
-    }
-
-    lines.push(Line::Title("Recent operator events", 0));
-    if let Some(text) = eso_view::activity_note(dashboard) {
-        lines.push(Line::Note(text));
-    } else if let Ok(events) = &dashboard.activity {
-        let rows = eso_view::shown_events(events).iter().map(|activity| {
-            let cells = vec![
-                event(&activity.reason, activity.warning),
-                cell(format!("{}/{}", activity.kind, activity.name), ""),
-                cell(&activity.namespace, "dim"),
-                cell(activity.count.to_string(), ""),
-                cell(format_age(activity.last_seen), "dim"),
-                cell(&activity.message, "dim"),
-            ];
-            (cells, leads_to(EsoView::of_kind(&activity.kind)))
-        });
-        add_table(&mut lines, &eso_view::EVENT_COLUMNS, rows.collect());
-        lines.extend(eso_view::hidden_events_text(events.len()).map(Line::Note));
-    }
-
-    lines.push(Line::Title("Managed Kubernetes Secrets", 0));
-    lines.push(Line::Note(eso_view::managed_secrets_note(dashboard)));
-    let secrets = dashboard.managed_secrets.as_ref().ok();
-    if let Some(secrets) = secrets.filter(|secrets| !secrets.is_empty()) {
-        let rows = secrets.iter().map(|secret| {
-            let cells = vec![
-                cell(eso_view::used_text(secret.used), ""),
-                cell(&secret.namespace, "dim"),
-                cell(&secret.name, ""),
-                cell(secret.external_secrets.join(", "), "dim"),
-            ];
-            (cells, leads_to(EsoView::ExternalSecrets))
-        });
-        add_table(&mut lines, &eso_view::SECRET_COLUMNS, rows.collect());
-    }
+    lines.push(Line::End);
     lines
 }
 

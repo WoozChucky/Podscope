@@ -6,16 +6,18 @@ use std::ops::Range;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::Sizable;
 use gpui_kit::*;
+use podscope_core::grid::Shown;
 use podscope_core::integration_table::{IntegrationMessage as M, IntegrationTable, Source};
 use podscope_core::k8s::ClusterConn;
 use podscope_core::object_panel::PanelMessage;
 use podscope_core::rows::RowView;
 
+use crate::columns;
 use crate::dialogs::{self, FocusBefore};
 use crate::object_details::ObjectDetails;
 use crate::object_menu::{Owner, Target};
 use crate::part::Part;
-use crate::table::{self, Columns, Rows};
+use crate::table::{self, Rows};
 use crate::theme::colors;
 use crate::widgets::{column, loading, meta, outcome, title, toolbar, warning};
 
@@ -25,7 +27,6 @@ pub struct IntegrationList {
     owner: Owner,
     filter: Entity<InputState>,
     rows: Rows,
-    columns: Columns,
     before_dialog: FocusBefore,
     _subscriptions: [Subscription; 2],
 }
@@ -47,13 +48,16 @@ impl IntegrationList {
                 }
             }),
         ];
+        let sent = table.clone();
+        let send = move |message, cx: &mut App| {
+            sent.update(cx, |table, cx| table.send(M::Grid(message), cx));
+        };
         Self {
             conn,
-            columns: columns(table.read(cx).model()),
             owner: Owner::Integration(table.clone()),
             table,
             filter,
-            rows: Rows::new(cx),
+            rows: Rows::new(send, cx),
             before_dialog: FocusBefore::default(),
             _subscriptions,
         }
@@ -70,13 +74,14 @@ impl IntegrationList {
         cx: &mut Context<Self>,
     ) {
         let model = table.read(cx).model();
-        self.columns = columns(model);
         let has_dialog = dialogs::is_panel_open(&model.panel);
         self.before_dialog.follow(has_dialog, window, cx);
         cx.notify();
     }
 
     fn toolbar(&self, model: &IntegrationTable, cx: &Context<Self>) -> impl IntoElement {
+        let table = self.table.clone();
+        let choices = move |cx: &App| table.read(cx).model().grid().choices();
         toolbar(cx)
             .child(title(model.source().title(), cx))
             .child(meta(model.count_text(), cx))
@@ -89,6 +94,7 @@ impl IntegrationList {
                         .aria_label("Filter…"),
                 ),
             )
+            .child(self.rows.columns.chooser("columns", choices))
     }
 
     fn rows_table(&self, model: &IntegrationTable, cx: &Context<Self>) -> impl IntoElement {
@@ -104,8 +110,10 @@ impl IntegrationList {
             count,
             cx.processor(|this, range, _, cx| this.visible_rows(range, cx)),
         );
-        let head = table::head(cx).children(self.columns.heads());
-        let width = self.columns.width();
+        let shown = self.rows.columns.layout(model.grid(), px(0.0));
+        let heads = self.rows.columns.heads(&shown, |_| None, cx);
+        let head = table::head(cx).children(heads);
+        let width = columns::width(&shown);
         self.rows
             .draw(source.title(), width, head, count, list, empty)
     }
@@ -113,24 +121,25 @@ impl IntegrationList {
     fn visible_rows(&self, places: Range<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
         let model = self.table.read(cx).model();
         let rows = model.shown_rows();
-        let rows = places.filter_map(|place| Some(self.row(model, place, rows.get(place)?, cx)));
+        let shown = self.rows.columns.layout(model.grid(), px(0.0));
+        let rows =
+            places.filter_map(|place| Some(self.row(model, &shown, place, rows.get(place)?, cx)));
         rows.collect()
     }
 
     fn row(
         &self,
         model: &IntegrationTable,
+        shown: &[Shown],
         place: usize,
         object: &RowView,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let p = colors(cx);
         let key = IntegrationTable::key(object);
-        let namespace = div().truncate().text_color(rgba(p.text_dimmed));
-        let namespace = namespace.child(object.namespace.clone());
-        let name = div().truncate().child(object.name.clone());
-        let cells = object.cells.iter().map(|cell| table::cell(cell, cx));
-        let cells = [namespace, name].into_iter().chain(cells);
+        let cells = shown.iter().map(|shown| {
+            let cell = IntegrationTable::cell_at(object, shown.index);
+            columns::text(shown, &cell, cx)
+        });
         let (name, selected) = (object.name.clone(), model.is_selected(object));
         let (table, owner, clicked) = (self.table.clone(), self.owner.clone(), key.clone());
         let line = self
@@ -146,7 +155,7 @@ impl IntegrationList {
                     this.send(M::Panel(PanelMessage::Open(row)), cx);
                 }
             }))
-            .children(self.columns.cells(cells));
+            .children(cells);
         self.rows
             .with_menu(line, place, move |menu, window, cx| {
                 let found = table.read(cx).model().find(&key).cloned();
@@ -175,17 +184,6 @@ impl IntegrationList {
             cx.notify();
         }
     }
-}
-
-/// The columns for the rows that are shown.
-fn columns(model: &IntegrationTable) -> Columns {
-    let rows = model.shown_rows().iter().map(|row| {
-        let cells = row.cells.iter().map(|cell| cell.text.as_str());
-        [row.namespace.as_str(), row.name.as_str()]
-            .into_iter()
-            .chain(cells)
-    });
-    Columns::fit(&["Namespace", "Name"], model.source().columns(), rows)
 }
 
 /// What a page says when the cluster has none of the kinds it is about.

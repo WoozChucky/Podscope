@@ -156,14 +156,14 @@ fn the_figures_are_shown_with_and_without_idle_capacity(cx: &mut TestAppContext)
 fn a_header_sorts_the_table(cx: &mut TestAppContext) {
     let (window, _page) = open_with(cost_figures("24h", COSTS), cx);
     scroll_down(window, cx);
-    assert_eq!(label(window, "Total", cx), "Total, descending");
-    click(window, "Total", cx);
+    assert_eq!(label(window, "header-Total", cx), "Total, descending");
+    click(window, "header-Total", cx);
     assert_eq!(rows(window, cx), ["infra", "shop"]);
-    assert_eq!(label(window, "Total", cx), "Total, ascending");
+    assert_eq!(label(window, "header-Total", cx), "Total, ascending");
     // By keyboard: the next column after a click on this one.
     act(window, cx, |window, cx| window.press("enter", cx));
     assert_eq!(rows(window, cx), ["shop", "infra"]);
-    click(window, "Namespace", cx);
+    click(window, "header-Namespace", cx);
     assert_eq!(rows(window, cx), ["infra", "shop"]);
 }
 
@@ -179,7 +179,7 @@ fn only_the_namespaces_in_view_are_drawn(cx: &mut TestAppContext) {
     assert_eq!(shown.last().map(String::as_str), Some("team-499"));
     // The header stays in view, and sorts.
     act(window, cx, |window, cx| {
-        window.within("sticky").click("Namespace", cx);
+        window.within("sticky").click("header-Namespace", cx);
     });
 }
 

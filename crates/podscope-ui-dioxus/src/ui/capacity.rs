@@ -13,59 +13,68 @@ use crate::ui::loading::LoadingIndicator;
 pub fn CapacitySection(view: CapacityView, send: Callback<M>) -> Element {
     let hovered = use_signal(|| None::<i64>);
     let chosen = &view.chosen;
+    // Without a source there is nothing to draw, now or later.
+    let no_source = match &view.history {
+        UsageHistory::NoSource(text) => Some(text.clone()),
+        _ => None,
+    };
+    let has_source = no_source.is_none();
     rsx! {
         div { class: "ov-section-title", "Usage and capacity" }
-        div { class: "cap-filters",
-            if view.has_ranges {
-                select {
-                    class: "ctx-select",
-                    aria_label: "Time range",
-                    onchange: move |ev| {
-                        if let Ok(seconds) = ev.value().parse() {
-                            send.call(M::Range(seconds));
-                        }
-                    },
-                    for (seconds, label) in RANGES {
-                        option { key: "{seconds}", value: "{seconds}", selected: seconds == view.range, "{label}" }
-                    }
-                }
-            }
-            if view.nodes.len() > 1 {
-                select {
-                    class: "ctx-select",
-                    aria_label: "Nodes",
-                    onchange: move |ev| send.call(M::Scope(ev.value())),
-                    for (value, label) in &view.groups {
-                        option { key: "{value}", value: *value, selected: chosen == value, "{label}" }
-                    }
-                    optgroup { label: "One node",
-                        for node in &view.nodes {
-                            option { key: "{node}", value: "{node}", selected: chosen == node, "{node}" }
+        if let Some(text) = no_source {
+            div { class: "cap-note cap-no-source", "{text}" }
+        } else {
+            div { class: "cap-filters",
+                if view.has_ranges {
+                    select {
+                        class: "ctx-select",
+                        aria_label: "Time range",
+                        onchange: move |ev| {
+                            if let Ok(seconds) = ev.value().parse() {
+                                send.call(M::Range(seconds));
+                            }
+                        },
+                        for (seconds, label) in RANGES {
+                            option { key: "{seconds}", value: "{seconds}", selected: seconds == view.range, "{label}" }
                         }
                     }
                 }
+                if view.nodes.len() > 1 {
+                    select {
+                        class: "ctx-select",
+                        aria_label: "Nodes",
+                        onchange: move |ev| send.call(M::Scope(ev.value())),
+                        for (value, label) in &view.groups {
+                            option { key: "{value}", value: *value, selected: chosen == value, "{label}" }
+                        }
+                        optgroup { label: "One node",
+                            for node in &view.nodes {
+                                option { key: "{node}", value: "{node}", selected: chosen == node, "{node}" }
+                            }
+                        }
+                    }
+                }
+                span { class: "cap-source", "{view.source_text}" }
             }
-            span { class: "cap-source", "{view.source_text}" }
         }
         div { class: "cap-cards",
-            div { class: if view.is_outdated { "overview-card cap-loading" } else { "overview-card" },
-                h3 { "Usage over time" }
-                if let Some(error) = &view.history_error {
-                    div { class: "cap-note", role: "status", "{error}" }
-                }
-                match view.history {
-                    UsageHistory::NoSource(text) => rsx! {
-                        div { class: "cap-note", "{text}" }
-                    },
-                    UsageHistory::Charts(charts) => rsx! {
-                        for chart in charts {
-                            UsageChart { key: "{chart.label}", chart, hovered }
-                        }
-                    },
-                    UsageHistory::Loading(text) => rsx! {
-                        LoadingIndicator { message: text.to_string() }
-                    },
-                    UsageHistory::Unknown => rsx! {},
+            if has_source {
+                div { class: if view.is_outdated { "overview-card cap-loading" } else { "overview-card" },
+                    h3 { "Usage over time" }
+                    if let Some(error) = &view.history_error {
+                        div { class: "cap-note", role: "status", "{error}" }
+                    }
+                    match view.history {
+                        UsageHistory::NoSource(_) | UsageHistory::Unknown => rsx! {},
+                        UsageHistory::Charts(charts) => rsx! {
+                            for chart in charts {
+                                UsageChart { key: "{chart.label}", chart, hovered }
+                            }
+                        },
+                        UsageHistory::Loading(text) => rsx! {
+                            LoadingIndicator { message: text.to_string() }
+                        },
+                    }
                 }
             }
             div { class: "overview-card",

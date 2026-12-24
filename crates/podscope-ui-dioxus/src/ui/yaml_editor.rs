@@ -1,6 +1,7 @@
 //! Modal for creating / editing a resource from raw YAML.
 
 use dioxus::prelude::*;
+use podscope_core::example;
 
 use crate::ui::yaml::YamlEditor;
 
@@ -14,6 +15,9 @@ use crate::ui::yaml::YamlEditor;
 pub fn YamlEditorModal(
     title: String,
     initial: String,
+    /// What can be put in as long as there is no text.
+    #[props(default)]
+    example: Option<String>,
     /// Why the last attempt to apply failed. The text stays as it is.
     error: Option<String>,
     /// True while the text is being applied.
@@ -23,7 +27,7 @@ pub fn YamlEditorModal(
     on_cancel: EventHandler<MouseEvent>,
 ) -> Element {
     // Editor contents live in a signal so *Apply* can read the latest text.
-    let text = use_signal(|| initial.clone());
+    let mut text = use_signal(|| initial.clone());
     // `Signal` is Copy, so this closure captures its own handle and reads the
     // current contents at click time.
     let on_apply_click = move |_| on_apply.call(text.read().clone());
@@ -33,6 +37,16 @@ pub fn YamlEditorModal(
         div { class: "modal modal-wide",
             div { class: "modal-title", "{title}" }
             YamlEditor { text }
+            if let Some(example) = example.filter(|_| text.read().is_empty()) {
+                div { class: "yaml-example",
+                    "{example::HINT}"
+                    button {
+                        class: "btn",
+                        onclick: move |_| text.set(example.clone()),
+                        "{example::INSERT}"
+                    }
+                }
+            }
             if let Some(error) = error {
                 div { class: "dialog-error", "{error}" }
             }

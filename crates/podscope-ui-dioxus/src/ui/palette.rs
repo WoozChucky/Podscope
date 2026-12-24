@@ -11,6 +11,7 @@ use podscope_core::palette::{
 
 use crate::app::Page;
 use crate::part::Part;
+use crate::ui::icons::Symbol;
 
 /// The modal. Mounted only while the palette is open.
 #[component]
@@ -90,7 +91,7 @@ pub fn CommandPalette(window: Part<MainWindow>, hotbar_dragged: Signal<Option<Pa
                                     let mut dragged = hotbar_dragged;
                                     move |_| dragged.set(None)
                                 },
-                                span { class: "palette-icon", "{item.icon}" }
+                                span { class: "palette-icon", Symbol { symbol: item.icon } }
                                 span { class: "palette-label", "{item.label}" }
                                 if let Some(page_pin) = page_pin {
                                     button {

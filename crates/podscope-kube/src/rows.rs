@@ -850,10 +850,8 @@ pub fn replica_set_row(rs: &ReplicaSet) -> RowView {
     let md = &rs.metadata;
     let desired = rs.spec.replicas.unwrap_or(0);
     let st = rs.status.as_ref();
-    let ready = match st {
-        Some(s) => s.ready_replicas.unwrap_or(s.replicas),
-        None => 0,
-    };
+    // The API leaves the number out if it is zero.
+    let ready = st.and_then(|s| s.ready_replicas).unwrap_or(0);
     RowView {
         namespace: namespace_of(md),
         name: md.name.clone().unwrap_or_default(),
@@ -1317,6 +1315,17 @@ pub fn event_row(ev: &Event) -> RowView {
 mod node_status_tests {
     use super::node_row;
     use k8s_openapi::api::core::v1::Node;
+
+    #[test]
+    fn a_replica_set_without_a_ready_pod_is_not_shown_as_ready() {
+        let set = serde_json::json!({
+            "metadata": {"name": "web-1", "namespace": "shop"},
+            "spec": {"replicas": 1, "selector": {}},
+            "status": {"replicas": 1},
+        });
+        let row = super::replica_set_row(&serde_json::from_value(set).unwrap());
+        assert_eq!(row.cells[0].text, "0/1");
+    }
 
     #[test]
     fn node_status_distinguishes_cordoned_and_unknown() {

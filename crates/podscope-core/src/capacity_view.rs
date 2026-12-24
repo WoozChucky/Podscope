@@ -135,7 +135,7 @@ pub async fn load_history(
 pub fn no_source_text(source: Source, usage_error: Option<&str>) -> Option<String> {
     let error = usage_error.filter(|error| is_absent(error))?;
     (source == Source::Samples).then(|| {
-        format!("Nothing to show: {error}, and no Prometheus was found. Everything else works without them.")
+        format!("No usage over time: {error}, and no Prometheus was found. Everything else works without them.")
     })
 }
 

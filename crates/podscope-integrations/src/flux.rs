@@ -83,6 +83,13 @@ impl FluxView {
         })
     }
 
+    /// The page that lists a kind with this name, whatever its group.
+    pub fn of_kind_name(kind: &str) -> Option<Self> {
+        LIST_VIEWS
+            .into_iter()
+            .find(|view| view.kind().is_some_and(|k| k.kind() == kind))
+    }
+
     /// The CRD kind behind a list view (None for the dashboard).
     pub fn kind(self) -> Option<FluxKind> {
         use FluxKind::*;
@@ -535,7 +542,10 @@ pub struct AttentionRow {
 pub struct ActivityRow {
     pub age: String,
     pub warning: bool,
-    pub object: String,
+    /// Of the object that it is about.
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
     pub message: String,
 }
 
@@ -669,11 +679,9 @@ pub async fn snapshot(
                     ActivityRow {
                         age: rows::format_age(Some(ts)),
                         warning: ev.type_.as_deref() == Some("Warning"),
-                        object: format!(
-                            "{}/{}",
-                            ev.involved_object.kind.as_deref().unwrap_or("?"),
-                            ev.involved_object.name.as_deref().unwrap_or("?")
-                        ),
+                        kind: ev.involved_object.kind.clone().unwrap_or_default(),
+                        namespace: ev.involved_object.namespace.clone().unwrap_or_default(),
+                        name: ev.involved_object.name.clone().unwrap_or_default(),
                         message: ev.message.clone().unwrap_or_default(),
                     },
                 )

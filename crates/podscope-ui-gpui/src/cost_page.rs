@@ -20,20 +20,23 @@ use podscope_core::cost_page::{
 use podscope_core::cost_view::{
     efficiency_detail, efficiency_note, efficiency_text, fmt_if_measured, fmt_usd, is_over,
     namespace_label, no_cost_text, reading_text, refresh_text, totals_note, window_label, Column,
-    Figures, Sort, View, INSTALL_URL, OVER_MARK, OVER_REQUESTS,
+    Figures, View, INSTALL_URL, OVER_MARK, OVER_REQUESTS,
 };
+use podscope_core::grid::Shown as ShownColumn;
 use podscope_core::k8s::ClusterConn;
 use podscope_core::page::Page;
 use podscope_observability::cost::{estimate, NamespaceCost, WINDOWS};
 
+use crate::columns::{self, Columns};
 use crate::cost_chart::{self, OnRead};
 use crate::cost_settings::SettingsDialog;
 use crate::dialogs::FocusBefore;
-use crate::overview::{columns, section_title, SIDE};
+use crate::overview::{columns as columns_of_cards, section_title, SIDE};
 use crate::part::Part;
+use crate::table;
 use crate::theme::colors;
 use crate::widgets::{
-    button, column, focus_line, hint, loading, meta, row, selectable, title, toolbar, Secondary,
+    button, column, hint, loading, meta, row, selectable, title, toolbar, Secondary,
 };
 
 pub type Cost = Entity<Part<Model>>;
@@ -68,6 +71,7 @@ impl Line {
 pub struct CostPage {
     cost: Cost,
     lines: ListState,
+    columns: Columns,
     /// How wide the lines were drawn last.
     lines_width: Rc<Cell<Pixels>>,
     chart: FocusHandle,
@@ -86,6 +90,11 @@ impl CostPage {
         let on_request = |_: &mut _, SettingsClosed, _: &mut Context<_>| {};
         let cost = cx.new(|cx| Part::new(Model::new(conn.client), on_request, cx));
         let chart = cx.focus_handle().tab_stop(true);
+        let sent = cost.clone();
+        let send = move |message, cx: &mut App| {
+            sent.update(cx, |cost, cx| cost.send(M::Grid(message), cx));
+        };
+        let columns = Columns::new(send, cx);
         Self {
             _subscriptions: [
                 cx.observe_in(&cost, window, Self::cost_changed),
@@ -95,6 +104,7 @@ impl CostPage {
             cost,
             lines: ListState::new(AROUND_ROWS, ListAlignment::Top, px(200.0)),
             lines_width: Rc::default(),
+            columns,
             chart,
             read: None,
             width: px(0.0),
@@ -332,7 +342,7 @@ impl CostPage {
         let namespaces = stats.namespaces.to_string();
         div()
             .grid()
-            .grid_cols(columns(self.width, 170.0, 10.0).min(6))
+            .grid_cols(columns_of_cards(self.width, 170.0, 10.0).min(6))
             .gap(px(10.0))
             .px(px(SIDE))
             .pt(px(12.0))
@@ -366,64 +376,28 @@ impl CostPage {
             &on_read,
             cx,
         );
+        let cost = self.cost.clone();
+        let choices = move |cx: &App| cost.read(cx).model().grid().choices();
         column()
             .w_full()
             .children(self.stale(model, cx))
             .when(!figures.measured, |this| this.child(estimate_note(cx)))
             .child(self.stats(figures, shown, cx))
             .child(chart)
-            .child(section_title(TABLE_TITLE, cx))
+            .child(
+                row()
+                    .pr(px(SIDE))
+                    .child(div().flex_1().child(section_title(TABLE_TITLE, cx)))
+                    .child(self.columns.chooser("columns", choices)),
+            )
             .into_any_element()
     }
 
     // ------------------------------------------------------------ table ---
 
-    fn header(&self, sort: Sort, cx: &App) -> impl IntoElement {
-        let p = colors(cx);
-        let heads = Column::ALL.into_iter().map(|column| {
-            let label = column.label();
-            let is_name = column == Column::Namespace;
-            let arrow = div().w(px(14.0)).text_center().text_size(px(9.0));
-            let arrow = arrow.child(sort.arrow(column));
-            let text = label.to_uppercase();
-            let order = match (sort.column == column, sort.descending) {
-                (false, _) => label.to_string(),
-                (true, true) => format!("{label}, descending"),
-                (true, false) => format!("{label}, ascending"),
-            };
-            let button = row()
-                .id(label)
-                .test_support()
-                .role(Role::ColumnHeader)
-                .aria_label(order)
-                .tab_index(0)
-                .cursor_pointer()
-                .hover(|style| style.text_color(rgba(p.text_accent)))
-                .focus_visible(|style| style.shadow(focus_line(p)))
-                .on_click(self.sends(move |_| M::Sort(column)));
-            // Numbers end at the right edge, so their label does too.
-            let button = match is_name {
-                true => button.child(text).child(arrow),
-                false => button.child(arrow).child(text),
-            };
-            cell(column).child(match is_name {
-                true => row().child(button),
-                false => row().justify_end().child(button),
-            })
-        });
-        row()
-            .id("header")
-            .role(Role::Row)
-            .w_full()
-            .h(px(34.0))
-            .pr(px(SIDE))
-            .bg(rgba(p.bg_primary))
-            .border_b_1()
-            .border_color(rgba(p.border))
-            .text_size(px(11.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgba(p.text_secondary))
-            .children(heads)
+    fn header(&self, model: &Model, cx: &App) -> impl IntoElement {
+        let shown = self.columns.layout_fitted(model.grid());
+        table::head(cx).children(self.columns.heads(&shown, |_| None, cx))
     }
 
     fn line(&self, place: usize, cx: &Context<Self>) -> AnyElement {
@@ -433,9 +407,12 @@ impl CostPage {
         };
         match Line::at(place, shown.rows.len()) {
             Line::Summary => self.summary(model, figures, shown, cx),
-            Line::Header => self.header(model.sort(), cx).into_any_element(),
+            Line::Header => self.header(model, cx).into_any_element(),
             Line::Row(index) => match shown.rows.get(index) {
-                Some(row) => table_row(index, row, figures.measured, cx).into_any_element(),
+                Some(row) => {
+                    let shown = self.columns.layout_fitted(model.grid());
+                    table_row(index, &shown, row, figures.measured, cx).into_any_element()
+                }
                 None => div().into_any_element(),
             },
             Line::Notes => notes(shown, figures.measured, cx).into_any_element(),
@@ -451,7 +428,7 @@ impl CostPage {
             Line::Header => top.offset_in_item > px(0.0),
             Line::Row(_) => true,
         };
-        let header = is_past.then(|| self.header(model.sort(), cx))?;
+        let header = is_past.then(|| self.header(model, cx))?;
         let place = div().id("sticky").occlude().absolute();
         Some(place.top_0().left_0().right_0().child(header))
     }
@@ -459,13 +436,15 @@ impl CostPage {
     /// The page with figures, line by line.
     fn figures(&self, cx: &Context<Self>) -> impl IntoElement {
         let draw = cx.processor(|this, place, _, cx| this.line(place, cx));
+        let measured = self.columns.measured();
         let (lines, last_width) = (self.lines.clone(), self.lines_width.clone());
         div()
             .id("costs")
             .test_support()
             .size_full()
             .child(list(self.lines.clone(), draw).size_full())
-            .on_prepaint(move |bounds, _, _| {
+            .on_prepaint(move |bounds, window, cx| {
+                measured(bounds, window, cx);
                 // With another width the list forgets how high the lines are
                 // that were not drawn yet, and could not be scrolled to them.
                 if last_width.replace(bounds.size.width) != bounds.size.width {
@@ -616,20 +595,13 @@ pub fn efficiency(value: Option<f64>, cx: &App) -> Div {
     text.when_some(color, |this, color| this.text_color(rgba(color)))
 }
 
-fn cell(column: Column) -> Div {
-    let cell = div().flex_1().min_w_0().px(px(12.0)).truncate();
-    match column {
-        Column::Namespace => cell.flex_grow(2.0),
-        Column::Cpu
-        | Column::Memory
-        | Column::Storage
-        | Column::Network
-        | Column::Total
-        | Column::Efficiency => cell.text_right(),
-    }
-}
-
-fn table_row(place: usize, cost: &NamespaceCost, measured: bool, cx: &App) -> impl IntoElement {
+fn table_row(
+    place: usize,
+    shown: &[ShownColumn],
+    cost: &NamespaceCost,
+    measured: bool,
+    cx: &App,
+) -> impl IntoElement {
     let p = colors(cx);
     let name = namespace_label(&cost.namespace).to_string();
     let total = fmt_usd(cost.total_cost);
@@ -639,8 +611,9 @@ fn table_row(place: usize, cost: &NamespaceCost, measured: bool, cx: &App) -> im
     );
     let detail =
         (!cost.is_idle).then(|| efficiency_detail(cost.cpu_efficiency, cost.ram_efficiency));
-    let cells = Column::ALL.into_iter().map(|column| {
-        let cell = cell(column);
+    let cells = shown.iter().filter_map(|shown| {
+        let column = *Column::ALL.get(shown.index)?;
+        let cell = div().truncate();
         let cell = match column {
             Column::Namespace => cell
                 .when(cost.is_idle, |this| this.text_color(rgba(p.text_dimmed)))
@@ -662,9 +635,8 @@ fn table_row(place: usize, cost: &NamespaceCost, measured: bool, cx: &App) -> im
                 None
             }
         };
-        cell.id(column.label())
-            .role(Role::Cell)
-            .when_some(tip, |this, tip| this.tooltip(hint(tip)))
+        let cell = columns::place(shown, cell);
+        Some(cell.when_some(tip, |this, tip| this.tooltip(hint(tip))))
     });
     row()
         .id(SharedString::from(format!("cost-{}", cost.namespace)))
@@ -673,8 +645,7 @@ fn table_row(place: usize, cost: &NamespaceCost, measured: bool, cx: &App) -> im
         .aria_label(label)
         .aria_row_index(place)
         .w_full()
-        // The scrollbar lies over the end of the row.
-        .pr(px(SIDE))
+        .pl(table::START)
         .h(ROW_HEIGHT)
         .border_b_1()
         .border_color(rgba(p.row_border))
@@ -718,6 +689,7 @@ impl Render for CostPage {
                 .size_full()
                 .child(self.figures(cx))
                 .children(self.sticky_header(model, cx))
+                .child(self.columns.overlay())
                 .child(Scrollbar::vertical(&self.lines))
                 .into_any_element(),
         };

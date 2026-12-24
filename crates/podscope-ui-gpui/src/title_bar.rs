@@ -1,7 +1,10 @@
 //! The title bar: search, hotbar, the tabs of the clusters and what changes the
 //! whole window.
 
-use gpui_kit::base::TestSupportExt;
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui_kit::base::{ElementExt, TestSupportExt};
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::{ActiveTheme, Disableable, IconName as KitIcon, Sizable, TitleBar};
@@ -23,18 +26,29 @@ use crate::{cluster_menu, hotbar};
 
 pub struct TopBar {
     main: Main,
+    /// How wide the search was when nothing was dragged.
+    search_width: Rc<Cell<Option<Pixels>>>,
     _main: Subscription,
 }
 
 impl TopBar {
     pub fn new(main: Main, cx: &mut Context<Self>) -> Self {
         let _main = cx.observe(&main, |_, _, cx| cx.notify());
-        Self { main, _main }
+        Self {
+            main,
+            search_width: Rc::default(),
+            _main,
+        }
     }
 
     /// Looks like a field and opens the palette.
     fn search(&self, cx: &App) -> impl IntoElement {
         let p = colors(cx);
+        // The hotbar shows all its places while a page is dragged. They must not
+        // move away from the mouse then.
+        let is_dragging = hotbar::is_dragging(cx);
+        let kept = self.search_width.get().filter(|_| is_dragging);
+        let width = self.search_width.clone();
         row()
             .id("search")
             .test_support()
@@ -42,9 +56,15 @@ impl TopBar {
             .aria_label(SEARCH_TIP)
             .tooltip(hint(SEARCH_TIP))
             .tab_index(0)
-            .flex_shrink(1.0)
-            .w(px(480.0))
+            // Gives way before the clusters do.
+            .flex_shrink(if kept.is_some() { 0.0 } else { 1000.0 })
+            .w(kept.unwrap_or(px(480.0)))
             .min_w(px(150.0))
+            .on_prepaint(move |bounds, _, _| {
+                if !is_dragging {
+                    width.set(Some(bounds.size.width));
+                }
+            })
             .h(px(26.0))
             .gap(px(8.0))
             .px(px(10.0))

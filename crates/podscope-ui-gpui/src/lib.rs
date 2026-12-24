@@ -11,6 +11,7 @@ mod charts;
 mod chrome_tests;
 mod cluster_manager;
 mod cluster_menu;
+mod columns;
 mod cost_chart;
 mod cost_page;
 mod cost_settings;

@@ -1,4 +1,5 @@
 pub mod ai_chat;
+pub mod board;
 pub mod capacity;
 pub mod close_guard;
 pub mod cluster_manager;
@@ -7,6 +8,7 @@ pub mod cost_page;
 pub mod dock;
 pub mod eso_pages;
 pub mod flux_pages;
+pub mod grid_view;
 pub mod helm_details;
 pub mod helm_ops;
 pub mod helm_releases;

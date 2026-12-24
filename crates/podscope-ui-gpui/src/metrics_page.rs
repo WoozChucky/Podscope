@@ -1,20 +1,24 @@
 //! The page with the CPU and memory of all nodes and pods, drawn from
 //! [`podscope_core::metrics_page`].
 
-use gpui_kit::base::TestSupportExt;
+use gpui_kit::base::{ElementExt, TestSupportExt};
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use podscope_core::charts::{Note, UsageRow};
+use podscope_core::grid::Cell;
 use podscope_core::k8s::ClusterConn;
 use podscope_core::metrics_page::{
-    MetricsMessage, MetricsPage as Model, UsageTable, HINT, SOURCE_TEXT,
+    MetricsMessage, MetricsPage as Model, UsageOf, UsageTable, CPU_TREND, HINT, MEMORY_TREND,
+    SOURCE_TEXT,
 };
 use podscope_core::object_metrics::LineColor;
 
 use crate::charts::spark;
-use crate::overview::{page_toolbar, section_title};
+use crate::columns::{self, Columns};
+use crate::overview::{page_toolbar, section_title, SIDE};
 use crate::part::Part;
+use crate::table;
 use crate::theme::colors;
 use crate::widgets::{column, loading, outcome, row};
 
@@ -26,17 +30,11 @@ const ROW_HEIGHT: Pixels = px(35.0);
 enum Line {
     Hint,
     /// The title of a table and what is said instead of its rows.
-    Title(Table),
-    Header(Table),
-    Row(Table, usize),
+    Title(UsageOf),
+    Header(UsageOf),
+    Row(UsageOf, usize),
     /// What is below the rows.
-    End(Table),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Table {
-    Nodes,
-    Pods,
+    End(UsageOf),
 }
 
 const NO_ROWS: Rows = Rows { nodes: 0, pods: 0 };
@@ -67,22 +65,24 @@ impl Rows {
         let pods = 1 + self.nodes + AROUND_ROWS;
         match place {
             0 => Line::Hint,
-            _ if place < pods => in_table(Table::Nodes, place - 1, self.nodes),
-            _ => in_table(Table::Pods, place - pods, self.pods),
+            _ if place < pods => in_table(UsageOf::Nodes, place - 1, self.nodes),
+            _ => in_table(UsageOf::Pods, place - pods, self.pods),
         }
     }
 }
 
 fn rows(page: &Model) -> Rows {
     Rows {
-        nodes: page.nodes().rows.len(),
-        pods: page.pods().rows.len(),
+        nodes: page.table(UsageOf::Nodes).sheet.len(),
+        pods: page.table(UsageOf::Pods).sheet.len(),
     }
 }
 
 pub struct MetricsPage {
     page: Entity<Part<Model>>,
     lines: ListState,
+    /// Of the nodes and of the pods.
+    columns: [Columns; 2],
     _page: Subscription,
 }
 
@@ -91,7 +91,17 @@ impl MetricsPage {
         let model = Model::new(conn.client, namespaces);
         let page = cx.new(|cx| Part::new(model, |_, (), _| {}, cx));
         let lines = ListState::new(NO_ROWS.line_count(), ListAlignment::Top, px(200.0));
+        let columns = [UsageOf::Nodes, UsageOf::Pods].map(|of| {
+            let page = page.clone();
+            let send = move |message, cx: &mut App| {
+                page.update(cx, |page, cx| {
+                    page.send(MetricsMessage::Grid(of, message), cx)
+                });
+            };
+            Columns::new(send, cx)
+        });
         Self {
+            columns,
             _page: cx.observe(&page, Self::page_changed),
             page,
             lines,
@@ -119,12 +129,24 @@ impl MetricsPage {
         cx.notify();
     }
 
-    fn table<'a>(&self, table: Table, cx: &'a App) -> UsageTable<'a> {
-        let model = self.page.read(cx).model();
+    fn table<'a>(&self, table: UsageOf, cx: &'a App) -> UsageTable<'a> {
+        self.page.read(cx).model().table(table)
+    }
+
+    fn columns(&self, table: UsageOf) -> &Columns {
+        let [nodes, pods] = &self.columns;
         match table {
-            Table::Nodes => model.nodes(),
-            Table::Pods => model.pods(),
+            UsageOf::Nodes => nodes,
+            UsageOf::Pods => pods,
         }
+    }
+
+    fn header(&self, table: UsageOf, cx: &App) -> impl IntoElement {
+        let columns = self.columns(table);
+        let shown = columns.layout_fitted(&self.table(table, cx).sheet.grid);
+        table::head(cx)
+            .id(("header", table as usize))
+            .children(columns.heads(&shown, |_| None, cx))
     }
 
     fn line(&self, place: usize, cx: &App) -> AnyElement {
@@ -137,42 +159,67 @@ impl MetricsPage {
                 .child(HINT)
                 .into_any_element(),
             Line::Title(table) => self.title(table, cx).into_any_element(),
-            Line::Header(table) => header(table, &self.table(table, cx), cx).into_any_element(),
-            Line::Row(table, index) => match self.table(table, cx).rows.get(index) {
-                Some(row) => self.row(index, row, cx).into_any_element(),
+            Line::Header(table) => self.header(table, cx).into_any_element(),
+            Line::Row(table, index) => match self.table(table, cx).sheet.row(index) {
+                Some((usage, cells)) => self.row(table, index, usage, cells, cx).into_any_element(),
                 None => div().into_any_element(),
             },
             Line::End(table) => self.end(table, cx),
         }
     }
 
-    fn title(&self, table: Table, cx: &App) -> impl IntoElement {
+    fn title(&self, table: UsageOf, cx: &App) -> impl IntoElement {
         let id = match table {
-            Table::Nodes => "nodes-note",
-            Table::Pods => "pods-note",
+            UsageOf::Nodes => "nodes-note",
+            UsageOf::Pods => "pods-note",
         };
         let content = self.table(table, cx);
+        let page = self.page.clone();
+        let choices = move |cx: &App| page.read(cx).model().table(table).sheet.grid.choices();
         let note = content.note.map(|note| self::note(id, note, cx));
         column()
-            .child(section_title(content.title, cx))
+            .child(
+                row()
+                    .pr(px(SIDE))
+                    .child(div().flex_1().child(section_title(content.title, cx)))
+                    .child(
+                        self.columns(table)
+                            .chooser(("columns", table as usize), choices),
+                    ),
+            )
             .children(note)
             .children(content.loading.map(|text| loading(text, cx)))
     }
 
     /// Says that a table has no rows.
-    fn end(&self, table: Table, cx: &App) -> AnyElement {
+    fn end(&self, table: UsageOf, cx: &App) -> AnyElement {
         let empty = self.table(table, cx).empty;
         let empty = empty.map(|text| nothing(text, None, cx));
         div().children(empty).into_any_element()
     }
 
-    fn row(&self, place: usize, usage: &UsageRow, cx: &App) -> impl IntoElement {
+    fn row(
+        &self,
+        table: UsageOf,
+        place: usize,
+        usage: &UsageRow,
+        cells: &[Cell],
+        cx: &App,
+    ) -> impl IntoElement {
         let p = colors(cx);
         let (cpu, memory) = self.page.read(cx).model().trends(usage);
-        let is_pod = !usage.namespace.is_empty();
-        let namespace = is_pod.then(|| {
-            let namespace = cell(Width::Namespace).text_color(rgba(p.text_dimmed));
-            namespace.child(usage.namespace.clone())
+        let sheet = self.table(table, cx).sheet;
+        let shown = self.columns(table).layout_fitted(&sheet.grid);
+        let cells = shown.iter().filter_map(|shown| {
+            let line = |samples: &[f64], color| {
+                let line = div().overflow_hidden().child(spark(samples, color, cx));
+                columns::place(shown, line)
+            };
+            Some(match shown.name.as_str() {
+                CPU_TREND => line(&cpu, LineColor::Accent),
+                MEMORY_TREND => line(&memory, LineColor::Green),
+                _ => columns::text(shown, &cells.get(shown.index)?.view, cx),
+            })
         });
         row()
             .id(SharedString::from(usage.key.clone()))
@@ -192,12 +239,8 @@ impl MetricsPage {
             .when(place % 2 == 1, |this| this.bg(rgba(p.stripe)))
             .hover(|style| style.bg(rgba(p.hover)))
             .text_size(px(13.0))
-            .children(namespace)
-            .child(cell(Width::Name).child(usage.name.clone()))
-            .child(cell(Width::Number).child(usage.cpu()))
-            .child(cell(Width::Number).child(usage.memory()))
-            .child(cell(Width::Trend).child(spark(&cpu, LineColor::Accent, cx)))
-            .child(cell(Width::Trend).child(spark(&memory, LineColor::Green, cx)))
+            .pl(table::START)
+            .children(cells)
     }
 
     /// The header of the table that is scrolled through, which stays in view.
@@ -208,54 +251,9 @@ impl MetricsPage {
             Line::Row(table, _) => table,
             Line::Hint | Line::Title(_) | Line::Header(_) | Line::End(_) => return None,
         };
-        let header = header(table, &self.table(table, cx), cx);
+        let header = self.header(table, cx);
         Some(div().absolute().top_0().left_0().right_0().child(header))
     }
-}
-
-/// How much room a column gets.
-#[derive(Clone, Copy)]
-enum Width {
-    Namespace,
-    Name,
-    Number,
-    Trend,
-}
-
-fn cell(width: Width) -> Div {
-    let cell = div().px(px(12.0)).truncate();
-    match width {
-        Width::Namespace => cell.flex_1().min_w_0(),
-        Width::Name => cell.flex_1().flex_grow(2.0).min_w_0(),
-        Width::Number => cell.flex_none().w(px(92.0)),
-        Width::Trend => cell.flex_none().w(px(144.0)),
-    }
-}
-
-fn header(table: Table, content: &UsageTable, cx: &App) -> impl IntoElement {
-    let p = colors(cx);
-    let trends = [Width::Number, Width::Number, Width::Trend, Width::Trend];
-    let first: &[Width] = match table {
-        Table::Nodes => &[Width::Name],
-        Table::Pods => &[Width::Namespace, Width::Name],
-    };
-    let widths = first.iter().chain(&trends);
-    let cells = content.columns.iter().zip(widths).map(|(name, width)| {
-        let cell = cell(*width).id(*name).role(Role::ColumnHeader);
-        cell.child(name.to_uppercase())
-    });
-    row()
-        .id(SharedString::from(format!("header-{}", content.title)))
-        .role(Role::Row)
-        .w_full()
-        .h(px(34.0))
-        .bg(rgba(p.bg_primary))
-        .border_b_1()
-        .border_color(rgba(p.border))
-        .text_size(px(11.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgba(p.text_secondary))
-        .children(cells)
 }
 
 /// Red is for errors only.
@@ -321,7 +319,16 @@ impl Render for MetricsPage {
                 .min_h_0()
                 .child(lines.size_full())
                 .children(self.sticky_header(cx))
-                .child(Scrollbar::vertical(&self.lines)),
+                .child(Scrollbar::vertical(&self.lines))
+                .children(self.columns.iter().map(Columns::overlay))
+                .on_prepaint({
+                    let [nodes, pods] = &self.columns;
+                    let (nodes, pods) = (nodes.measured(), pods.measured());
+                    move |bounds, window, cx| {
+                        nodes(bounds, window, cx);
+                        pods(bounds, window, cx);
+                    }
+                }),
         )
     }
 }
@@ -329,11 +336,11 @@ impl Render for MetricsPage {
 #[cfg(test)]
 mod tests {
     // Not all of it, because GPUI has a `test` of its own.
-    use super::{Line, Rows, Table};
+    use super::{Line, Rows, UsageOf};
 
     #[test]
     fn every_line_has_its_place() {
-        use Table::{Nodes, Pods};
+        use UsageOf::{Nodes, Pods};
         let rows = Rows { nodes: 2, pods: 1 };
         let lines: Vec<_> = (0..rows.line_count()).map(|at| rows.line(at)).collect();
         assert_eq!(

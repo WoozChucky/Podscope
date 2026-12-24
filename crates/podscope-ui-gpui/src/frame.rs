@@ -40,7 +40,7 @@ use crate::sidebar::Sidebar;
 use crate::status_bar::StatusBar;
 use crate::theme::{self, colors};
 use crate::title_bar::TopBar;
-use crate::widgets::{button, column, loading, outcome, sends};
+use crate::widgets::{button, column, loading, note_press, outcome, sends};
 use crate::{about, separate, split};
 
 /// What the window shows and what can be done in it.
@@ -454,7 +454,9 @@ impl Frame {
 
     fn open_dashboard(&self, model: dashboards::Model, cx: &mut Context<Self>) -> PageView {
         let main = self.main.clone();
-        PageView::Dashboard(cx.new(|cx| DashboardPage::new(main, model, cx)))
+        let frame = cx.weak_entity();
+        let jump = move |jump, cx: &mut App| later(&frame, cx, |frame, cx| frame.jump(jump, cx));
+        PageView::Dashboard(cx.new(|cx| DashboardPage::new(main, jump, model, cx)))
     }
 
     fn open_integration(
@@ -687,6 +689,7 @@ impl Render for Frame {
         let window = column()
             .relative()
             .size_full()
+            .capture_any_mouse_down(|_, _, _| note_press())
             .line_height(relative(1.4))
             .bg(rgba(p.bg_primary))
             .text_color(rgba(p.text_primary));

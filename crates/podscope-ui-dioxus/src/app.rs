@@ -174,7 +174,8 @@ fn ClusterPageView(
                 FluxDashboardPage {
                     key: "{page_key}",
                     conn,
-                    on_navigate: move |view| on_navigate.call(Page::Flux(view)),
+                    on_navigate,
+                    on_jump,
                 }
             },
             other => rsx! {
@@ -195,7 +196,8 @@ fn ClusterPageView(
                 EsoDashboardPage {
                     key: "{page_key}",
                     conn,
-                    on_navigate: move |view| on_navigate.call(Page::ExternalSecrets(view)),
+                    on_navigate,
+                    on_jump,
                 }
             },
             other => rsx! {

@@ -2,7 +2,6 @@
 //! and ticked, its columns, and what is created or deleted from it.
 
 use std::borrow::Cow;
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
@@ -21,6 +20,7 @@ use serde_json::Value;
 use crate::actions::{self, Action};
 use crate::cluster_issues;
 use crate::discovery::DiscoveryCache;
+use crate::grid::{self, count_text, Column, Grid, GridMessage};
 use crate::k8s::ClusterConn;
 use crate::model::{Context, Model, Out};
 use crate::object_menu::JumpTo;
@@ -57,89 +57,97 @@ impl Creating {
     }
 }
 
-/// The columns of a table that the user can choose, order and resize.
-struct Columns {
-    /// Where the choice is kept in the settings, and where the widths are.
-    chosen_key: String,
-    widths_key: String,
-    chosen: Vec<String>,
-    widths: HashMap<String, u16>,
-}
-
-impl Columns {
-    fn keys(page: &Page) -> (String, String) {
-        let widths = match page {
-            Page::Generic(id) => format!("generic:{id}"),
-            _ => format!("page:{}", page.title()),
-        };
-        let chosen = match page {
-            Page::Pods => "page:Pods:v3".to_string(),
-            Page::Nodes => "page:Nodes:v2".to_string(),
-            _ => widths.clone(),
-        };
-        (chosen, widths)
-    }
-
-    /// The columns that a later version added next to the name.
-    fn added(page: &Page) -> &'static [&'static str] {
-        match page {
-            Page::Pods => &["CPU", "Memory", "QoS"],
-            Page::Nodes => &["CPU", "Memory", "Taints"],
-            _ => &[],
-        }
-    }
-
-    /// The columns of a new user, which are also those after a reset.
-    fn first(page: &Page, defaults: &[String]) -> Vec<String> {
-        migrate_table_columns(defaults, None, false, Self::added(page))
-    }
-
-    fn load(page: &Page, defaults: &[String]) -> Self {
-        let (chosen_key, widths_key) = Self::keys(page);
-        let saved = settings::load_table_columns(&chosen_key);
-        let chosen = if saved.is_some() {
-            visible_table_columns(defaults, saved, false)
-        } else {
-            let (old, legacy_pods) = match page {
-                Page::Pods => {
-                    let v2 = settings::load_table_columns("page:Pods:v2");
-                    let legacy = v2.is_none();
-                    let old = v2.or_else(|| settings::load_table_columns("page:Pods"));
-                    (old, legacy)
-                }
-                Page::Nodes => (settings::load_table_columns("page:Nodes"), false),
-                _ => (None, false),
-            };
-            match old {
-                Some(_) => migrate_table_columns(defaults, old, legacy_pods, Self::added(page)),
-                None => Self::first(page, defaults),
+/// The columns of a page, as the user has chosen them.
+fn load_grid(page: &Page, spec: &KindSpec) -> Grid {
+    let widths_key = match page {
+        Page::Generic(id) => format!("generic:{id}"),
+        _ => format!("page:{}", page.title()),
+    };
+    let columns_key = match page {
+        Page::Pods => "page:Pods:v3".to_string(),
+        Page::Nodes => "page:Nodes:v2".to_string(),
+        _ => widths_key.clone(),
+    };
+    let saved = settings::load_table_columns(&columns_key).or_else(|| {
+        let (old, legacy_pods) = match page {
+            Page::Pods => {
+                let v2 = settings::load_table_columns("page:Pods:v2");
+                let legacy = v2.is_none();
+                let old = v2.or_else(|| settings::load_table_columns("page:Pods"));
+                (old, legacy)
             }
+            Page::Nodes => (settings::load_table_columns("page:Nodes"), false),
+            _ => (None, false),
         };
-        Self {
-            widths: settings::load_table_column_widths(&widths_key),
-            chosen_key,
-            widths_key,
-            chosen,
-        }
+        let old = Some(old?);
+        Some(migrate_table_columns(
+            &spec.columns,
+            old,
+            legacy_pods,
+            added_columns(page),
+        ))
+    });
+    let widths = settings::load_table_column_widths(&widths_key);
+    make_grid(page, spec, (&columns_key, &widths_key), saved, widths)
+}
+
+/// The columns that a later version added next to the name.
+fn added_columns(page: &Page) -> &'static [&'static str] {
+    match page {
+        Page::Pods => &["CPU", "Memory", "QoS"],
+        Page::Nodes => &["CPU", "Memory", "Taints"],
+        _ => &[],
     }
 }
 
-/// The head of a column.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Header {
-    /// The name, with an arrow if the table is sorted by it.
-    pub text: String,
-    pub label: String,
-    /// What [`TableMessage::Sort`] takes.
-    pub sort: usize,
-    /// What the messages about widths take.
-    pub key: String,
-    pub width: u16,
-    /// Why the column has no values, if that is so in the whole cluster.
-    pub hint: Option<String>,
+fn make_grid(
+    page: &Page,
+    spec: &KindSpec,
+    (columns_key, widths_key): (&str, &str),
+    saved: Option<Vec<String>>,
+    widths: HashMap<String, u16>,
+) -> Grid {
+    let names = ["Namespace", "Name"].into_iter().map(String::from);
+    let names: Vec<String> = names.skip(usize::from(!spec.namespaced)).collect();
+    let others = spec.columns.iter();
+    // A kind can have a column of its own with one of these names.
+    let others = others.filter(|name| !names.contains(name)).cloned();
+    let all: Vec<String> = names.iter().cloned().chain(others).collect();
+    let first = migrate_table_columns(&spec.columns, None, false, added_columns(page));
+    let first = names.iter().cloned().chain(first).collect();
+    // Earlier versions did not keep the names, which always came first.
+    let saved = saved.map(|saved| match saved.iter().any(|name| name == "Name") {
+        true => saved,
+        false => names.iter().cloned().chain(saved).collect(),
+    });
+    let widths = widths.into_iter().map(|(key, width)| {
+        let name = match key.as_str() {
+            "namespace" => Some("Namespace".to_string()),
+            "name" => Some("Name".to_string()),
+            _ => key
+                .strip_prefix("data:")
+                .and_then(|index| spec.columns.get(index.parse::<usize>().ok()?).cloned()),
+        };
+        (name.unwrap_or(key), width)
+    });
+    let column = |name: String| {
+        let mut column = Column::new(name);
+        // The name of an event says nothing that the object does not.
+        column.takes_rest &= *page != Page::Events || column.name != "Name";
+        column
+    };
+    let columns = all.into_iter().map(column).collect();
+    Grid::restore(
+        columns_key,
+        widths_key,
+        columns,
+        first,
+        saved,
+        widths.collect(),
+    )
 }
 
-/// A cell of a column that the user chose.
+/// What is in a cell.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TableCell<'a> {
     pub cell: Cow<'a, CellView>,
@@ -158,13 +166,13 @@ impl TableCell<'_> {
     }
 }
 
-/// An entry of the list of columns to choose from.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ColumnChoice {
-    pub name: String,
-    pub shown: bool,
-    pub can_move_up: bool,
-    pub can_move_down: bool,
+/// What a column shows of a row.
+#[derive(Clone, Copy)]
+enum Content<'a> {
+    Namespace,
+    Name,
+    /// The column with this name, and the place of its cell.
+    Cell(&'a str, usize),
 }
 
 pub struct ResourceTable {
@@ -193,8 +201,6 @@ pub struct ResourceTable {
     pub filter: String,
     /// Only these are listed, and what they are.
     only: Option<(String, Members)>,
-    /// The column and whether it is ascending.
-    sort: Option<(usize, bool)>,
     /// The rows to show, in order: indices into `rows`.
     shown: Vec<usize>,
     insights: Option<Insights>,
@@ -207,7 +213,7 @@ pub struct ResourceTable {
     /// Counts the times the editor was opened or cancelled, to tell the outcome
     /// for the text in it from that for an earlier one.
     create_session: u32,
-    columns: Columns,
+    grid: Grid,
 }
 
 pub enum TableMessage {
@@ -219,7 +225,8 @@ pub enum TableMessage {
     Filter(String),
     /// Forget what the list was limited to by a jump.
     ShowAll,
-    Sort(usize),
+    /// Something about the columns.
+    Grid(GridMessage),
     Check(Key, bool),
     CheckAll(bool),
     ClearChecked,
@@ -234,20 +241,6 @@ pub enum TableMessage {
     Create(String),
     Created(u32, String, Result<Created>),
 
-    ShowColumn(String, bool),
-    /// Move a column one place earlier or later.
-    MoveColumn {
-        name: String,
-        later: bool,
-    },
-    ResetColumns,
-    /// While dragging. [`TableMessage::SaveWidths`] ends it.
-    SetWidth(String, i32),
-    SaveWidths,
-    /// Change a width with the keyboard.
-    ChangeWidth(String, i32),
-    ResetWidths,
-
     // From the work in the background.
     Rows(RowDelta),
     RowsFailed(String),
@@ -258,17 +251,17 @@ pub enum TableMessage {
 impl ResourceTable {
     pub fn new(conn: ClusterConn, page: Page, namespaces: Vec<String>, main_window: bool) -> Self {
         let spec = rows::kind_spec(&page, &conn.discovery);
-        let columns = Columns::load(&page, &spec.columns);
-        Self::with_columns(conn, page, namespaces, main_window, spec, columns)
+        let grid = load_grid(&page, &spec);
+        Self::with_grid(conn, page, namespaces, main_window, spec, grid)
     }
 
-    fn with_columns(
+    fn with_grid(
         conn: ClusterConn,
         page: Page,
         namespaces: Vec<String>,
         main_window: bool,
         spec: KindSpec,
-        columns: Columns,
+        grid: Grid,
     ) -> Self {
         let gvk = actions::gvk_for(&page);
         let has_menu = gvk.is_some();
@@ -295,7 +288,6 @@ impl ResourceTable {
             namespaces,
             filter: String::new(),
             only: None,
-            sort: None,
             shown: Vec::new(),
             insights: None,
             outdated: true,
@@ -304,7 +296,7 @@ impl ResourceTable {
             deleting: false,
             creating: None,
             create_session: 0,
-            columns,
+            grid,
         }
     }
 
@@ -357,7 +349,7 @@ impl ResourceTable {
 
     /// How many rows are shown of how many.
     pub fn count_text(&self) -> String {
-        format!("{} of {}", self.shown.len(), self.rows.len())
+        count_text(self.shown.len(), self.rows.len())
     }
 
     /// What the list is limited to.
@@ -410,61 +402,60 @@ impl ResourceTable {
         self.insights.as_ref()
     }
 
-    pub fn headers(&self) -> Vec<Header> {
-        let first = usize::from(self.spec.namespaced);
-        let mut headers = Vec::new();
-        if self.spec.namespaced {
-            headers.push(("Namespace", 0, "namespace".to_string()));
-        }
-        headers.push(("Name", first, "name".to_string()));
-        headers.extend(self.shown_columns().map(|(name, index)| {
-            // Hidden columns keep their place, so that sorting stays the same
-            // when the user changes what is shown.
-            (name, first + 1 + index, format!("data:{index}"))
-        }));
-        let headers = headers.into_iter().map(|(label, sort, key)| {
-            let saved = self.columns.widths.get(&key);
-            Header {
-                text: sort_label(label, self.sort, sort),
-                label: label.to_string(),
-                sort,
-                width: match saved {
-                    Some(width) => clamp_column_width((*width).into()),
-                    None => default_column_width(&key, label),
-                },
-                hint: self.column_hint(label),
-                key,
-            }
-        });
-        headers.collect()
+    pub fn grid(&self) -> &Grid {
+        &self.grid
     }
 
-    fn column_hint(&self, label: &str) -> Option<String> {
-        let is_usage = self.has_metrics() && matches!(label, "CPU" | "Memory");
+    /// Why a column has no values, if that is so in the whole cluster.
+    pub fn column_hint(&self, name: &str) -> Option<String> {
+        let is_usage = self.has_metrics() && matches!(name, "CPU" | "Memory");
         let error = self.metrics_error.as_ref().filter(|_| is_usage)?;
         is_absent(error).then(|| format!("No values: {error}"))
     }
 
-    /// The chosen columns with their place in the cells of a row.
-    fn shown_columns(&self) -> impl Iterator<Item = (&str, usize)> {
-        self.columns.chosen.iter().filter_map(|name| {
-            let index = self.spec.columns.iter().position(|column| column == name)?;
-            Some((name.as_str(), index))
+    /// What a column holds: `index` is its place in [`ResourceTable::grid`].
+    fn content(&self, index: usize) -> Option<Content<'_>> {
+        let names = usize::from(self.spec.namespaced);
+        Some(match index {
+            0 if self.spec.namespaced => Content::Namespace,
+            _ if index == names => Content::Name,
+            _ => {
+                let name = &self.grid.columns().get(index)?.name;
+                let cell = self.spec.columns.iter().position(|column| column == name)?;
+                Content::Cell(name, cell)
+            }
         })
     }
 
-    /// The cells of a row after its name.
-    pub fn cells<'a>(&'a self, row: &'a RowView) -> impl Iterator<Item = TableCell<'a>> {
-        let usage = self.usage(row);
-        self.shown_columns().filter_map(move |(name, index)| {
-            let used =
-                usage.filter(|_| self.page == Page::Nodes && matches!(name, "CPU" | "Memory"));
-            Some(TableCell {
-                cell: self.cell(row, usage, index)?,
-                is_cpu: name == "CPU",
-                used: used.and_then(|usage| node_metric_percent(name, usage, &row.object)),
-            })
-        })
+    /// The cell of a row in the column at this place in [`ResourceTable::grid`].
+    pub fn cell_at<'a>(&'a self, row: &'a RowView, index: usize) -> TableCell<'a> {
+        let plain = |text: &str, class| TableCell {
+            cell: Cow::Owned(CellView {
+                text: text.to_string(),
+                class,
+                dot: None,
+            }),
+            used: None,
+            is_cpu: false,
+        };
+        match self.content(index) {
+            Some(Content::Namespace) => plain(&row.namespace, "dim"),
+            Some(Content::Name) => plain(&row.name, ""),
+            None => plain("", ""),
+            Some(Content::Cell(name, index)) => {
+                let usage = self.usage(row);
+                let is_node_usage = self.page == Page::Nodes && matches!(name, "CPU" | "Memory");
+                let used = usage.filter(|_| is_node_usage);
+                match self.cell(row, usage, index) {
+                    None => plain("", ""),
+                    Some(cell) => TableCell {
+                        cell,
+                        is_cpu: name == "CPU",
+                        used: used.and_then(|usage| node_metric_percent(name, usage, &row.object)),
+                    },
+                }
+            }
+        }
     }
 
     fn usage(&self, row: &RowView) -> Option<Usage> {
@@ -509,20 +500,6 @@ impl ResourceTable {
                 Some((column.clone(), cell.text.clone()))
             })
             .collect()
-    }
-
-    pub fn column_choices(&self) -> Vec<ColumnChoice> {
-        let chosen = &self.columns.chosen;
-        let choices = self.spec.columns.iter().map(|name| {
-            let place = chosen.iter().position(|column| column == name);
-            ColumnChoice {
-                name: name.clone(),
-                shown: place.is_some(),
-                can_move_up: place.is_some_and(|place| place > 0),
-                can_move_down: place.is_some_and(|place| place + 1 < chosen.len()),
-            }
-        });
-        choices.collect()
     }
 
     pub fn is_selected(&self, row: &RowView) -> bool {
@@ -582,15 +559,13 @@ impl ResourceTable {
                 && only.is_none_or(|(_, members)| members.contains(&row.object))
                 && self.matches(row, &filter)
         });
-        let Some((column, ascending)) = self.sort else {
+        let Some((column, ascending)) = self.grid.sort() else {
             return rows.map(|(index, _)| index).collect();
         };
-        let first = usize::from(self.spec.namespaced) + 1;
-        let name = column.checked_sub(first);
-        let name = name.and_then(|index| self.spec.columns.get(index));
-        let usage: Option<fn(Usage) -> f64> = match name.map(String::as_str) {
-            Some("CPU") if self.has_metrics() => Some(|usage| usage.cpu_cores),
-            Some("Memory") if self.has_metrics() => Some(|usage| usage.mem_bytes),
+        let content = self.content(column);
+        let usage: Option<fn(Usage) -> f64> = match content {
+            Some(Content::Cell("CPU", _)) if self.has_metrics() => Some(|usage| usage.cpu_cores),
+            Some(Content::Cell("Memory", _)) if self.has_metrics() => Some(|usage| usage.mem_bytes),
             _ => None,
         };
         // Both sorts are stable: rows that are equal keep their order.
@@ -600,19 +575,38 @@ impl ResourceTable {
             keyed.sort_by(|a, b| compare_metric_values(a.0, b.0, ascending));
             return keyed.into_iter().map(|(_, index)| index).collect();
         }
-        let namespaced = self.spec.namespaced;
-        let keyed =
-            rows.map(|(index, row)| (SortKey::of(sort_text(row, column, namespaced)), index));
-        let mut keyed: Vec<_> = keyed.collect();
-        keyed.sort_by(|a, b| {
-            let order = a.0.compare(&b.0);
-            if ascending {
-                order
-            } else {
-                order.reverse()
-            }
+        let mut rows: Vec<_> = rows.collect();
+        grid::sort_rows(&mut rows, ascending, |(_, row)| match content {
+            Some(Content::Namespace) => row.namespace.clone(),
+            Some(Content::Name) => row.name.clone(),
+            Some(Content::Cell(_, index)) => row
+                .cells
+                .get(index)
+                .map_or_else(String::new, |cell| cell.text.clone()),
+            None => String::new(),
         });
-        keyed.into_iter().map(|(_, index)| index).collect()
+        rows.into_iter().map(|(index, _)| index).collect()
+    }
+
+    /// Makes the columns wide enough for what is in them.
+    fn measure(&mut self) {
+        // The columns are also needed to find the cells.
+        let mut grid = self.grid.clone();
+        for row in self.shown_rows() {
+            let cells = (0..grid.columns().len()).map(|index| match self.content(index) {
+                Some(Content::Namespace) => (row.namespace.as_str(), false),
+                Some(Content::Name) => (row.name.as_str(), false),
+                // The usage does not come with the row.
+                Some(Content::Cell("CPU" | "Memory", _)) if self.has_metrics() => ("0000Mi", false),
+                Some(Content::Cell(_, index)) => row
+                    .cells
+                    .get(index)
+                    .map_or(("", false), |cell| (cell.text.as_str(), cell.dot.is_some())),
+                None => ("", false),
+            });
+            grid.measure(cells);
+        }
+        self.grid = grid;
     }
 
     fn find_insights(&self) -> Option<Insights> {
@@ -688,6 +682,17 @@ impl ResourceTable {
         );
     }
 
+    /// A manifest to start a new object of this page from.
+    pub fn example(&self) -> Option<String> {
+        let kind = crate::actions::gvk_for(&self.page)?;
+        let namespace = match &self.namespaces[..] {
+            _ if !self.spec.namespaced => None,
+            [one] => Some(one.as_str()),
+            _ => Some("default"),
+        };
+        Some(crate::example::manifest(&kind, namespace))
+    }
+
     fn create(&mut self, yaml: String, cx: &mut Context<Self>) {
         let Some(creating) = &mut self.creating else {
             return;
@@ -752,16 +757,6 @@ impl ResourceTable {
         }
     }
 
-    fn save_columns(&self, cx: &mut Context<Self>) {
-        let (key, chosen) = (self.columns.chosen_key.clone(), self.columns.chosen.clone());
-        cx.save(move || settings::save_table_columns(&key, &chosen));
-    }
-
-    fn save_widths(&self, cx: &mut Context<Self>) {
-        let (key, widths) = (self.columns.widths_key.clone(), self.columns.widths.clone());
-        cx.save(move || settings::save_table_column_widths(&key, &widths));
-    }
-
     fn panel_update(&mut self, message: PanelMessage, cx: &mut Context<Self>) {
         let mut refresh = false;
         cx.part(
@@ -816,7 +811,6 @@ impl Model for ResourceTable {
                 | M::Filter(_)
                 | M::ShowAll
                 | M::Namespaces(_)
-                | M::Sort(_)
                 | M::Arrive(_)
         );
         match message {
@@ -830,10 +824,6 @@ impl Model for ResourceTable {
             M::Namespaces(namespaces) => self.namespaces = namespaces,
             M::Filter(text) => self.filter = text,
             M::ShowAll => self.only = None,
-            M::Sort(column) => {
-                let ascending = self.sort != Some((column, true));
-                self.sort = Some((column, ascending));
-            }
             // What is being deleted stays ticked until it is known what failed.
             M::Check(..) | M::CheckAll(_) | M::ClearChecked if self.deleting => {}
             M::Check(key, true) => {
@@ -875,48 +865,7 @@ impl Model for ResourceTable {
             }
             M::Create(yaml) => self.create(yaml, cx),
             M::Created(session, text, result) => self.created(session, text, result, cx),
-            M::ShowColumn(name, on) => {
-                let chosen = &mut self.columns.chosen;
-                chosen.retain(|column| self.spec.columns.contains(column));
-                if !on {
-                    chosen.retain(|column| *column != name);
-                } else if self.spec.columns.contains(&name) && !chosen.contains(&name) {
-                    chosen.push(name);
-                }
-                self.save_columns(cx);
-            }
-            M::MoveColumn { name, later } => {
-                let chosen = &mut self.columns.chosen;
-                let from = chosen.iter().position(|column| *column == name);
-                let to = from.and_then(|from| match later {
-                    true => Some(from + 1).filter(|to| *to < chosen.len()),
-                    false => from.checked_sub(1),
-                });
-                if let (Some(from), Some(to)) = (from, to) {
-                    chosen.swap(from, to);
-                    self.save_columns(cx);
-                }
-            }
-            M::ResetColumns => {
-                self.columns.chosen = Columns::first(&self.page, &self.spec.columns);
-                self.save_columns(cx);
-            }
-            M::SetWidth(key, width) => {
-                self.columns.widths.insert(key, clamp_column_width(width));
-            }
-            M::SaveWidths => self.save_widths(cx),
-            M::ChangeWidth(key, by) => {
-                let header = self.headers().into_iter().find(|header| header.key == key);
-                if let Some(header) = header {
-                    let width = clamp_column_width(i32::from(header.width) + by);
-                    self.columns.widths.insert(key, width);
-                    self.save_widths(cx);
-                }
-            }
-            M::ResetWidths => {
-                self.columns.widths.clear();
-                self.save_widths(cx);
-            }
+            M::Grid(message) => self.outdated |= self.grid.update(message, cx),
             M::Rows(delta) => self.take_rows(delta),
             M::RowsFailed(error) => {
                 self.fresh = false;
@@ -938,6 +887,7 @@ impl Model for ResourceTable {
         self.panel.arrive(&self.rows, self.fresh);
         if std::mem::take(&mut self.outdated) {
             self.shown = self.find_shown();
+            self.measure();
             self.insights = self.find_insights();
         }
     }
@@ -1015,70 +965,6 @@ fn describe_deletion(
     match result {
         Ok(failed) => deletion_result(kind, total, failed),
         Err(e) => (false, format!("{e:#}")),
-    }
-}
-
-/// The text of a cell, for sorting. Texts of different sorts are kept apart,
-/// so that a column with a mix of them has one order.
-enum SortKey {
-    Fraction((i64, i64)),
-    Duration(f64),
-    Number(f64),
-    Text(String),
-}
-
-impl SortKey {
-    fn of(text: String) -> Self {
-        if let Some(fraction) = parse_frac(&text) {
-            Self::Fraction(fraction)
-        } else if let Some(seconds) = parse_duration_secs(&text) {
-            Self::Duration(seconds)
-        } else if let Ok(number) = text.trim().parse() {
-            Self::Number(number)
-        } else {
-            Self::Text(text)
-        }
-    }
-
-    fn rank(&self) -> u8 {
-        match self {
-            Self::Fraction(_) => 0,
-            Self::Duration(_) => 1,
-            Self::Number(_) => 2,
-            Self::Text(_) => 3,
-        }
-    }
-
-    fn compare(&self, other: &Self) -> Ordering {
-        match (self, other) {
-            (Self::Fraction(a), Self::Fraction(b)) => a.cmp(b),
-            (Self::Duration(a), Self::Duration(b)) | (Self::Number(a), Self::Number(b)) => {
-                a.total_cmp(b)
-            }
-            (Self::Text(a), Self::Text(b)) => a.cmp(b),
-            _ => self.rank().cmp(&other.rank()),
-        }
-    }
-}
-
-const MIN_COLUMN_WIDTH: i32 = 72;
-const MAX_COLUMN_WIDTH: i32 = 720;
-
-fn clamp_column_width(width: i32) -> u16 {
-    width.clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH) as u16
-}
-
-fn default_column_width(key: &str, label: &str) -> u16 {
-    match key {
-        "namespace" => 180,
-        "name" => 240,
-        _ => match label.to_ascii_lowercase().as_str() {
-            "age" => 110,
-            "status" | "type" | "ready" | "replicas" => 130,
-            "message" => 360,
-            "node" | "hosts" | "url" => 220,
-            _ => 160,
-        },
     }
 }
 
@@ -1227,31 +1113,6 @@ fn node_metric_percent(column: &str, usage: metrics::Usage, node: &Value) -> Opt
     Some(value / total * 100.0)
 }
 
-/// Header label with the sort indicator for the active column.
-fn sort_label(label: &str, sort: Option<(usize, bool)>, idx: usize) -> String {
-    match sort {
-        Some((c, true)) if c == idx => format!("{label} ▲"),
-        Some((c, false)) if c == idx => format!("{label} ▼"),
-        _ => label.to_string(),
-    }
-}
-
-/// Display text of sort column `col` for a row: 0 = namespace (namespaced
-/// kinds only), then name, then the kind's cells in order.
-fn sort_text(row: &RowView, col: usize, namespaced: bool) -> String {
-    let name_col = if namespaced { 1 } else { 0 };
-    if col < name_col {
-        return row.namespace.clone();
-    }
-    if col == name_col {
-        return row.name.clone();
-    }
-    row.cells
-        .get(col - name_col - 1)
-        .map(|c| c.text.clone())
-        .unwrap_or_default()
-}
-
 fn compare_metric_values(a: Option<f64>, b: Option<f64>, ascending: bool) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (a, b) {
@@ -1269,53 +1130,14 @@ fn compare_metric_values(a: Option<f64>, b: Option<f64>, ascending: bool) -> std
     }
 }
 
-/// "3/3" → (3, 3).
-fn parse_frac(s: &str) -> Option<(i64, i64)> {
-    let (a, b) = s.split_once('/')?;
-    let a: i64 = a.trim().parse().ok()?;
-    let b: i64 = b.trim().parse().ok()?;
-    Some((a, b))
-}
-
-/// "5m32s" / "2d4h" / "1w" → total seconds; `None` unless the whole string
-/// is a pure duration.
-fn parse_duration_secs(s: &str) -> Option<f64> {
-    let mut total = 0f64;
-    let mut num = String::new();
-    let mut any = false;
-    for ch in s.trim().chars() {
-        if ch.is_ascii_digit() || ch == '.' {
-            num.push(ch);
-        } else if matches!(ch, 'w' | 'd' | 'h' | 'm' | 's') {
-            let mult = match ch {
-                'w' => 604_800.0,
-                'd' => 86_400.0,
-                'h' => 3_600.0,
-                'm' => 60.0,
-                _ => 1.0,
-            };
-            total += num.parse::<f64>().ok()? * mult;
-            num.clear();
-            any = true;
-        } else {
-            return None;
-        }
-    }
-    if any && num.is_empty() {
-        Some(total)
-    } else {
-        None
-    }
-}
-
 /// Namespace and name of an object that was not deleted, and why.
 pub type FailedDeletion = ((String, String), String);
 
 #[cfg(test)]
 mod column_tests {
     use super::{
-        clamp_column_width, compare_metric_values, default_column_width, migrate_table_columns,
-        node_metric_percent, row_in_namespace_scope, visible_table_columns,
+        compare_metric_values, migrate_table_columns, node_metric_percent, row_in_namespace_scope,
+        visible_table_columns,
     };
     use crate::{page::Page, rows};
 
@@ -1396,20 +1218,6 @@ mod column_tests {
             None
         );
     }
-
-    #[test]
-    fn column_widths_stay_within_resizer_bounds() {
-        assert_eq!(clamp_column_width(-20), 72);
-        assert_eq!(clamp_column_width(240), 240);
-        assert_eq!(clamp_column_width(900), 720);
-    }
-
-    #[test]
-    fn default_widths_keep_name_columns_wide_and_age_compact() {
-        assert_eq!(default_column_width("name", "Name"), 240);
-        assert_eq!(default_column_width("namespace", "Namespace"), 180);
-        assert_eq!(default_column_width("data:4", "Age"), 110);
-    }
 }
 
 #[cfg(test)]
@@ -1423,14 +1231,8 @@ mod tests {
     fn table(page: Page) -> ResourceTable {
         let conn = conn();
         let spec = rows::kind_spec(&page, &conn.discovery);
-        let (chosen_key, widths_key) = Columns::keys(&page);
-        let columns = Columns {
-            chosen_key,
-            widths_key,
-            chosen: spec.columns.clone(),
-            widths: HashMap::new(),
-        };
-        ResourceTable::with_columns(conn, page, Vec::new(), true, spec, columns)
+        let grid = make_grid(&page, &spec, ("test", "test"), None, HashMap::new());
+        ResourceTable::with_grid(conn, page, Vec::new(), true, spec, grid)
     }
 
     fn send(table: &mut ResourceTable, message: TableMessage) -> Context<ResourceTable> {
@@ -1485,13 +1287,14 @@ mod tests {
         assert!(!found(&table));
     }
 
-    fn sort_index(table: &ResourceTable, label: &str) -> usize {
-        let headers = table.headers();
-        headers
-            .iter()
-            .find(|head| head.label == label)
-            .unwrap()
-            .sort
+    fn sort(table: &mut ResourceTable, name: &str) {
+        send(table, TableMessage::Grid(GridMessage::Sort(name.into())));
+    }
+
+    /// The names of the columns, in their order.
+    fn columns(table: &ResourceTable) -> Vec<String> {
+        let shown = table.grid().layout(1000.0).into_iter();
+        shown.map(|column| column.name).collect()
     }
 
     #[test]
@@ -1510,12 +1313,12 @@ mod tests {
     fn filters_namespaces_and_sorting_choose_what_is_shown() {
         let mut table = pods();
         assert_eq!(names(&table), ["one", "two", "three"]);
-        let restarts = sort_index(&table, "Restarts");
-        send(&mut table, TableMessage::Sort(restarts));
+        sort(&mut table, "Restarts");
         assert_eq!(names(&table), ["three", "two", "one"]);
-        send(&mut table, TableMessage::Sort(restarts));
+        sort(&mut table, "Restarts");
         assert_eq!(names(&table), ["one", "two", "three"]);
-        assert!(table.headers().iter().any(|head| head.text == "Restarts ▼"));
+        sort(&mut table, "Name");
+        assert_eq!(names(&table), ["one", "three", "two"]);
 
         send(&mut table, TableMessage::Namespaces(vec!["a".into()]));
         send(&mut table, TableMessage::Filter("TWO".into()));
@@ -1526,12 +1329,31 @@ mod tests {
     }
 
     #[test]
-    fn a_mixed_column_has_one_order() {
-        let mut keys: Vec<String> = ["1x", "10", "5", "2d", "1/2", "3h", "a"]
-            .map(String::from)
-            .to_vec();
-        keys.sort_by(|a, b| SortKey::of(a.clone()).compare(&SortKey::of(b.clone())));
-        assert_eq!(keys, ["1/2", "3h", "2d", "5", "10", "1x", "a"]);
+    fn columns_are_as_wide_as_their_texts() {
+        let mut table = pods();
+        let width = |table: &ResourceTable| {
+            let shown = table.grid().layout(3000.0);
+            shown
+                .iter()
+                .find(|shown| shown.name == "Node")
+                .unwrap()
+                .width
+        };
+        let before = width(&table);
+        let at = table.spec.columns.iter().position(|name| name == "Node");
+        let no_cell = || CellView {
+            text: String::new(),
+            class: "",
+            dot: None,
+        };
+        let mut wide = row("shop", "web");
+        wide.cells.resize(table.spec.columns.len(), no_cell());
+        wide.cells[at.unwrap()].text = "a-node-with-a-long-name.example.com".into();
+        send(
+            &mut table,
+            TableMessage::Rows(RowDelta::Replace(vec![wide])),
+        );
+        assert!(width(&table) > before + 100.0);
     }
 
     #[test]
@@ -1548,8 +1370,7 @@ mod tests {
         ];
         send(&mut table, TableMessage::Metrics(Ok(samples.into())));
         assert_eq!(table.metrics_text(), None);
-        let cpu = sort_index(&table, "CPU");
-        send(&mut table, TableMessage::Sort(cpu));
+        sort(&mut table, "CPU");
         // Without a sample is not zero: it comes last.
         assert_eq!(names(&table), ["three", "one", "two"]);
         let expected = metrics::fmt_cpu(0.5);
@@ -1568,9 +1389,11 @@ mod tests {
     fn a_cluster_without_metrics_is_not_an_error() {
         let mut table = pods();
         let hints = |table: &ResourceTable| {
-            let headers = table.headers().into_iter();
-            let hints = headers.filter_map(|h| Some(format!("{}: {}", h.label, h.hint?)));
-            hints.collect::<Vec<_>>()
+            let hint = |name| Some(format!("{name}: {}", table.column_hint(name)?));
+            ["Name", "CPU", "Memory", "Age"]
+                .into_iter()
+                .filter_map(hint)
+                .collect::<Vec<_>>()
         };
         assert!(hints(&table).is_empty());
         let absent = Err(anyhow::anyhow!(metrics::NOT_INSTALLED));
@@ -1696,42 +1519,56 @@ mod tests {
 
     #[test]
     fn a_reset_brings_back_the_columns_of_the_first_start() {
-        for (page, ahead) in [(Page::Pods, "QoS"), (Page::Nodes, "Taints")] {
-            let mut table = table(page.clone());
-            let first = Columns::first(&page, &table.spec.columns);
-            assert_eq!(first[..3], ["CPU", "Memory", ahead]);
-            send(&mut table, TableMessage::ShowColumn("CPU".into(), false));
-            send(&mut table, TableMessage::ResetColumns);
-            assert_eq!(table.columns.chosen, first);
+        for (page, first) in [
+            (Page::Pods, ["Namespace", "Name", "CPU", "Memory", "QoS"]),
+            (Page::Nodes, ["Name", "CPU", "Memory", "Taints", "Status"]),
+        ] {
+            let mut table = table(page);
+            assert_eq!(columns(&table)[..5], first);
+            send(
+                &mut table,
+                TableMessage::Grid(GridMessage::Show("CPU".into(), false)),
+            );
+            assert!(!columns(&table).contains(&"CPU".to_string()));
+            send(&mut table, TableMessage::Grid(GridMessage::ResetColumns));
+            assert_eq!(columns(&table)[..5], first);
         }
     }
 
     #[test]
-    fn columns_can_be_hidden_moved_and_resized() {
-        let mut table = table(Page::Pods);
-        let first = table.spec.columns[0].clone();
-        let second = table.spec.columns[1].clone();
-        let move_first = |later| TableMessage::MoveColumn {
-            name: first.clone(),
-            later,
-        };
-        send(&mut table, move_first(false));
-        assert_eq!(table.columns.chosen[0], first);
-        send(&mut table, move_first(true));
-        assert_eq!(table.columns.chosen[..2], [second.clone(), first.clone()]);
-        send(&mut table, TableMessage::ShowColumn(first.clone(), false));
-        assert!(!table.headers().iter().any(|head| head.label == first));
-        send(&mut table, TableMessage::ShowColumn("made up".into(), true));
-        assert!(!table.columns.chosen.contains(&"made up".to_string()));
+    fn choices_of_earlier_versions_are_kept() {
+        let spec = rows::kind_spec(&Page::Pods, &DiscoveryCache::default());
+        let ready = spec
+            .columns
+            .iter()
+            .position(|name| name == "Ready")
+            .unwrap();
+        let saved = Some(vec!["Ready".to_string(), "Age".to_string()]);
+        let widths = [("name".to_string(), 333), (format!("data:{ready}"), 99)];
+        let grid = make_grid(&Page::Pods, &spec, ("k", "k"), saved, widths.into());
+        let shown = grid.layout(500.0).into_iter();
+        let shown: Vec<_> = shown.map(|column| (column.name, column.width)).collect();
+        let names: Vec<&str> = shown.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["Namespace", "Name", "Ready", "Age"]);
+        assert_eq!((shown[1].1, shown[2].1), (333.0, 99.0));
+    }
 
-        let width = |table: &ResourceTable| table.headers()[1].width;
-        let before = width(&table);
-        send(&mut table, TableMessage::ChangeWidth("name".into(), 16));
-        assert_eq!(width(&table), before + 16);
-        send(&mut table, TableMessage::SetWidth("name".into(), 5));
-        assert_eq!(width(&table), 72);
-        send(&mut table, TableMessage::ResetWidths);
-        assert_eq!(width(&table), before);
+    #[test]
+    fn a_cell_belongs_to_its_column_wherever_that_is() {
+        let mut table = pods();
+        let texts = |table: &ResourceTable| {
+            let row = table.row(0).unwrap();
+            let shown = table.grid().layout(1000.0).into_iter();
+            let texts = shown.map(|column| table.cell_at(row, column.index).cell.text.clone());
+            texts.collect::<Vec<_>>()
+        };
+        assert_eq!(texts(&table)[..2], ["a", "one"]);
+        let (name, to) = ("Name".to_string(), "Namespace".to_string());
+        send(
+            &mut table,
+            TableMessage::Grid(GridMessage::Move { name, to }),
+        );
+        assert_eq!(texts(&table)[..2], ["one", "a"]);
     }
 
     #[test]

@@ -1,5 +1,8 @@
 //! Small pieces that several parts of the window are drawn from.
 
+use std::cell::Cell;
+use std::time::{Duration, Instant};
+
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::spinner::Spinner;
@@ -73,6 +76,17 @@ pub fn icon(strokes: &[&str]) -> Icon {
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">{paths}</svg>"#
     );
     Icon::default().data(svg.as_bytes()).size(px(16.0))
+}
+
+/// The symbol of a page or a command, like [`podscope_core::symbols`].
+pub fn symbol(symbol: &str, size: f32) -> Div {
+    let place = div().flex_none().flex().justify_center().items_center();
+    match podscope_core::symbols::strokes(symbol) {
+        Some(strokes) => place.child(icon(strokes).size(px(size))),
+        None => place
+            .text_size(px(size - 2.0))
+            .child(SharedString::from(symbol.to_string())),
+    }
 }
 
 /// The line around what has the focus. Unlike a border it moves nothing.
@@ -152,7 +166,24 @@ pub fn loading<T: Into<SharedString>>(text: T, cx: &App) -> impl IntoElement + u
 
 pub fn hint(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text = text.into();
-    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
+    move |window, cx| match PRESSED.get() {
+        // The mouse has been pressed while the hint waited for its turn. It would
+        // lie above the menu that this may have opened.
+        Some(at) if at.elapsed() < HINT_DELAY => cx.new(|_| EmptyView).into(),
+        _ => Tooltip::new(text.clone()).build(window, cx),
+    }
+}
+
+/// Longer than a hint waits before it is shown.
+const HINT_DELAY: Duration = Duration::from_millis(700);
+
+thread_local! {
+    static PRESSED: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// To be called for each press of a mouse button in a window.
+pub fn note_press() {
+    PRESSED.set(Some(Instant::now()));
 }
 
 /// The bar above a page, with its title first.

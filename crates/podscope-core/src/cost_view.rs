@@ -805,28 +805,6 @@ impl Default for Sort {
     }
 }
 
-impl Sort {
-    /// The order after a click on a column's header.
-    pub fn clicked(self, column: Column) -> Self {
-        let descending = if column == self.column {
-            !self.descending
-        } else {
-            // Names read from A, while the largest costs matter most.
-            column != Column::Namespace
-        };
-        Self { column, descending }
-    }
-
-    /// The sign beside the header of the column that sets the order.
-    pub fn arrow(self, column: Column) -> &'static str {
-        match (self.column == column, self.descending) {
-            (false, _) => "",
-            (true, true) => "▼",
-            (true, false) => "▲",
-        }
-    }
-}
-
 /// The namespaces in the order of the table.
 pub fn table_rows(figures: &Figures, include_idle: bool, sort: Sort) -> Vec<NamespaceCost> {
     let mut rows: Vec<NamespaceCost> = figures
@@ -1291,17 +1269,6 @@ mod tests {
         }
         // All equal, so the most expensive comes first.
         assert_eq!(sorted(Column::Storage, false), ["d", "C", "b", "a"]);
-    }
-
-    #[test]
-    fn a_header_click_reverses_or_starts_with_the_useful_end() {
-        let start = Sort {
-            column: Column::Total,
-            descending: true,
-        };
-        assert!(!start.clicked(Column::Total).descending);
-        assert!(start.clicked(Column::Cpu).descending);
-        assert!(!start.clicked(Column::Namespace).descending);
     }
 
     #[test]

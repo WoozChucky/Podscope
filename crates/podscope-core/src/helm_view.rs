@@ -34,8 +34,11 @@ pub const COLUMNS: [&str; 7] = [
     "Status",
     "Chart",
     "App Version",
-    "Updated",
+    UPDATED,
 ];
+
+/// The column with the time, whose tooltip has the exact one.
+pub const UPDATED: &str = "Updated";
 
 /// The label of the button that opens the install form.
 pub const CREATE: &str = "+ Create";

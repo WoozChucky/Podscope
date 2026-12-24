@@ -164,7 +164,7 @@ pub fn toggle_theme_label(theme: Theme) -> &'static str {
 }
 
 /// The pages of every cluster, with their icons and names.
-const PAGES: &[(Page, &str, &str)] = &[
+pub(crate) const PAGES: &[(Page, &str, &str)] = &[
     (Page::Overview, "◎", "Overview"),
     (Page::Pods, "⬢", "Pods"),
     (Page::Deployments, "⬢", "Deployments"),

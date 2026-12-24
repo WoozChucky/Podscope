@@ -26,7 +26,7 @@ use crate::k8s::{ContextInfo, Problem};
 use crate::part::{use_part, Part};
 use crate::settings::{ClusterPref, Theme};
 use crate::ui::context_menu::{ctx_menu_event, use_menu_ctx, MenuItem};
-use crate::ui::icons::{Icon, IconName};
+use crate::ui::icons::{Icon, IconName, Symbol};
 use crate::ui::notice;
 
 /// The menu of a cluster, or of its tab if `tab` is the id of that.
@@ -96,6 +96,13 @@ pub fn TopBar(
     let theme_icon = if theme == Theme::Dark { "☀" } else { "☾" };
 
     let is_dragging = hotbar_dragged.read().is_some();
+    // The hotbar shows all its places while a page is dragged. They must not move
+    // away from the mouse then, so the search stays as wide as it was.
+    let mut search_width = use_signal(|| None::<f64>);
+    let search_style = match *search_width.read() {
+        Some(width) if is_dragging => format!("flex: 0 0 {width}px;"),
+        _ => String::new(),
+    };
 
     rsx! {
         CaptionBar {
@@ -104,6 +111,14 @@ pub fn TopBar(
             div {
                 class: "hotbar",
                 title: SEARCH_TIP,
+                style: search_style,
+                onresize: move |ev: Event<ResizeData>| {
+                    if let Ok(size) = ev.get_border_box_size() {
+                        if hotbar_dragged.peek().is_none() {
+                            search_width.set(Some(size.width));
+                        }
+                    }
+                },
                 onmousedown: move |ev: MouseEvent| ev.stop_propagation(),
                 onclick: move |_| on_open_palette.call(()),
                 span { "⌕" }
@@ -181,7 +196,7 @@ pub fn TopBar(
                                             on_drop_hotbar_page.call(slot);
                                         }
                                     },
-                                    span { class: "hotbar-pin-icon", "{icon}" }
+                                    span { class: "hotbar-pin-icon", Symbol { symbol: "{icon}" } }
                                     span { class: "hotbar-pin-label", "{label}" }
                                 }
                             }
@@ -667,7 +682,7 @@ fn nav_section(
         ),
         NavSection::Discovering { label, icon } => rsx! {
             div { class: "nav-item nav-discovering",
-                span { class: "nav-icon", "{icon}" }
+                span { class: "nav-icon", Symbol { symbol: "{icon}" } }
                 span { class: "nav-label", "{label}" }
             }
         },
@@ -713,9 +728,9 @@ fn nav_group(
         div {
             class: "nav-item",
             onclick: move |_| on_toggle.call(group_name.clone()),
-            span { class: "nav-icon", "{icon}" }
+            span { class: "nav-icon", Symbol { symbol: "{icon}" } }
             span { class: "nav-label", "{label}" }
-            span { class: "nav-caret", "{caret}" }
+            span { class: "nav-caret", Symbol { symbol: "{caret}" } }
         }
         if !is_collapsed {
             div { class: "nav-group-children", {children.into_iter()} }
@@ -791,7 +806,7 @@ fn nav_custom_resources(
                 class: "nav-item",
                 onclick: move |_| on_toggle.call(folder_key.clone()),
                 span { class: "nav-label", "{group}" }
-                span { class: "nav-caret", "{folder_caret}" }
+                span { class: "nav-caret", Symbol { symbol: "{folder_caret}" } }
             }
         });
         if !folder_collapsed {
@@ -810,9 +825,9 @@ fn nav_custom_resources(
             key: "{section}",
             class: "nav-item",
             onclick: move |_| on_toggle.call(section_name.clone()),
-            span { class: "nav-icon", "{icon}" }
+            span { class: "nav-icon", Symbol { symbol: "{icon}" } }
             span { class: "nav-label", "{section}" }
-            span { class: "nav-caret", "{caret}" }
+            span { class: "nav-caret", Symbol { symbol: "{caret}" } }
         }
         if !is_collapsed {
             div { class: "nav-group-children", {children.into_iter()} }
@@ -840,7 +855,7 @@ fn nav_item(
             onclick: move |_| on_select_page.call(target.clone()),
             ondragstart: move |_: DragEvent| drag_start.set(Some(drag_target.clone())),
             ondragend: move |_| drag_end.set(None),
-            span { class: "nav-icon", "{icon}" }
+            span { class: "nav-icon", Symbol { symbol: "{icon}" } }
             span { class: "nav-label", "{label}" }
         }
     }
@@ -876,7 +891,7 @@ fn render_entries(
                         onclick: move |_| on_select_page.call(target.clone()),
                         ondragstart: move |_: DragEvent| drag_start.set(Some(drag_target.clone())),
                         ondragend: move |_| drag_end.set(None),
-                        span { class: "nav-icon", "{icon}" }
+                        span { class: "nav-icon", Symbol { symbol: "{icon}" } }
                         span { class: "nav-label", "{label}" }
                     }
                 }
@@ -895,9 +910,9 @@ fn render_entries(
                         div {
                             class: "nav-item",
                             onclick: move |_| on_toggle.call(group_name.clone()),
-                            span { class: "nav-icon", "{icon}" }
+                            span { class: "nav-icon", Symbol { symbol: "{icon}" } }
                             span { class: "nav-label", "{label}" }
-                            span { class: "nav-caret", "{caret}" }
+                            span { class: "nav-caret", Symbol { symbol: "{caret}" } }
                         }
                         if !is_collapsed {
                             div { class: "nav-group-children", {children.into_iter()} }
@@ -930,9 +945,9 @@ fn nav_tree_group(
         div {
             class: "nav-item",
             onclick: move |_| on_toggle.call(group_name.clone()),
-            span { class: "nav-icon", "{icon}" }
+            span { class: "nav-icon", Symbol { symbol: "{icon}" } }
             span { class: "nav-label", "{label}" }
-            span { class: "nav-caret", "{caret}" }
+            span { class: "nav-caret", Symbol { symbol: "{caret}" } }
         }
         if !is_collapsed {
             div { class: "nav-group-children", {children.into_iter()} }
@@ -1059,7 +1074,7 @@ fn NamespaceFilter(
                 title: "Namespace scope",
                 onclick: move |_| open.set(!open()),
                 "{label}"
-                span { class: "nav-caret", "▾" }
+                span { class: "nav-caret", Symbol { symbol: "▾" } }
             }
             if is_open {
                 div { class: "ns-picker-panel",

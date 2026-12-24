@@ -73,6 +73,8 @@ pub fn apply(theme: Theme, cx: &mut App) {
     c.link = some(p.accent);
     c.link_hover = some(p.accent_hover);
     c.link_active = some(p.accent_hover);
+    // What is below it can be seen, such as the marks of rows.
+    c.scrollbar = some(0x00000000);
     c.scrollbar_thumb = some(p.scrollbar);
     c.scrollbar_thumb_hover = some(p.scrollbar_hover);
     c.title_bar = some(p.bg_main);

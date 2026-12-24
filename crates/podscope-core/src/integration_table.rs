@@ -6,13 +6,14 @@ use podscope_integrations::VersionCache;
 
 use crate::eso::{self, EsoView, ListTarget};
 use crate::flux::FluxView;
+use crate::grid::{self, count_text, Column, Grid, GridMessage};
 use crate::k8s::ClusterConn;
 use crate::model::{Context, Model};
 use crate::object_details::facts;
 use crate::object_menu::{kind_of, JumpTo};
 use crate::object_panel::{ObjectPanel, PanelMessage, PanelRequest};
 use crate::page::Page;
-use crate::rows::RowView;
+use crate::rows::{CellView, RowView};
 use crate::{eso_view, flux_view};
 
 /// The page that a table is on.
@@ -132,6 +133,7 @@ pub struct IntegrationTable {
     namespaces: Vec<String>,
     pub filter: String,
     shown: Vec<RowView>,
+    grid: Grid,
 }
 
 // GPUI makes `serde_json` keep the order of keys, and with it values larger.
@@ -141,6 +143,8 @@ pub enum IntegrationMessage {
     Arrive(JumpTo),
     Namespaces(Vec<String>),
     Filter(String),
+    /// Something about the columns.
+    Grid(GridMessage),
     Listed(Listed),
 }
 
@@ -163,6 +167,7 @@ impl IntegrationTable {
             namespaces,
             filter: String::new(),
             shown: Vec::new(),
+            grid: load_grid(source),
         }
     }
 
@@ -174,8 +179,31 @@ impl IntegrationTable {
         &self.shown
     }
 
+    pub fn grid(&self) -> &Grid {
+        &self.grid
+    }
+
+    /// The cell of a row in the column at this place in
+    /// [`IntegrationTable::grid`].
+    pub fn cell_at(row: &RowView, index: usize) -> CellView {
+        let plain = |text: &str, class| CellView {
+            text: text.to_string(),
+            class,
+            dot: None,
+        };
+        match index.checked_sub(2) {
+            None if index == 0 => plain(&row.namespace, "dim"),
+            None => plain(&row.name, ""),
+            Some(index) => row
+                .cells
+                .get(index)
+                .cloned()
+                .unwrap_or_else(|| plain("", "")),
+        }
+    }
+
     pub fn count_text(&self) -> String {
-        format!("{} of {}", self.shown.len(), self.rows.len())
+        count_text(self.shown.len(), self.rows.len())
     }
 
     /// What went wrong, and whether some of the rows are there all the same.
@@ -271,6 +299,9 @@ impl Model for IntegrationTable {
             IntegrationMessage::Arrive(jump) => self.panel.want(jump),
             IntegrationMessage::Namespaces(namespaces) => self.namespaces = namespaces,
             IntegrationMessage::Filter(text) => self.filter = text,
+            IntegrationMessage::Grid(message) => {
+                self.grid.update(message, cx);
+            }
             IntegrationMessage::Listed(listed) => {
                 self.loaded = true;
                 self.not_installed = listed.not_installed;
@@ -292,7 +323,27 @@ impl Model for IntegrationTable {
                 eso_view::visible_rows(&self.rows, &self.namespaces, &self.filter)
             }
         };
+        if let Some((column, ascending)) = self.grid.sort() {
+            let text = |row: &RowView| Self::cell_at(row, column).text;
+            grid::sort_rows(&mut self.shown, ascending, text);
+        }
+        for row in &self.shown {
+            let names = [row.namespace.as_str(), row.name.as_str()];
+            let cells = row.cells.iter();
+            let cells = cells.map(|cell| (cell.text.as_str(), cell.dot.is_some()));
+            let names = names.into_iter().map(|name| (name, false));
+            self.grid.measure(names.chain(cells));
+        }
     }
+}
+
+fn load_grid(source: Source) -> Grid {
+    let key = match source {
+        Source::Flux(view) => format!("flux:{}", view.title()),
+        Source::ExternalSecrets(view) => format!("external-secrets:{}", view.title()),
+    };
+    let names = ["Namespace", "Name"].iter().chain(source.columns());
+    Grid::load(&key, names.map(|name| Column::new(*name)).collect())
 }
 
 #[cfg(test)]

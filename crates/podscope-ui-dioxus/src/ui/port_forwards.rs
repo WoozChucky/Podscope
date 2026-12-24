@@ -3,9 +3,10 @@
 //! page and by the pod drawer's "Port Forward" action.
 
 use dioxus::prelude::*;
+use podscope_core::grid::{Cell, Shown};
 use podscope_core::port_forward_view::{
-    forward_request, local_address, ForwardCommand, ForwardsMessage as M, ForwardsRequest,
-    PortForwards, ADD_HINT, COLUMNS, NOTHING_FORWARDED, NOTHING_FORWARDED_HINT, STOP_HINT,
+    forward_request, ForwardCommand, ForwardsMessage as M, ForwardsRequest, PortForwards, ADD_HINT,
+    NOTHING_FORWARDED, NOTHING_FORWARDED_HINT, STOP_COLUMN, STOP_HINT,
 };
 
 use crate::app::Page;
@@ -13,6 +14,7 @@ use crate::k8s::ClusterConn;
 use crate::part::{use_part, Part};
 use crate::portforward::{ForwardInfo, ForwardRequest};
 use crate::ui::context_menu::{ctx_menu_event, use_menu_ctx, MenuItem, MenuState};
+use crate::ui::grid_view::{cell_order, fill_cell, grid_cell, use_grid_view, Look};
 use crate::ui::object_menu;
 
 /// Modal form collecting namespace / pod / local port / pod port. Only calls
@@ -141,7 +143,14 @@ pub fn PortForwardsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
         page.send(M::Namespaces(namespaces));
     }));
     let menu = use_menu_ctx();
+    let grid = use_grid_view(move |message| page.send(M::Grid(message)));
     let state = page.read();
+    let sheet = state.sheet();
+    let columns = cell_order(&sheet.grid);
+    let look = Look {
+        unsorted: &[STOP_COLUMN],
+        ..Look::default()
+    };
 
     rsx! {
         div { class: "page",
@@ -149,6 +158,7 @@ pub fn PortForwardsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
                 h2 { {Page::PortForwards.title()} }
                 span { class: "toolbar-meta", {state.count_text()} }
                 div { class: "toolbar-spacer" }
+                {grid.chooser(&sheet.grid)}
                 button {
                     class: "btn primary",
                     title: ADD_HINT,
@@ -162,29 +172,21 @@ pub fn PortForwardsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
                     "{msg}"
                 }
             }
-            div { class: "page-body",
-                if state.forwards().is_empty() {
+            div { class: "page-body", onresize: move |ev| grid.measured(ev),
+                if sheet.is_empty() {
                     div { class: "page-placeholder",
                         div { class: "placeholder-icon", "⇆" }
                         div { {NOTHING_FORWARDED} }
                         div { class: "dim", {NOTHING_FORWARDED_HINT} }
                     }
                 } else {
-                    table { class: "res-table",
-                        thead {
-                            tr {
-                                for column in COLUMNS {
-                                    th { {column} }
-                                }
-                                th { "" }
-                            }
-                        }
+                    {grid.table(&sheet.grid, look, rsx! {
                         tbody {
-                            for forward in state.forwards() {
-                                {forward_row(forward, page, menu)}
+                            for (forward, cells) in sheet.shown() {
+                                {forward_row(forward, cells, &columns, page, menu)}
                             }
                         }
-                    }
+                    })}
                 }
             }
             if state.adding {
@@ -201,12 +203,34 @@ pub fn PortForwardsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
     }
 }
 
-fn forward_row(forward: &ForwardInfo, page: Part<PortForwards>, menu: MenuState) -> Element {
+fn forward_row(
+    forward: &ForwardInfo,
+    cells: &[Cell],
+    columns: &[Shown],
+    page: Part<PortForwards>,
+    menu: MenuState,
+) -> Element {
     let run = {
         let forward = forward.clone();
         move |command| page.send(M::Run(forward.clone(), command))
     };
     let stop = run.clone();
+    let cell = |column: &Shown| {
+        if column.name != STOP_COLUMN {
+            return grid_cell(&cells[column.index].view, column);
+        }
+        let stop = stop.clone();
+        rsx! {
+            td {
+                button {
+                    class: "btn danger",
+                    title: STOP_HINT,
+                    onclick: move |_| stop(ForwardCommand::Stop),
+                    {ForwardCommand::Stop.label()}
+                }
+            }
+        }
+    };
     rsx! {
         tr {
             key: "{forward.id}",
@@ -220,19 +244,8 @@ fn forward_row(forward: &ForwardInfo, page: Part<PortForwards>, menu: MenuState)
                 };
                 ctx_menu_event(ev, menu, ForwardCommand::MENU.into_iter().map(item).collect());
             },
-            td { "{forward.cluster}" }
-            td { span { class: "dim", "{forward.namespace}" } }
-            td { "{forward.pod}" }
-            td { span { class: "mono", {local_address(forward)} } }
-            td { "{forward.pod_port}" }
-            td {
-                button {
-                    class: "btn danger",
-                    title: STOP_HINT,
-                    onclick: move |_| stop(ForwardCommand::Stop),
-                    {ForwardCommand::Stop.label()}
-                }
-            }
+            {columns.iter().map(cell)}
+            {fill_cell()}
         }
     }
 }

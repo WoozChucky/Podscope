@@ -8,10 +8,12 @@ use podscope_observability::cost::{self, Detection, NamespaceCost};
 use podscope_settings::{self as settings, CostSettings, PROVIDER_AUTO};
 
 use crate::cost_view::{
-    fetch, fmt_age, is_over, known_provider, node_prices_note, parse_rate, provider_hint,
-    provider_label, refresh_after, save_settings, stats, table_rows, view, Chart, Column, Figures,
-    RateTexts, Request, Slots, Sort, Stats, View, FAILURES_BEFORE_SEARCH, MAX_DISCOUNT, RETRY,
+    fetch, fmt_age, fmt_usd, is_over, known_provider, namespace_label, node_prices_note,
+    parse_rate, provider_hint, provider_label, refresh_after, save_settings, stats, table_rows,
+    view, Chart, Column, Figures, RateTexts, Request, Slots, Sort, Stats, View,
+    FAILURES_BEFORE_SEARCH, MAX_DISCOUNT, RETRY,
 };
+use crate::grid::{self, Grid, GridMessage};
 use crate::model::{Context, Model, Out};
 
 // ---------------------------------------------------------------- texts ---
@@ -224,7 +226,7 @@ pub struct CostPage {
     /// Apart from the figures, so that colors outlast a change of window.
     slots: Slots,
     include_idle: bool,
-    sort: Sort,
+    grid: Grid,
     shown: Option<Shown>,
     outdated: bool,
     /// The settings dialog, if it is open.
@@ -235,8 +237,8 @@ pub enum CostMessage {
     /// Show another period: one of [`cost::WINDOWS`].
     Window(&'static str),
     IncludeIdle(bool),
-    /// The user clicked on the head of a column.
-    Sort(Column),
+    /// Something about the columns of the table.
+    Grid(GridMessage),
     /// Look for the source again now.
     Retry,
 
@@ -271,7 +273,7 @@ impl CostPage {
             problem: None,
             slots: Slots::default(),
             include_idle: false,
-            sort: Sort::default(),
+            grid: load_grid(),
             shown: None,
             outdated: false,
             settings: None,
@@ -288,8 +290,18 @@ impl CostPage {
         self.include_idle
     }
 
-    pub fn sort(&self) -> Sort {
-        self.sort
+    pub fn grid(&self) -> &Grid {
+        &self.grid
+    }
+
+    fn sort(&self) -> Sort {
+        let sort = self.grid.sort().and_then(|(index, ascending)| {
+            Some(Sort {
+                column: *Column::ALL.get(index)?,
+                descending: !ascending,
+            })
+        });
+        sort.unwrap_or_default()
     }
 
     /// Which state the page is in.
@@ -390,6 +402,23 @@ impl CostPage {
     }
 }
 
+/// The table with the costs, the largest first.
+fn load_grid() -> Grid {
+    let columns = Column::ALL.into_iter().map(|column| match column {
+        Column::Namespace => grid::Column {
+            is_needed: true,
+            takes_rest: true,
+            ..grid::Column::new(column.label())
+        },
+        // It has a bar.
+        Column::Efficiency => grid::Column::number(column.label()).at_least(190.0),
+        _ => grid::Column::number(column.label()).at_least(110.0),
+    });
+    let mut grid = Grid::load("cost", columns.collect());
+    grid.sort_by(Column::Total.label(), false);
+    grid
+}
+
 fn is_there(detection: Option<&Detection>) -> bool {
     matches!(detection, Some(Detection::Detected { .. }))
 }
@@ -417,7 +446,9 @@ impl Model for CostPage {
                 }
             }
             M::IncludeIdle(on) => self.include_idle = on,
-            M::Sort(column) => self.sort = self.sort.clicked(column),
+            M::Grid(message) => {
+                self.grid.update(message, cx);
+            }
             M::Retry => {
                 // With figures on screen the problem still explains their age.
                 if self.figures.is_none() {
@@ -461,7 +492,7 @@ impl Model for CostPage {
     fn settle(&mut self) {
         if std::mem::take(&mut self.outdated) {
             let shown = match self.view() {
-                View::Figures(figures) => Some(Shown::new(figures, self.include_idle, self.sort)),
+                View::Figures(figures) => Some(Shown::new(figures, self.include_idle, self.sort())),
                 View::Looking
                 | View::Off
                 | View::CheckFailed(_)
@@ -470,6 +501,19 @@ impl Model for CostPage {
                 | View::ReadFailed(_)
                 | View::NoCost(_) => None,
             };
+            for row in shown.iter().flat_map(|shown| &shown.rows) {
+                let cells = Column::ALL.map(|column| match column {
+                    Column::Namespace => namespace_label(&row.namespace).to_string(),
+                    Column::Cpu => fmt_usd(row.cpu_cost),
+                    Column::Memory => fmt_usd(row.ram_cost),
+                    Column::Storage => fmt_usd(row.pv_cost),
+                    Column::Network => fmt_usd(row.network_cost),
+                    Column::Total => fmt_usd(row.total_cost),
+                    Column::Efficiency => String::new(),
+                });
+                self.grid
+                    .measure(cells.iter().map(|text| (text.as_str(), false)));
+            }
             self.shown = shown;
         }
     }
@@ -687,9 +731,16 @@ mod tests {
         assert_eq!(shown.stats.total, "$12.00");
         let series: Vec<_> = shown.chart.entries.iter().map(|e| e.series).collect();
         assert_eq!(series, [Series::Named(0), Series::Named(1), Series::Idle]);
-        send(&mut page, CostMessage::Sort(Column::Total));
+        let sort =
+            |column: Column| CostMessage::Grid(GridMessage::Sort(column.label().to_string()));
+        send(&mut page, sort(Column::Total));
         assert_eq!(names(&page), ["infra", IDLE, "shop"]);
         send(&mut page, CostMessage::IncludeIdle(false));
+        assert_eq!(names(&page), ["infra", "shop"]);
+        // Costs start with the largest, and names with A.
+        send(&mut page, sort(Column::Cpu));
+        assert_eq!(names(&page), ["shop", "infra"]);
+        send(&mut page, sort(Column::Namespace));
         assert_eq!(names(&page), ["infra", "shop"]);
     }
 

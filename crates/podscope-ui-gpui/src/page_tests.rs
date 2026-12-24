@@ -10,13 +10,16 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::Root;
 use gpui_kit::test::{TestQueryExt, TestWindowExt};
 use gpui_kit::{
-    px, size, App, AppContext, Context, Entity, IntoElement, Render, Role, TestAppContext, Window,
-    WindowHandle,
+    point, px, size, App, AppContext, Context, Entity, IntoElement, Render, Role, TestAppContext,
+    Window, WindowHandle,
 };
-use podscope_core::flux_view::FluxDashboard;
+use podscope_core::eso_view::EsoMessage;
+use podscope_core::flux_view::{FluxDashboard, FluxMessage};
+use podscope_core::grid::GridMessage;
 use podscope_core::integration_table::{IntegrationMessage, IntegrationTable, Listed, Source};
 use podscope_core::k8s::ClusterConn;
 use podscope_core::node_view::{NodePods, NodePodsMessage};
+use podscope_core::object_menu::Jump;
 use podscope_core::object_panel::{PanelMessage, PanelRequest};
 use podscope_core::page::Page;
 use podscope_core::port_forward_view::ForwardsMessage;
@@ -154,10 +157,13 @@ fn many(count: usize) -> Vec<RowView> {
     rows.collect()
 }
 
-fn headers(table: &Table, cx: &mut TestAppContext) -> Vec<(String, u16)> {
+/// For the columns in the windows here, without the checks and the scrollbar.
+const ROOM: f32 = 1200.0 - 4.0 - 34.0 - 16.0;
+
+fn headers(table: &Table, cx: &mut TestAppContext) -> Vec<(String, f32)> {
     cx.update(|cx| {
-        let headers = table.read(cx).model().headers().into_iter();
-        headers.map(|header| (header.label, header.width)).collect()
+        let shown = table.read(cx).model().grid().layout(ROOM).into_iter();
+        shown.map(|shown| (shown.name, shown.width)).collect()
     })
 }
 
@@ -217,10 +223,11 @@ fn columns_are_moved_and_hidden(cx: &mut TestAppContext) {
         headers.map(|(name, _)| name).collect()
     };
     cx.update(|cx| {
-        table.update(cx, |table, cx| table.send(TableMessage::ResetColumns, cx));
+        table.update(cx, |table, cx| {
+            table.send(TableMessage::Grid(GridMessage::ResetColumns), cx)
+        });
     });
     let before = names(cx);
-    // The namespace and the name stay first.
     let (first, second) = (before[2].clone(), before[3].clone());
     click(window, cx, "choose-columns");
     act(window, cx, |window, cx| {
@@ -242,15 +249,17 @@ fn columns_are_moved_and_hidden(cx: &mut TestAppContext) {
 fn arrow_keys_resize_a_column(cx: &mut TestAppContext) {
     let (window, table, _) = table(cx, Page::ConfigMaps, many(3));
     cx.update(|cx| {
-        table.update(cx, |table, cx| table.send(TableMessage::ResetWidths, cx));
+        table.update(cx, |table, cx| {
+            table.send(TableMessage::Grid(GridMessage::ResetWidths), cx)
+        });
     });
     let width = |cx: &mut TestAppContext| headers(&table, cx)[1].1;
     let before = width(cx);
     // The first click sorts, and the handle is what comes next.
-    click(window, cx, "header-name");
+    click(window, cx, "header-Name");
     act(window, cx, |window, cx| window.press("tab", cx));
     act(window, cx, |window, cx| window.press("right", cx));
-    assert_eq!(width(cx), before + 16);
+    assert_eq!(width(cx), before + 16.0);
     act(window, cx, |window, cx| window.press("left", cx));
     assert_eq!(width(cx), before);
 }
@@ -470,11 +479,18 @@ fn a_forward_is_opened_in_the_browser_and_stopped(cx: &mut TestAppContext) {
     assert!(!is_there());
 }
 
-fn dashboard(cx: &mut TestAppContext, model: Model) -> (WindowHandle<Root>, crate::frame::Main) {
+type Jumps = Rc<RefCell<Vec<Jump>>>;
+
+fn dashboard(
+    cx: &mut TestAppContext,
+    model: Model,
+) -> (WindowHandle<Root>, crate::frame::Main, Jumps) {
     let (_, main) = open_all(cx);
-    let shown = main.clone();
-    let window = show(cx, |_, cx| DashboardPage::new(shown, model, cx));
-    (window, main)
+    let (shown, jumps) = (main.clone(), Jumps::default());
+    let jumped = jumps.clone();
+    let leave = move |jump, _: &mut App| jumped.borrow_mut().push(jump);
+    let window = show(cx, |_, cx| DashboardPage::new(shown, leave, model, cx));
+    (window, main, jumps)
 }
 
 #[gpui_kit::test]
@@ -490,11 +506,11 @@ fn the_figures_of_flux_lead_to_their_pages(cx: &mut TestAppContext) {
     };
     let part: Entity<Part<FluxDashboard>> = cx.new(|cx| {
         let mut part = Part::new(FluxDashboard::new(conn()), |_, (), _| {}, cx);
-        part.send(Ok(snapshot.clone()), cx);
+        part.send(FluxMessage::Read(Ok(snapshot)), cx);
         part
     });
-    let label = podscope_core::flux_view::cards(&snapshot)[0].label;
-    let (window, main) = dashboard(cx, Model::Flux(part));
+    let label = "Kustomizations ready";
+    let (window, main, _) = dashboard(cx, Model::Flux(part));
     act(window, cx, |window, _| {
         assert_eq!(window.find(label).label(), Some(&*format!("{label}: 1/2")));
     });
@@ -507,7 +523,7 @@ fn the_figures_of_flux_lead_to_their_pages(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn what_needs_attention_leads_to_its_page(cx: &mut TestAppContext) {
+fn what_needs_attention_leads_to_its_object(cx: &mut TestAppContext) {
     init(cx);
     let model = cx.update(|cx| dashboards::external_secrets(conn(), cx));
     let Model::ExternalSecrets(part) = &model else {
@@ -534,20 +550,25 @@ fn what_needs_attention_leads_to_its_page(cx: &mut TestAppContext) {
         activity: Ok(Vec::new()),
     };
     cx.update(|cx| {
-        part.update(cx, |part, cx| part.send(Snapshot::Figures(figures), cx));
+        part.update(cx, |part, cx| {
+            part.send(EsoMessage::Read(Snapshot::Figures(figures)), cx)
+        });
     });
-    let (window, main) = dashboard(cx, model);
+    let (window, _, jumps) = dashboard(cx, model);
     act(window, cx, |window, cx| {
-        // The first is the only one that leads somewhere.
         let rows = window.find_all_by_role(Role::Row);
-        let id = rows[0].path().last().unwrap().clone();
+        let row = rows.iter().find(|row| {
+            let label = row.label().unwrap_or_default();
+            label.contains("no such key")
+        });
+        let id = row.unwrap().path().last().unwrap().clone();
         window.click(id, cx);
     });
-    let page = Page::ExternalSecrets(EsoView::ExternalSecrets);
-    assert_eq!(
-        cx.update(|cx| titles(&main, cx)),
-        ["Pods".into(), page.title()]
-    );
+    let jumps = jumps.borrow();
+    let [jump] = &jumps[..] else {
+        panic!("{}", jumps.len());
+    };
+    assert_eq!(jump.page, Page::ExternalSecrets(EsoView::ExternalSecrets));
 }
 
 #[gpui_kit::test]
@@ -616,4 +637,40 @@ fn the_summary_of_a_node_has_its_conditions(cx: &mut TestAppContext) {
         table.update(cx, |table, cx| table.send(message, cx));
     });
     act(window, cx, |window, _| window.find(("condition", 0usize)));
+}
+
+#[gpui_kit::test]
+fn the_mouse_moves_and_resizes_columns(cx: &mut TestAppContext) {
+    let (window, table, _) = table(cx, Page::Services, many(3));
+    let reset = [GridMessage::ResetColumns, GridMessage::ResetWidths];
+    cx.update(|cx| {
+        table.update(cx, |table, cx| {
+            for message in reset {
+                table.send(TableMessage::Grid(message), cx);
+            }
+        });
+    });
+    let before = headers(&table, cx);
+    let (first, second) = (before[0].0.clone(), before[1].0.clone());
+    let center = |cx: &mut TestAppContext, name: &str| {
+        let name = format!("header-{name}");
+        act(window, cx, |window, _| window.find(name).bounds().center())
+    };
+    let (from, to) = (center(cx, &first), center(cx, &second));
+    act(window, cx, |window, cx| window.drag(from, to, cx));
+    let names: Vec<_> = headers(&table, cx)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(names[..2], [second.clone(), first]);
+
+    let width = |cx: &mut TestAppContext| headers(&table, cx)[0].1;
+    let old = width(cx);
+    let edge = act(window, cx, |window, _| {
+        let header = window.within(format!("header-{second}"));
+        header.find("resize").bounds().center()
+    });
+    let to = edge + point(px(40.0), px(0.0));
+    act(window, cx, |window, cx| window.drag(edge, to, cx));
+    assert_eq!(width(cx), old + 40.0);
 }

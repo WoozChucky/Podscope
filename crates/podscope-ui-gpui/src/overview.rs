@@ -253,7 +253,7 @@ impl OverviewPage {
 
     fn history(&self, view: &CapacityView, cx: &Context<Self>) -> AnyElement {
         match &view.history {
-            UsageHistory::NoSource(text) => cap_note("no-source", text, cx).into_any_element(),
+            UsageHistory::NoSource(_) => div().into_any_element(),
             UsageHistory::Charts(charts) => {
                 let charts = charts.iter().zip(&self.charts).enumerate();
                 let charts = charts.map(|(index, (chart, focus))| {
@@ -291,17 +291,26 @@ impl OverviewPage {
             .child(column().gap(px(18.0)).children(resources).child(pods))
             .children(missing.map(|text| cap_note("missing", text, cx)))
             .children(no_usage.map(|text| cap_note("no-usage", text, cx)));
+        // Without a source there is nothing to draw, now or later.
+        let no_source = match &view.history {
+            UsageHistory::NoSource(text) => Some(cap_note("no-source", text, cx)),
+            _ => None,
+        };
+        let most = if no_source.is_some() { 1 } else { 2 };
         column()
             .flex_none()
             .child(section_title("Usage and capacity", cx))
-            .child(self.filters(view, cx))
+            .map(|this| match no_source {
+                Some(note) => this.child(div().px(px(SIDE)).pb(px(10.0)).child(note)),
+                None => this.child(self.filters(view, cx)),
+            })
             .child(
                 div()
                     .grid()
-                    .grid_cols(columns(self.width, 400.0, 14.0).min(2))
+                    .grid_cols(columns(self.width, 400.0, 14.0).min(most))
                     .gap(px(14.0))
                     .px(px(SIDE))
-                    .child(usage)
+                    .children((most == 2).then_some(usage))
                     .child(shares),
             )
     }
@@ -317,7 +326,7 @@ impl OverviewPage {
         div()
             .flex_none()
             .grid()
-            .grid_cols(columns(self.width, 280.0, 14.0))
+            .grid_cols(columns(self.width, 280.0, 14.0).min(3))
             .gap(px(14.0))
             .p(px(SIDE))
             .children(cards)
@@ -329,7 +338,7 @@ impl OverviewPage {
             let cards = cards.map(|(page, count)| self.count(page, *count, cx));
             div()
                 .grid()
-                .grid_cols(columns(self.width, 130.0, 10.0))
+                .grid_cols(columns(self.width, 168.0, 10.0))
                 .gap(px(10.0))
                 .children(cards)
                 .into_any_element()

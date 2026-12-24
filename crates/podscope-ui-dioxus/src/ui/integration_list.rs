@@ -4,6 +4,7 @@
 use std::rc::Rc;
 
 use dioxus::prelude::*;
+use podscope_core::grid::Shown;
 use podscope_core::integration_table::{IntegrationMessage as M, IntegrationTable, Source};
 use podscope_core::object_panel::PanelMessage;
 
@@ -13,12 +14,13 @@ use crate::part::{use_part, Part};
 use crate::rows::RowView;
 use crate::ui::context_menu::{ctx_menu_event, use_menu_ctx, MenuState};
 use crate::ui::dock::DockRequest;
+use crate::ui::grid_view::{cell_order, fill_cell, grid_cell, use_grid_view, Look};
 use crate::ui::object_details::ObjectDetails;
 use crate::ui::object_menu::{
     panel_dialogs, row_menu, use_jumps, Jump, NamespacePicker, PanelHost,
 };
-use crate::ui::resource_list::{render_cell, use_main_window};
-use crate::ui::table_view::{row_class, use_table_view, widest, Piece};
+use crate::ui::resource_list::use_main_window;
+use crate::ui::table_view::{row_class, use_table_view, Piece};
 
 /// Placeholder shown when the cluster has none of the kinds of the page.
 pub fn not_installed(title: &str, source: Source) -> Element {
@@ -77,6 +79,7 @@ pub fn IntegrationListPage(
     });
     let send = use_callback(move |message| table.send(M::Panel(message)));
     let menu = use_menu_ctx();
+    let grid = use_grid_view(move |message| table.send(M::Grid(message)));
 
     let title = source.title();
     let state = table.read();
@@ -101,6 +104,13 @@ pub fn IntegrationListPage(
         }
     });
 
+    let look = Look {
+        class: "res-table-placed",
+        // Not all rows are there, so screen readers need their number.
+        rows: Some(state.shown_rows().len()),
+        ..Look::default()
+    };
+
     rsx! {
         div { class: "page",
             div { class: "page-toolbar",
@@ -114,6 +124,7 @@ pub fn IntegrationListPage(
                     value: "{state.filter}",
                     oninput: move |ev: FormEvent| table.send(M::Filter(ev.value())),
                 }
+                {grid.chooser(state.grid())}
             }
             match state.problem() {
                 Some((true, text)) => rsx! {
@@ -125,28 +136,14 @@ pub fn IntegrationListPage(
             if let Some((ok, text)) = &panel.status {
                 div { class: if *ok { "page-status ok" } else { "page-status err" }, "{text}" }
             }
-            div { class: "page-body",
+            div { class: "page-body", onresize: move |ev| grid.measured(ev),
                 if let Some(text) = state.loading_text() {
                     div { class: "page-placeholder",
                         div { class: "spinner" }
                         div { "{text}" }
                     }
                 } else {
-                    table {
-                        class: "res-table res-table-placed",
-                        // Not all rows are there, so screen readers need their number.
-                        aria_rowcount: state.shown_rows().len() as i64 + 1,
-                        thead {
-                            tr { aria_rowindex: 1,
-                                th { "Namespace" }
-                                th { "Name" }
-                                for column in source.columns() {
-                                    th { "{column}" }
-                                }
-                            }
-                        }
-                        TableRows { table, menu, send }
-                    }
+                    {grid.table(state.grid(), look, rsx! { TableRows { table, menu, send } })}
                     if let Some(text) = state.empty_text() {
                         div { class: "page-placeholder",
                             div { class: "placeholder-icon", {source.icon()} }
@@ -169,25 +166,16 @@ fn TableRows(
     send: Callback<PanelMessage>,
 ) -> Element {
     let view = use_table_view();
-    // The columns are as wide as their texts, so the widest ones are always
-    // there, or the columns would move while scrolling.
-    let keep = use_memo(move || {
-        let state = table.read();
-        widest(state.shown_rows().iter().map(|row| {
-            let cells = row.cells.iter().map(|cell| cell.text.as_str());
-            let names = [row.namespace.as_str(), row.name.as_str()];
-            names.into_iter().chain(cells).collect()
-        }))
-    });
     let state = table.read();
     let shown = state.shown_rows();
-    let columns = state.source().columns().len() + 2;
-    let pieces = view.pieces(shown.len(), &keep.read()).into_iter();
+    let columns = cell_order(state.grid());
+    let count = columns.len() + 1;
+    let pieces = view.pieces(shown.len()).into_iter();
     let rows = pieces.flat_map(|piece| match piece {
-        Piece::Space(places) => vec![view.space(&places, columns)],
+        Piece::Space(places) => vec![view.space(&places, count)],
         Piece::Rows(places) => {
             let rows = places.filter_map(|place| Some((place, shown.get(place)?)));
-            rows.map(|(place, row)| table_row(&state, table, place, row, menu, send))
+            rows.map(|(place, row)| table_row(&state, table, place, row, &columns, menu, send))
                 .collect()
         }
     });
@@ -201,6 +189,7 @@ fn table_row(
     table: Part<IntegrationTable>,
     place: usize,
     row: &RowView,
+    columns: &[Shown],
     menu: MenuState,
     send: Callback<PanelMessage>,
 ) -> Element {
@@ -221,9 +210,10 @@ fn table_row(
                 };
                 ctx_menu_event(ev, menu, items);
             },
-            td { span { class: "dim", "{row.namespace}" } }
-            td { "{row.name}" }
-            {row.cells.iter().map(render_cell)}
+            for column in columns {
+                {grid_cell(&IntegrationTable::cell_at(row, column.index), column)}
+            }
+            {fill_cell()}
         }
     }
 }

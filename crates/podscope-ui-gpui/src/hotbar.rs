@@ -16,7 +16,7 @@ use podscope_core::page::Page;
 use crate::cluster_menu::item;
 use crate::frame::Main;
 use crate::theme::colors;
-use crate::widgets::{button, focus_line, hint, row, sends};
+use crate::widgets::{button, focus_line, hint, row, sends, symbol};
 
 /// A page on its way to the hotbar.
 struct DraggedPage(Page);
@@ -110,7 +110,7 @@ fn pin(main: &Main, slot: usize, command: HotbarCommand, cx: &App) -> AnyElement
         None => pin,
     };
     let pin = pin
-        .child(div().flex_none().child(command.icon))
+        .child(symbol(command.icon, 14.0))
         .child(div().truncate().child(command.label.clone()));
     let used = command.clone();
     let pin = match is_missing {

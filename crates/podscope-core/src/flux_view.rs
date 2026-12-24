@@ -4,12 +4,16 @@ use std::time::Duration;
 
 use kube::Client;
 use podscope_integrations::flux::{
-    self, ActivityRow, FluxKind, FluxSnapshot, FluxView, KindCounts,
+    self, ActivityRow, AttentionRow, FluxKind, FluxSnapshot, FluxView, KindCounts,
 };
 use podscope_integrations::VersionCache;
 
+use crate::dashboard::{self, Board, Card, Section};
+use crate::grid::{Cell, GridMessage};
 use crate::k8s::ClusterConn;
 use crate::model::{Context, Model};
+use crate::object_menu::{DetailTab, Jump};
+use crate::page::Page;
 use crate::rows::RowView;
 
 /// Stands for Flux on pages without anything to list.
@@ -77,14 +81,15 @@ pub const LOADING: &str = "Loading Flux status…";
 
 pub const ATTENTION_COLUMNS: [&str; 4] = ["Kind", "Namespace", "Name", "Message"];
 pub const NO_ATTENTION: &str = "Nothing needs attention";
-pub const ACTIVITY_COLUMNS: [&str; 4] = ["Age", "Type", "Object", "Message"];
+pub const ACTIVITY_COLUMNS: [&str; 5] = ["Type", "Object", "Namespace", "Last seen", "Message"];
 pub const NO_ACTIVITY: &str = "No recent Flux activity";
 
 /// Whether Flux does its work: numbers, what fails, and recent events.
 pub struct FluxDashboard {
     conn: ClusterConn,
-    snapshot: Option<FluxSnapshot>,
-    /// Why the last attempt failed.
+    /// `None` until it was found out.
+    is_installed: Option<bool>,
+    board: Board,
     error: Option<String>,
 }
 
@@ -94,38 +99,57 @@ pub enum FluxStatus<'a> {
     /// Why there is nothing to show yet.
     Failed(String),
     NotInstalled,
-    Known(&'a FluxSnapshot),
-}
-
-/// A number that leads to the page with the objects it counts.
-pub struct FluxCard {
-    pub count: String,
-    pub label: &'static str,
-    pub view: FluxView,
+    Known(&'a Board),
 }
 
 impl FluxDashboard {
     pub fn new(conn: ClusterConn) -> Self {
         Self {
             conn,
-            snapshot: None,
+            is_installed: None,
+            board: Board {
+                sections: vec![
+                    Section::new("Needs attention", "flux:attention", &ATTENTION_COLUMNS),
+                    Section::new("Recent activity", "flux:activity", &ACTIVITY_COLUMNS),
+                ],
+                ..Board::default()
+            },
             error: None,
         }
     }
 
     /// An error only counts until there is something better to show.
     pub fn status(&self) -> FluxStatus<'_> {
-        match (&self.snapshot, &self.error) {
-            (Some(snapshot), _) if snapshot.installed => FluxStatus::Known(snapshot),
-            (Some(_), _) => FluxStatus::NotInstalled,
+        match (self.is_installed, &self.error) {
+            (Some(true), _) => FluxStatus::Known(&self.board),
+            (Some(false), _) => FluxStatus::NotInstalled,
             (None, Some(e)) => FluxStatus::Failed(format!("Flux status could not be read: {e}")),
             (None, None) => FluxStatus::Loading,
         }
     }
+
+    fn show(&mut self, snapshot: &FluxSnapshot) {
+        self.is_installed = Some(snapshot.installed);
+        let board = &mut self.board;
+        board.warning = attention_banner(snapshot.attention.len());
+        board.cards = cards(snapshot).into();
+        board.sections[0].badge = snapshot.attention.len();
+        let nothing = |is_empty: bool, text: &str| is_empty.then(|| text.to_string());
+        let note = nothing(snapshot.attention.is_empty(), NO_ATTENTION);
+        board.fill(0, note, snapshot.attention.iter().map(attention_row));
+        let note = nothing(snapshot.activity.is_empty(), NO_ACTIVITY);
+        board.fill(1, note, snapshot.activity.iter().map(activity_row));
+    }
+}
+
+pub enum FluxMessage {
+    Read(anyhow::Result<FluxSnapshot>),
+    /// Something about the columns of a section.
+    Grid(usize, GridMessage),
 }
 
 impl Model for FluxDashboard {
-    type Message = anyhow::Result<FluxSnapshot>;
+    type Message = FluxMessage;
     type Request = ();
 
     /// Looks now and every ten seconds from then on.
@@ -133,28 +157,39 @@ impl Model for FluxDashboard {
         let client = self.conn.client.clone();
         let versions = self.conn.integration_versions.clone();
         cx.start("status", move |out| async move {
-            while out.send(flux::snapshot(&client, &versions).await) {
+            while out.send(FluxMessage::Read(flux::snapshot(&client, &versions).await)) {
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
         });
     }
 
-    fn update(&mut self, message: Self::Message, _: &mut Context<Self>) {
+    fn update(&mut self, message: Self::Message, cx: &mut Context<Self>) {
         match message {
-            Ok(snapshot) => {
-                self.snapshot = Some(snapshot);
+            FluxMessage::Grid(section, message) => self.board.update(section, message, cx),
+            FluxMessage::Read(Ok(snapshot)) => {
+                self.show(&snapshot);
                 self.error = None;
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            FluxMessage::Read(Err(e)) => self.error = Some(format!("{e:#}")),
         }
     }
 }
 
-pub fn cards(snapshot: &FluxSnapshot) -> [FluxCard; 3] {
-    let card = |counts, label, view| FluxCard {
-        count: counts_text(counts),
-        label,
-        view,
+fn cards(snapshot: &FluxSnapshot) -> [Card; 3] {
+    let card = |counts: &KindCounts, label, view| {
+        let failing = counts.total - counts.ready;
+        let (detail, state) = match (counts.total, failing) {
+            (0, _) => ("None exist".to_string(), None),
+            (_, 0) => ("All ready".to_string(), Some("ok")),
+            (_, failing) => (format!("{failing} not ready"), Some("error")),
+        };
+        Card {
+            count: format!("{}/{}", counts.ready, counts.total),
+            label,
+            detail,
+            state,
+            page: Page::Flux(view),
+        }
     };
     [
         card(
@@ -175,13 +210,44 @@ pub fn cards(snapshot: &FluxSnapshot) -> [FluxCard; 3] {
     ]
 }
 
-/// How many objects are ready, as "ready/total".
-fn counts_text(counts: &KindCounts) -> String {
-    format!("{}/{}", counts.ready, counts.total)
+/// To the object, if there is a page for its kind.
+fn jump(kind: &str, namespace: &str, name: &str, tab: DetailTab) -> Jump {
+    let view = FluxView::of_kind_name(kind).unwrap_or(FluxView::Kustomizations);
+    dashboard::jump(Page::Flux(view), kind, namespace, name, tab)
+}
+
+fn attention_row(object: &AttentionRow) -> (Jump, Vec<Cell>) {
+    let AttentionRow {
+        kind,
+        namespace,
+        name,
+        message,
+    } = object;
+    let cells = vec![
+        Cell::state(kind, "error"),
+        Cell::dim(namespace),
+        Cell::text(name),
+        Cell::dim(message),
+    ];
+    (jump(kind, namespace, name, DetailTab::Summary), cells)
+}
+
+fn activity_row(event: &ActivityRow) -> (Jump, Vec<Cell>) {
+    let (kind, name) = (&event.kind, &event.name);
+    let dot = if event.warning { "warning" } else { "ok" };
+    let cells = vec![
+        Cell::state(event_type(event), dot),
+        Cell::text(format!("{kind}/{name}")),
+        Cell::dim(&event.namespace),
+        Cell::dim(&event.age),
+        Cell::dim(&event.message),
+    ];
+    let jump = jump(kind, &event.namespace, name, DetailTab::Events);
+    (jump, cells)
 }
 
 /// The warning above the dashboard while something needs attention.
-pub fn attention_banner(count: usize) -> Option<String> {
+fn attention_banner(count: usize) -> Option<String> {
     match count {
         0 => None,
         1 => Some("Degraded — 1 resource is failing reconciliation".to_string()),
@@ -192,7 +258,7 @@ pub fn attention_banner(count: usize) -> Option<String> {
 }
 
 /// The type of the event, as Kubernetes calls it.
-pub fn event_type(event: &ActivityRow) -> &'static str {
+fn event_type(event: &ActivityRow) -> &'static str {
     if event.warning {
         "Warning"
     } else {
@@ -260,19 +326,28 @@ mod tests {
             page.update(message, &mut Context::default());
         };
         assert!(matches!(page.status(), FluxStatus::Loading));
-        send(&mut page, Err(anyhow::anyhow!("timeout")));
+        let failed = || FluxMessage::Read(Err(anyhow::anyhow!("timeout")));
+        send(&mut page, failed());
         let FluxStatus::Failed(text) = page.status() else {
             panic!("the error is shown");
         };
         assert_eq!(text, "Flux status could not be read: timeout");
-        send(&mut page, Ok(snapshot(true)));
-        send(&mut page, Err(anyhow::anyhow!("timeout")));
+        send(&mut page, FluxMessage::Read(Ok(snapshot(true))));
+        send(&mut page, failed());
         let FluxStatus::Known(known) = page.status() else {
             panic!("the status stays");
         };
-        let counts = cards(known).map(|card| card.count);
-        assert_eq!(counts, ["1/2", "0/0", "0/0"]);
-        send(&mut page, Ok(snapshot(false)));
+        let counts = known
+            .cards
+            .iter()
+            .map(|card| (card.count.as_str(), card.state));
+        let counts: Vec<_> = counts.collect();
+        assert_eq!(
+            counts,
+            [("1/2", Some("error")), ("0/0", None), ("0/0", None)]
+        );
+        assert_eq!(known.sections[0].note.as_deref(), Some(NO_ATTENTION));
+        send(&mut page, FluxMessage::Read(Ok(snapshot(false))));
         assert!(matches!(page.status(), FluxStatus::NotInstalled));
     }
 

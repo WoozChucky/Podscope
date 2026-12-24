@@ -7,6 +7,7 @@ use crate::charts::{
     in_namespaces, node_rows, pod_rows, record_history, table_error_text, usage_series, Note,
     Samples, UsageRow, NODE_PREFIX, POD_PREFIX, POLL,
 };
+use crate::grid::{Cell, Column, Grid, GridMessage, Sheet};
 use crate::model::{Context, Model};
 
 /// What the page needs of the cluster and how often it asks.
@@ -40,8 +41,9 @@ pub struct MetricsPage {
     namespaces: Vec<String>,
     nodes: Source,
     pods: Source,
-    /// The pods in the chosen namespaces.
-    shown_pods: Vec<UsageRow>,
+    /// What the tables show: all nodes, and the pods in the chosen namespaces.
+    node_sheet: Sheet<UsageRow>,
+    pod_sheet: Sheet<UsageRow>,
     samples: Samples,
 }
 
@@ -49,17 +51,66 @@ pub enum MetricsMessage {
     Nodes(anyhow::Result<Vec<(String, Usage)>>),
     Pods(anyhow::Result<Vec<PodMetric>>),
     Namespaces(Vec<String>),
+    /// Something about the columns of a table.
+    Grid(UsageOf, GridMessage),
 }
+
+/// Whose usage a table is about.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UsageOf {
+    Nodes,
+    Pods,
+}
+
+impl UsageOf {
+    const COLUMNS: [&'static str; 6] = [
+        "Namespace",
+        "Name",
+        "CPU",
+        "Memory",
+        CPU_TREND,
+        MEMORY_TREND,
+    ];
+
+    fn sheet(self) -> Sheet<UsageRow> {
+        let (key, first) = match self {
+            Self::Nodes => ("metrics:nodes", 1),
+            Self::Pods => ("metrics:pods", 0),
+        };
+        let columns = Self::COLUMNS[first..].iter().map(|name| match *name {
+            "CPU" | "Memory" => Column::number(*name).at_least(100.0),
+            CPU_TREND | MEMORY_TREND => Column::new(*name).at_least(150.0),
+            _ => Column::new(*name),
+        });
+        Sheet::new(Grid::load(key, columns.collect()))
+    }
+
+    fn cells(self, row: &UsageRow) -> Vec<Cell> {
+        let namespace = (self == Self::Pods).then(|| Cell::dim(&row.namespace));
+        let usage = [
+            Cell::text(&row.name),
+            Cell::text(row.cpu()).sorted_by(row.usage.cpu_cores),
+            Cell::text(row.memory()).sorted_by(row.usage.mem_bytes),
+            // The trends are drawn, and sorted by what is used now.
+            Cell::text("").sorted_by(row.usage.cpu_cores),
+            Cell::text("").sorted_by(row.usage.mem_bytes),
+        ];
+        namespace.into_iter().chain(usage).collect()
+    }
+}
+
+/// The columns with a line of the last samples.
+pub const CPU_TREND: &str = "CPU trend";
+pub const MEMORY_TREND: &str = "Memory trend";
 
 /// One of the two tables of the page.
 pub struct UsageTable<'a> {
     pub title: &'static str,
-    pub columns: &'static [&'static str],
     /// Why the numbers are missing or old.
     pub note: Option<Note>,
     pub loading: Option<&'static str>,
     pub empty: Option<&'static str>,
-    pub rows: &'a [UsageRow],
+    pub sheet: &'a Sheet<UsageRow>,
 }
 
 impl MetricsPage {
@@ -69,7 +120,8 @@ impl MetricsPage {
             namespaces,
             nodes: Source::default(),
             pods: Source::default(),
-            shown_pods: Vec::new(),
+            node_sheet: UsageOf::Nodes.sheet(),
+            pod_sheet: UsageOf::Pods.sheet(),
             samples: Samples::new(),
         }
     }
@@ -85,40 +137,27 @@ impl MetricsPage {
         ))
     }
 
-    pub fn nodes(&self) -> UsageTable<'_> {
-        let Source {
-            rows,
-            loaded,
-            error,
-        } = &self.nodes;
+    pub fn table(&self, of: UsageOf) -> UsageTable<'_> {
+        let (Source { loaded, error, .. }, sheet) = match of {
+            UsageOf::Nodes => (&self.nodes, &self.node_sheet),
+            UsageOf::Pods => (&self.pods, &self.pod_sheet),
+        };
+        let (title, kind, loading, empty) = match of {
+            UsageOf::Nodes => ("Nodes", "node", "Loading node metrics…", "No node metrics"),
+            UsageOf::Pods => ("Pods", "pod", "Loading pod metrics…", "No pod metrics"),
+        };
         UsageTable {
-            title: "Nodes",
-            columns: &["Node", "CPU", "Memory", "CPU trend", "Memory trend"],
-            note: note("node", error.as_deref(), *loaded),
-            loading: (!loaded && error.is_none()).then_some("Loading node metrics…"),
-            empty: (*loaded && error.is_none() && rows.is_empty()).then_some("No node metrics"),
-            rows,
+            title,
+            note: note(kind, error.as_deref(), *loaded),
+            loading: (!loaded && error.is_none()).then_some(loading),
+            empty: (*loaded && error.is_none() && sheet.is_empty()).then_some(empty),
+            sheet,
         }
     }
 
-    pub fn pods(&self) -> UsageTable<'_> {
-        let Source { loaded, error, .. } = &self.pods;
-        let rows = &self.shown_pods;
-        UsageTable {
-            title: "Pods",
-            columns: &[
-                "Namespace",
-                "Name",
-                "CPU",
-                "Memory",
-                "CPU trend",
-                "Memory trend",
-            ],
-            note: note("pod", error.as_deref(), *loaded),
-            loading: (!loaded && error.is_none()).then_some("Loading pod metrics…"),
-            empty: (*loaded && error.is_none() && rows.is_empty()).then_some("No pod metrics"),
-            rows,
-        }
+    fn fill_pods(&mut self) {
+        let rows = in_namespaces(&self.pods.rows, &self.namespaces);
+        fill(&mut self.pod_sheet, UsageOf::Pods, rows);
     }
 
     /// The CPU and the memory samples of a row, oldest first.
@@ -153,7 +192,7 @@ impl Model for MetricsPage {
         });
     }
 
-    fn update(&mut self, message: MetricsMessage, _cx: &mut Context<Self>) {
+    fn update(&mut self, message: MetricsMessage, cx: &mut Context<Self>) {
         let (source, prefix, rows) = match message {
             MetricsMessage::Nodes(Ok(nodes)) => (&mut self.nodes, NODE_PREFIX, node_rows(&nodes)),
             MetricsMessage::Pods(Ok(pods)) => (&mut self.pods, POD_PREFIX, pod_rows(&pods)),
@@ -161,7 +200,13 @@ impl Model for MetricsPage {
             MetricsMessage::Pods(Err(e)) => return self.pods.failed(&e),
             MetricsMessage::Namespaces(namespaces) => {
                 self.namespaces = namespaces;
-                return;
+                return self.fill_pods();
+            }
+            MetricsMessage::Grid(of, message) => {
+                return match of {
+                    UsageOf::Nodes => self.node_sheet.update(message, cx),
+                    UsageOf::Pods => self.pod_sheet.update(message, cx),
+                }
             }
         };
         record_history(&mut self.samples, prefix, &rows);
@@ -170,11 +215,24 @@ impl Model for MetricsPage {
             loaded: true,
             error: None,
         };
+        if prefix == NODE_PREFIX {
+            fill(
+                &mut self.node_sheet,
+                UsageOf::Nodes,
+                self.nodes.rows.clone(),
+            );
+        } else {
+            self.fill_pods();
+        }
     }
+}
 
-    fn settle(&mut self) {
-        self.shown_pods = in_namespaces(&self.pods.rows, &self.namespaces);
-    }
+fn fill(sheet: &mut Sheet<UsageRow>, of: UsageOf, rows: Vec<UsageRow>) {
+    let rows = rows.into_iter().map(|row| {
+        let cells = of.cells(&row);
+        (row, cells)
+    });
+    sheet.set_rows(rows.collect());
 }
 
 #[cfg(test)]
@@ -216,18 +274,18 @@ mod tests {
     #[test]
     fn a_cluster_without_metrics_is_said_once_and_quietly() {
         let mut page = page();
-        assert!(page.nodes().loading.is_some());
+        assert!(page.table(UsageOf::Nodes).loading.is_some());
         let absent = || error(metrics::NOT_INSTALLED);
         send(&mut page, MetricsMessage::Nodes(Err(absent())));
         assert_eq!(page.nothing_text(), None);
-        assert!(!page.nodes().note.unwrap().is_error);
+        assert!(!page.table(UsageOf::Nodes).note.unwrap().is_error);
         send(&mut page, MetricsMessage::Pods(Err(absent())));
         let (text, _) = page.nothing_text().unwrap();
         assert_eq!(text, "Nothing to show: this cluster has no metrics-server");
         // The numbers can come later.
         send(&mut page, pods(&["shop"]));
         assert_eq!(page.nothing_text(), None);
-        assert_eq!(page.pods().rows.len(), 1);
+        assert_eq!(page.table(UsageOf::Pods).sheet.len(), 1);
     }
 
     #[test]
@@ -239,28 +297,31 @@ mod tests {
         send(&mut page, MetricsMessage::Nodes(Err(error("down"))));
         send(&mut page, MetricsMessage::Pods(Err(error("down"))));
         assert_eq!(page.nothing_text(), None);
-        let table = page.nodes();
+        let table = page.table(UsageOf::Nodes);
         let note = table.note.unwrap();
         assert!(note.is_error);
         assert_eq!(
             note.text,
             "Showing last successful node sample. Node metrics: down"
         );
-        assert_eq!(page.trends(&table.rows[0]).0, [0.5, 0.5]);
+        assert_eq!(page.trends(table.sheet.row(0).unwrap().0).0, [0.5, 0.5]);
         send(&mut page, nodes());
-        assert_eq!(page.nodes().note, None);
+        assert_eq!(page.table(UsageOf::Nodes).note, None);
     }
 
     #[test]
     fn pods_are_limited_to_the_chosen_namespaces() {
         let mut page = page();
         send(&mut page, pods(&["shop", "infra"]));
-        assert_eq!(page.pods().rows.len(), 2);
+        assert_eq!(page.table(UsageOf::Pods).sheet.len(), 2);
         let only = |name: &str| MetricsMessage::Namespaces(vec![name.into()]);
         send(&mut page, only("infra"));
-        assert_eq!(page.pods().rows[0].namespace, "infra");
-        assert_eq!(page.pods().empty, None);
+        assert_eq!(
+            page.table(UsageOf::Pods).sheet.row(0).unwrap().0.namespace,
+            "infra"
+        );
+        assert_eq!(page.table(UsageOf::Pods).empty, None);
         send(&mut page, only("other"));
-        assert_eq!(page.pods().empty, Some("No pod metrics"));
+        assert_eq!(page.table(UsageOf::Pods).empty, Some("No pod metrics"));
     }
 }
