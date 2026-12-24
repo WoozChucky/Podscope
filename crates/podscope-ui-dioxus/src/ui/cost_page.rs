@@ -1,166 +1,55 @@
-//! Cost monitoring page: what the cluster costs per namespace and over time.
+//! Cost monitoring page: what the cluster costs per namespace and over time,
+//! drawn from [`podscope_core::cost_page`].
 
 use std::rc::Rc;
 
 use dioxus::prelude::*;
+use podscope_core::cost_page::{
+    chart_label, chart_title, retry_text, CostMessage as M, CostPage, Rate, SettingsClosed, Shown,
+    CHANGE_SETTINGS, CHECK_FAILED, COST_SETTINGS, EFFICIENCY_HINT, ESTIMATE_SOURCE, INCLUDE_IDLE,
+    INSTALL, LEGEND, LOOKING, LOOKS_AGAIN, MEASURED_SOURCE, NODE_PRICES_HINT, NO_COSTS, NO_DATA,
+    NO_NAMESPACES, NO_SOURCE, NO_SOURCE_HINT, NO_TREND, OFF, OFF_HINT, OPEN_SETTINGS, PERIOD,
+    PRICES_HINT, PRICES_LABEL, READ_FAILED, SETTINGS_SCOPE, SOURCE_LABEL, TABLE_TITLE, UTC_NOTE,
+};
 use podscope_core::cost_view::{
-    bucket_tick, efficiency_detail, efficiency_note, efficiency_text, fetch, fmt_age,
-    fmt_if_measured, fmt_percent, fmt_tick, fmt_usd, is_over, known_provider, moved,
-    namespace_label, no_cost_text, node_prices_note, parse_rate, provider_hint, provider_label,
-    reading_text, refresh_after, refresh_text, save_settings, stack, stats, table_rows,
-    totals_note, view, window_label, Chart, Column, Entry, Figures, RateTexts, Readout, Request,
-    Series, Slots, Sort, View, FAILURES_BEFORE_SEARCH, INSTALL_URL, MAX_DISCOUNT, NAMED, OVER_MARK,
-    OVER_REQUESTS, PROVIDERS, RETRY,
+    bucket_tick, efficiency_detail, efficiency_note, efficiency_text, fmt_if_measured, fmt_percent,
+    fmt_tick, fmt_usd, is_over, moved, namespace_label, no_cost_text, reading_text, refresh_text,
+    stack, totals_note, window_label, Chart, Column, Entry, Figures, Readout, Series, Sort, Stats,
+    View, INSTALL_URL, NAMED, OVER_MARK, OVER_REQUESTS, PROVIDERS,
 };
 
-use crate::cost::{self, estimate, Detection};
+use crate::cost::{self, estimate, Trend};
 use crate::k8s::ClusterConn;
-use crate::settings::{self, RateOverrides, PROVIDER_AUTO};
+use crate::part::{use_part, Part};
 use crate::ui::loading::LoadingIndicator;
 
 #[component]
 pub fn CostMonitoringPage(conn: ClusterConn) -> Element {
-    let client = use_signal(|| conn.client.clone());
-    let mut request = use_signal(|| Request {
-        window: cost::DEFAULT_WINDOW,
-        round: 0,
-    });
-    let mut detection = use_signal(|| None::<Detection>);
-    let mut figures = use_signal(|| None::<Figures>);
-    let mut problem = use_signal(|| None::<String>);
-    // Apart from the figures, so that colors outlast a change of window.
-    let mut slots = use_signal(Slots::default);
-    let mut include_idle = use_signal(|| false);
-    let mut settings_open = use_signal(|| false);
     let mut settings_button = use_signal(|| None::<Rc<MountedData>>);
-    let sort = use_signal(Sort::default);
-
-    // Restarts when `request` changes. Everything else is peeked at, because
-    // reads inside the future would restart it too.
-    use_resource(move || {
-        let current = request();
-        async move {
-            // The restart comes a moment after the change, so a result can
-            // still arrive for the previous request.
-            let outdated = move || *request.peek() != current;
-            let client = client.peek().clone();
-            let mut failures = 0;
-            let mut search = !matches!(*detection.peek(), Some(Detection::Detected { .. }));
-            loop {
-                let mut pause = RETRY;
-                if search {
-                    let provider = settings::load_cost().provider;
-                    let found = cost::detect_source(&client, &provider).await;
-                    if outdated() {
-                        return;
-                    }
-                    match &found {
-                        Detection::Off => {
-                            figures.set(None);
-                            problem.set(None);
-                        }
-                        Detection::Failed(e) => problem.set(Some(e.clone())),
-                        Detection::NotDetected => {
-                            problem.set(Some("The cost source is no longer there.".to_string()))
-                        }
-                        Detection::Detected { .. } => {
-                            // Next to figures the problem explains their age,
-                            // so it stays until newer ones arrive.
-                            let was_found =
-                                matches!(*detection.peek(), Some(Detection::Detected { .. }));
-                            if figures.peek().is_none() && !was_found {
-                                problem.set(None);
-                            }
-                        }
-                    }
-                    search = !matches!(found, Detection::Detected { .. });
-                    detection.set(Some(found));
-                }
-                let source = detection.peek().clone();
-                match source {
-                    Some(Detection::Off) => return,
-                    Some(source @ Detection::Detected { .. }) => {
-                        let previous = slots.peek().clone();
-                        let fetched = fetch(&client, source, current.window, &previous).await;
-                        if outdated() {
-                            return;
-                        }
-                        match fetched {
-                            Ok(fetched) => {
-                                slots.set(fetched.slots.clone());
-                                figures.set(Some(fetched));
-                                problem.set(None);
-                                failures = 0;
-                                pause = refresh_after(current.window);
-                            }
-                            Err(e) => {
-                                problem.set(Some(format!("{e:#}")));
-                                failures += 1;
-                                search = failures % FAILURES_BEFORE_SEARCH == 0;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                tokio::time::sleep(pause).await;
+    let page = use_part(
+        || CostPage::new(conn.client.clone()),
+        move |_, SettingsClosed| {
+            if let Some(button) = settings_button.peek().clone() {
+                spawn(async move {
+                    let _ = button.set_focus(true).await;
+                });
             }
-        }
-    });
-
-    let mut start_over = move || {
-        detection.set(None);
-        request.with_mut(|r| r.round += 1);
-    };
-    let mut choose_window = move |name: &'static str| {
-        if request.peek().window != name {
-            figures.set(None);
-            problem.set(None);
-            request.with_mut(|r| r.window = name);
-        }
-    };
-    let on_retry = move |()| {
-        // With figures on screen the problem still explains their age.
-        if figures.peek().is_none() {
-            problem.set(None);
-        }
-        start_over();
-    };
-    let mut close_settings = move || {
-        settings_open.set(false);
-        if let Some(button) = settings_button.peek().clone() {
-            spawn(async move {
-                let _ = button.set_focus(true).await;
-            });
-        }
-    };
-    let on_saved = move |()| {
-        // Other settings can mean another source or other prices.
-        figures.set(None);
-        problem.set(None);
-        start_over();
-        close_settings();
-    };
-    let mut open_settings = move |()| settings_open.set(true);
-
-    let window = request().window;
-    let found = detection.read();
-    let latest = figures.read();
-    let trouble = problem.read();
-    let shown = view(window, found.as_ref(), latest.as_ref(), trouble.as_deref());
-    let searching = found.is_none();
-
+        },
+    );
+    let state = page.read();
+    let window = state.window();
     rsx! {
         div { class: "page",
             div { class: "page-toolbar cost-toolbar",
                 h2 { "Cost Monitoring" }
-                div { class: "cost-windows", role: "group", aria_label: "Period",
+                div { class: "cost-windows", role: "group", aria_label: PERIOD,
                     for name in cost::WINDOWS {
                         button {
                             key: "{name}",
                             r#type: "button",
                             class: "btn cost-window",
                             aria_pressed: "{name == window}",
-                            onclick: move |_| choose_window(name),
+                            onclick: move |_| page.send(M::Window(name)),
                             "{window_label(name)}"
                         }
                     }
@@ -168,10 +57,10 @@ pub fn CostMonitoringPage(conn: ClusterConn) -> Element {
                 label { class: "cost-idle-toggle",
                     input {
                         r#type: "checkbox",
-                        checked: include_idle(),
-                        onchange: move |ev| include_idle.set(ev.checked()),
+                        checked: state.include_idle(),
+                        onchange: move |ev| page.send(M::IncludeIdle(ev.checked())),
                     }
-                    "Include idle capacity"
+                    {INCLUDE_IDLE}
                 }
                 div { class: "toolbar-spacer" }
                 span { class: "toolbar-meta", "{refresh_text(window)}" }
@@ -179,76 +68,71 @@ pub fn CostMonitoringPage(conn: ClusterConn) -> Element {
                     r#type: "button",
                     class: "btn",
                     onmounted: move |ev| settings_button.set(Some(ev.data())),
-                    onclick: move |_| open_settings(()),
-                    "Cost settings"
+                    onclick: move |_| page.send(M::OpenSettings),
+                    {COST_SETTINGS}
                 }
             }
-            div { class: "page-body",
-                match shown {
-                    View::Looking => rsx! {
-                        LoadingIndicator { message: "Looking for a cost source in the cluster…" }
-                    },
-                    View::Off => rsx! {
-                        Notice { title: "Cost monitoring is off",
-                            p { "Choose where cost figures come from to turn it on." }
-                            button {
-                                r#type: "button",
-                                class: "btn primary",
-                                onclick: move |_| open_settings(()),
-                                "Open cost settings"
-                            }
-                        }
-                    },
-                    View::CheckFailed(error) => rsx! {
-                        Notice { title: "Could not check for a cost source",
-                            p { class: "cost-notice-error", "{error}" }
-                            RetryButton { searching, on_retry }
-                        }
-                    },
-                    View::NoSource => rsx! {
-                        NoSource { on_settings: open_settings, searching, on_retry }
-                    },
-                    View::Loading => rsx! {
-                        LoadingIndicator {
-                            message: reading_text(window),
-                        }
-                    },
-                    View::ReadFailed(error) => rsx! {
-                        Notice { title: "Could not read the costs",
-                            p { class: "cost-notice-error", "{error}" }
-                            RetryButton { searching, on_retry }
-                        }
-                    },
-                    View::NoCost(figures) => rsx! {
-                        if let Some(error) = trouble.as_deref() {
-                            Stale { error, age: fmt_age(figures.fetched_at.elapsed()), searching, on_retry }
-                        }
-                        Notice { title: "No costs yet",
-                            p {
-                                "{no_cost_text(figures, window)}"
-                            }
-                        }
-                    },
-                    View::Figures(figures) => rsx! {
-                        if let Some(error) = trouble.as_deref() {
-                            Stale { error, age: fmt_age(figures.fetched_at.elapsed()), searching, on_retry }
-                        }
-                        if !figures.measured {
-                            div { class: "cost-estimate", role: "note",
-                                strong { "{estimate::QUALIFIER}. " }
-                                "{estimate::EXPLANATION}"
-                            }
-                        }
-                        {stat_row(figures, include_idle())}
-                        CostChart { figures: figures.clone(), include_idle: include_idle() }
-                        CostTable { figures: figures.clone(), include_idle: include_idle(), sort }
-                    },
-                }
-            }
-            if settings_open() {
-                CostSettingsDialog { on_close: move |()| close_settings(), on_saved }
+            div { class: "page-body", {content(&state, page)} }
+            if state.settings.is_some() {
+                CostSettingsDialog { page }
             }
         }
+    }
+}
+
+fn content(state: &CostPage, page: Part<CostPage>) -> Element {
+    let window = state.window();
+    match state.view() {
+        View::Looking => rsx! {
+            LoadingIndicator { message: LOOKING }
+        },
+        View::Off => rsx! {
+            Notice { title: OFF,
+                p { {OFF_HINT} }
+                button {
+                    r#type: "button",
+                    class: "btn primary",
+                    onclick: move |_| page.send(M::OpenSettings),
+                    {OPEN_SETTINGS}
+                }
+            }
+        },
+        View::CheckFailed(error) => rsx! {
+            Notice { title: CHECK_FAILED,
+                p { class: "cost-notice-error", "{error}" }
+                {retry_button(state, page)}
+            }
+        },
+        View::NoSource => no_source(state, page),
+        View::Loading => rsx! {
+            LoadingIndicator { message: reading_text(window) }
+        },
+        View::ReadFailed(error) => rsx! {
+            Notice { title: READ_FAILED,
+                p { class: "cost-notice-error", "{error}" }
+                {retry_button(state, page)}
+            }
+        },
+        View::NoCost(figures) => rsx! {
+            {stale(state, page)}
+            Notice { title: NO_COSTS,
+                p { "{no_cost_text(figures, window)}" }
+            }
+        },
+        View::Figures(figures) => rsx! {
+            {stale(state, page)}
+            if !figures.measured {
+                div { class: "cost-estimate", role: "note",
+                    strong { "{estimate::QUALIFIER}. " }
+                    "{estimate::EXPLANATION}"
+                }
+            }
+            if let Some(shown) = state.shown() {
+                {stat_row(figures, &shown.stats)}
+                CostChart { chart: shown.chart.clone(), trend: figures.trend.clone() }
+                {cost_table(shown, figures.measured, state.sort(), page)}
+            }
+        },
     }
 }
 
@@ -264,75 +148,74 @@ fn Notice(title: String, children: Element) -> Element {
     }
 }
 
-#[component]
-fn RetryButton(searching: bool, on_retry: EventHandler<()>) -> Element {
+fn retry_button(state: &CostPage, page: Part<CostPage>) -> Element {
+    let searching = state.searching();
     rsx! {
         button {
             r#type: "button",
             class: "btn",
             disabled: searching,
-            onclick: move |_| on_retry.call(()),
-            if searching { "Trying again…" } else { "Try again" }
+            onclick: move |_| page.send(M::Retry),
+            {retry_text(searching)}
         }
     }
 }
 
 /// Shown above figures that could not be refreshed.
-#[component]
-fn Stale(error: String, age: String, searching: bool, on_retry: EventHandler<()>) -> Element {
+fn stale(state: &CostPage, page: Part<CostPage>) -> Element {
+    let Some((title, error)) = state.stale() else {
+        return rsx! {};
+    };
     rsx! {
         div { class: "page-status warn cost-stale", role: "status",
             div {
-                strong { "Refresh failed. These figures are {age} old." }
+                strong { "{title}" }
                 div { "{error}" }
             }
-            RetryButton { searching, on_retry }
+            {retry_button(state, page)}
         }
     }
 }
 
-#[component]
-fn NoSource(on_settings: EventHandler<()>, searching: bool, on_retry: EventHandler<()>) -> Element {
-    let provider = settings::load_cost().provider;
+fn no_source(state: &CostPage, page: Part<CostPage>) -> Element {
     rsx! {
-        Notice { title: "No cost source found",
-            if provider != PROVIDER_AUTO {
+        Notice { title: NO_SOURCE,
+            if let Some(text) = state.limited_text() {
                 p {
-                    "The settings limit the search to {provider_label(&provider)}. "
+                    "{text}"
                     button {
                         r#type: "button",
                         class: "btn-link",
-                        onclick: move |_| on_settings.call(()),
-                        "Change the cost settings"
+                        onclick: move |_| page.send(M::OpenSettings),
+                        {CHANGE_SETTINGS}
                     }
                 }
             }
-            p { "Podscope reads costs from what is installed in the cluster. Install one of these:" }
+            p { {NO_SOURCE_HINT} }
             ul {
                 li {
-                    strong { "OpenCost or Kubecost" }
-                    " for measured figures, including storage and network. "
-                    a { href: INSTALL_URL, "Install OpenCost" }
+                    strong { {MEASURED_SOURCE.0} }
+                    {MEASURED_SOURCE.1}
+                    a { href: INSTALL_URL, {INSTALL} }
                 }
                 li {
-                    strong { "Prometheus with kube-state-metrics" }
-                    " for an estimate from requests, usage and list prices."
+                    strong { {ESTIMATE_SOURCE.0} }
+                    {ESTIMATE_SOURCE.1}
                 }
             }
-            p { "Podscope looks again every minute." }
-            RetryButton { searching, on_retry }
+            p { {LOOKS_AGAIN} }
+            {retry_button(state, page)}
         }
     }
 }
 
 // ------------------------------------------------------------- figures ---
 
-fn stat_row(figures: &Figures, include_idle: bool) -> Element {
-    let stats = stats(figures, include_idle);
+fn stat_row(figures: &Figures, stats: &Stats) -> Element {
     rsx! {
         div { class: "cost-stats",
-            Stat { label: "Total cost", value: stats.total, note: stats.total_note }
-            Stat { label: "Idle cost", value: stats.idle, note: stats.idle_note }
+            Stat { label: "Total cost", value: stats.total.clone(), note: stats.total_note.clone() }
+            Stat { label: "Idle cost", value: stats.idle.clone(), note: stats.idle_note.clone() }
             EfficiencyStat { label: "CPU efficiency", efficiency: stats.cpu_efficiency }
             EfficiencyStat { label: "Memory efficiency", efficiency: stats.memory_efficiency }
             Stat {
@@ -382,29 +265,28 @@ fn Efficiency(value: Option<f64>) -> Element {
 }
 
 #[component]
-fn CostChart(figures: Figures, include_idle: bool) -> Element {
+fn CostChart(chart: Chart, trend: Trend) -> Element {
     let mut selected = use_signal(|| None::<usize>);
-    let trend = &figures.trend;
-    let chart = Chart::new(&figures, include_idle);
     let count = chart.columns.len();
     // A refresh can bring fewer buckets than were there before.
     let active = selected().filter(|index| *index < count);
-    let readout = active.map(|index| chart.readout(trend, index));
+    let readout = active.map(|index| chart.readout(&trend, index));
+    let (title, label) = (chart_title(&chart), chart_label(&chart));
     let Chart {
         entries,
         columns,
         ticks,
         top,
         label_every,
-        unit,
+        ..
     } = chart;
 
     rsx! {
-        div { class: "ov-section-title", "Cost per {unit} by namespace" }
+        div { class: "ov-section-title", "{title}" }
         div { class: "cost-panel",
             if count == 0 {
                 p { class: "dim cost-chart-empty",
-                    "The source has no costs over time for this period yet."
+                    {NO_TREND}
                 }
             } else {
                 div { class: "cost-chart",
@@ -421,7 +303,7 @@ fn CostChart(figures: Figures, include_idle: bool) -> Element {
                         // A slider over time: screen readers then read out
                         // the bucket that the arrow keys move to.
                         role: "slider",
-                        aria_label: "Cost per {unit} by namespace. Arrow keys move through time.",
+                        aria_label: "{label}",
                         aria_valuemin: "1",
                         aria_valuemax: "{count}",
                         aria_valuenow: "{active.unwrap_or(count - 1) + 1}",
@@ -471,7 +353,7 @@ fn CostChart(figures: Figures, include_idle: bool) -> Element {
                             {tooltip(readout, index, count)}
                         }
                     }
-                    div { class: "cost-axis-note", "Times are in UTC" }
+                    div { class: "cost-axis-note", {UTC_NOTE} }
                 }
             }
             {legend(&entries)}
@@ -507,7 +389,7 @@ fn tooltip(readout: &Readout, index: usize, count: usize) -> Element {
                     span { "Total" }
                 }
             } else {
-                div { class: "dim", "No data" }
+                div { class: "dim", {NO_DATA} }
             }
         }
     }
@@ -518,10 +400,9 @@ fn legend(entries: &[Entry]) -> Element {
         table { class: "cost-legend",
             thead {
                 tr {
-                    th { "Shown as" }
-                    th { class: "num", "Cost" }
-                    th { class: "num", "Share" }
-                    th { class: "num", "Efficiency" }
+                    for (index, name) in LEGEND.into_iter().enumerate() {
+                        th { class: if index > 0 { "num" }, {name} }
+                    }
                 }
             }
             tbody {
@@ -564,14 +445,10 @@ fn series_class(series: Series) -> &'static str {
     }
 }
 
-#[component]
-fn CostTable(figures: Figures, include_idle: bool, sort: Signal<Sort>) -> Element {
-    let mut sort = sort;
-    let rows = table_rows(&figures, include_idle, sort());
-    let any_over = rows.iter().any(|row| row.efficiency.is_some_and(is_over));
-    let measured = figures.measured;
+fn cost_table(shown: &Shown, measured: bool, sort: Sort, page: Part<CostPage>) -> Element {
+    let rows = &shown.rows;
     rsx! {
-        div { class: "ov-section-title", "Cost by namespace" }
+        div { class: "ov-section-title", {TABLE_TITLE} }
         table { class: "res-table cost-table",
             thead {
                 tr {
@@ -579,16 +456,13 @@ fn CostTable(figures: Figures, include_idle: bool, sort: Signal<Sort>) -> Elemen
                         th {
                             key: "{column.label()}",
                             class: if column != Column::Namespace { "num" },
-                            aria_sort: aria_sort(sort(), column),
+                            aria_sort: aria_sort(sort, column),
                             button {
                                 r#type: "button",
                                 class: "cost-sort",
-                                onclick: move |_| {
-                                    let next = sort.peek().clicked(column);
-                                    sort.set(next);
-                                },
+                                onclick: move |_| page.send(M::Sort(column)),
                                 if column == Column::Namespace { "{column.label()}" }
-                                span { class: "cost-sort-arrow", aria_hidden: "true", {sort().arrow(column)} }
+                                span { class: "cost-sort-arrow", aria_hidden: "true", {sort.arrow(column)} }
                                 // Numbers end at the right edge, so their
                                 // label does too.
                                 if column != Column::Namespace { "{column.label()}" }
@@ -621,14 +495,14 @@ fn CostTable(figures: Figures, include_idle: bool, sort: Signal<Sort>) -> Elemen
         }
         div { class: "cost-footnotes",
             if rows.is_empty() {
-                p { "No namespace had a cost in this period." }
+                p { {NO_NAMESPACES} }
             }
-            if any_over {
+            if shown.any_over() {
                 p { span { class: "cost-over", "{OVER_MARK} " } "{OVER_REQUESTS}" }
             }
             p {
-                "Efficiency is usage as a share of requests, weighted by what CPU and memory cost. "
-                "{totals_note(measured)}"
+                {EFFICIENCY_HINT}
+                {totals_note(measured)}
             }
         }
     }
@@ -645,33 +519,8 @@ fn aria_sort(sort: Sort, column: Column) -> &'static str {
 // ----------------------------------------------------- settings dialog ---
 
 #[component]
-fn CostSettingsDialog(on_close: EventHandler<()>, on_saved: EventHandler<()>) -> Element {
-    let saved = use_hook(|| Rc::new(settings::load_cost()));
-    let mut provider = use_signal(|| known_provider(&saved.provider).to_string());
-    let texts = RateTexts::new(&saved.rates);
-    let cpu = use_signal(|| texts.cpu.clone());
-    let memory = use_signal(|| texts.memory.clone());
-    let gpu = use_signal(|| texts.gpu.clone());
-    let discount = use_signal(|| texts.discount.clone());
+fn CostSettingsDialog(page: Part<CostPage>) -> Element {
     let mut dialog = use_signal(|| None::<Rc<MountedData>>);
-
-    let rates = move || -> Result<RateOverrides, String> {
-        let texts = RateTexts {
-            cpu: cpu.read().clone(),
-            memory: memory.read().clone(),
-            gpu: gpu.read().clone(),
-            discount: discount.read().clone(),
-        };
-        texts.parse()
-    };
-    let on_submit = move |ev: FormEvent| {
-        ev.prevent_default();
-        let Ok(rates) = rates() else {
-            return;
-        };
-        save_settings(provider(), rates);
-        on_saved.call(());
-    };
     let focus_dialog = move || {
         if let Some(dialog) = dialog.peek().clone() {
             spawn(async move {
@@ -679,20 +528,21 @@ fn CostSettingsDialog(on_close: EventHandler<()>, on_saved: EventHandler<()>) ->
             });
         }
     };
-    let chosen = provider();
-    let hint = provider_hint(&chosen);
-    let defaults = RateTexts::defaults();
-    let node_prices = node_prices_note(saved.node_prices.len());
+    let state = page.read();
+    // The page takes the dialog away when it closes.
+    let Some(form) = &state.settings else {
+        return rsx! {};
+    };
 
     rsx! {
-        div { class: "modal-backdrop", onclick: move |_| on_close.call(()) }
+        div { class: "modal-backdrop", onclick: move |_| page.send(M::CloseSettings) }
         // Focus that leaves the dialog comes back, so Escape always works.
         div { tabindex: "0", onfocus: move |_| focus_dialog() }
         div {
             class: "modal cost-settings",
             role: "dialog",
             aria_modal: "true",
-            aria_label: "Cost settings",
+            aria_label: COST_SETTINGS,
             tabindex: "-1",
             onmounted: move |ev| {
                 dialog.set(Some(ev.data()));
@@ -702,63 +552,51 @@ fn CostSettingsDialog(on_close: EventHandler<()>, on_saved: EventHandler<()>) ->
                 if ev.key() == Key::Escape {
                     ev.prevent_default();
                     ev.stop_propagation();
-                    on_close.call(());
+                    page.send(M::CloseSettings);
                 }
             },
-            div { class: "modal-title", "Cost settings" }
-            p { class: "modal-text", "These settings apply to every cluster." }
-            form { onsubmit: on_submit,
+            div { class: "modal-title", {COST_SETTINGS} }
+            p { class: "modal-text", {SETTINGS_SCOPE} }
+            form {
+                onsubmit: move |ev: FormEvent| {
+                    ev.prevent_default();
+                    page.send(M::SaveSettings);
+                },
                 label { class: "settings-section cost-field",
-                    span { class: "settings-label", "Source of cost figures" }
+                    span { class: "settings-label", {SOURCE_LABEL} }
                     select {
                         class: "ctx-select",
-                        onchange: move |ev| provider.set(ev.value()),
+                        onchange: move |ev| page.send(M::Provider(ev.value())),
                         for (id, label, _) in PROVIDERS {
-                            option { key: "{id}", value: id, selected: id == chosen, "{label}" }
+                            option { key: "{id}", value: id, selected: id == form.provider, "{label}" }
                         }
                     }
                 }
-                div { class: "settings-hint", "{hint}" }
+                div { class: "settings-hint", {form.hint()} }
                 fieldset { class: "settings-section cost-rates",
-                    legend { class: "settings-label", "Prices for the estimate, in US dollars" }
+                    legend { class: "settings-label", {PRICES_LABEL} }
                     div { class: "helm-form",
-                        RateField {
-                            label: "CPU, per core and hour",
-                            text: cpu,
-                            default: defaults.cpu,
-                        }
-                        RateField {
-                            label: "Memory, per GiB and hour",
-                            text: memory,
-                            default: defaults.memory,
-                        }
-                        RateField {
-                            label: "GPU, per hour",
-                            text: gpu,
-                            default: defaults.gpu,
-                        }
-                        RateField {
-                            label: "Spot discount, from 0 to 1",
-                            text: discount,
-                            default: defaults.discount,
-                            max: MAX_DISCOUNT,
+                        for rate in Rate::ALL {
+                            RateField {
+                                key: "{rate.label()}",
+                                rate,
+                                text: form.text(rate),
+                                error: form.error(rate),
+                                page,
+                            }
                         }
                     }
-                    div { class: "settings-hint",
-                        "An empty field uses the default shown in it. Kubecost and OpenCost have their own prices."
-                    }
+                    div { class: "settings-hint", {PRICES_HINT} }
                 }
                 div { class: "settings-hint",
-                    "Prices of whole nodes are set in the settings file, "
-                    span { class: "mono", "%APPDATA%\\podscope\\settings.json" }
-                    ", under "
-                    span { class: "mono", "cost.node_prices" }
-                    ". Each key is "
-                    span { class: "mono", "<cloud>/<region>/<instance type>/<spot|on-demand>" }
-                    " and each value is dollars per hour, for example "
-                    span { class: "mono", "\"aws/eu-west-1/m5.large/on-demand\": 0.107" }
-                    ". Write - for a cloud or region the node does not report, and the size, such as 4cpu-16gib, for a missing instance type. "
-                    if let Some(note) = node_prices {
+                    for (text, is_code) in NODE_PRICES_HINT {
+                        if is_code {
+                            span { class: "mono", {text} }
+                        } else {
+                            {text}
+                        }
+                    }
+                    if let Some(note) = form.node_prices() {
                         "{note}"
                     }
                 }
@@ -766,13 +604,13 @@ fn CostSettingsDialog(on_close: EventHandler<()>, on_saved: EventHandler<()>) ->
                     button {
                         r#type: "button",
                         class: "btn",
-                        onclick: move |_| on_close.call(()),
+                        onclick: move |_| page.send(M::CloseSettings),
                         "Cancel"
                     }
                     button {
                         r#type: "submit",
                         class: "btn primary",
-                        disabled: rates().is_err(),
+                        disabled: !form.can_save(),
                         "Save"
                     }
                 }
@@ -783,21 +621,19 @@ fn CostSettingsDialog(on_close: EventHandler<()>, on_saved: EventHandler<()>) ->
 }
 
 #[component]
-fn RateField(label: String, text: Signal<String>, default: String, max: Option<f64>) -> Element {
-    let mut text = text;
-    let error = parse_rate(&text.read(), max).err();
+fn RateField(rate: Rate, text: String, error: Option<String>, page: Part<CostPage>) -> Element {
     rsx! {
         div { class: "helm-field",
             label {
-                span { class: "settings-label", "{label}" }
+                span { class: "settings-label", {rate.label()} }
                 input {
                     class: "text-input",
                     r#type: "text",
                     inputmode: "decimal",
-                    placeholder: "{default}",
+                    placeholder: rate.default_text(),
                     aria_invalid: "{error.is_some()}",
                     value: "{text}",
-                    oninput: move |ev| text.set(ev.value()),
+                    oninput: move |ev| page.send(M::Rate(rate, ev.value())),
                 }
             }
             if let Some(error) = &error {

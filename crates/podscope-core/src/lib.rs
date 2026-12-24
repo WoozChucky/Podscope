@@ -12,6 +12,7 @@ pub mod charts;
 pub mod chat;
 pub mod clipboard;
 pub mod clusters;
+pub mod cost_page;
 pub mod cost_view;
 pub mod dock;
 pub mod eso_view;
