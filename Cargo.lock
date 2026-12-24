@@ -8117,10 +8117,12 @@ version = "0.1.2"
 dependencies = [
  "futures",
  "gpui-kit",
+ "keyboard-types",
  "podscope-core",
  "podscope-kube",
  "podscope-settings",
  "serde_json",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

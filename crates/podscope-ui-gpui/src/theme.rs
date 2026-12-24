@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use gpui_kit::component::scroll::ScrollbarMode;
 use gpui_kit::component::{ActiveTheme, Theme as KitTheme, ThemeConfig, ThemeMode};
-use gpui_kit::{App, SharedString};
+use gpui_kit::{px, App, SharedString};
 use podscope_core::theme::{palette, Palette};
 use podscope_settings::Theme;
 use serde_json::json;
@@ -97,6 +97,9 @@ pub fn apply(theme: Theme, cx: &mut App) {
     .ok();
     KitTheme::update(cx, |kit| {
         kit.scrollbar_mode = ScrollbarMode::Always;
+        // Clear of the title bar and the status bar.
+        kit.notification.margins.top = px(52.0);
+        kit.notification.margins.bottom = px(36.0);
         kit.apply_config(&Rc::new(config));
     });
 }

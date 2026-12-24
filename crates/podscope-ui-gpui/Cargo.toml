@@ -14,6 +14,11 @@ podscope-kube = { path = "../podscope-kube" }
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 futures = "0.3"
 serde_json = "1"
+# The keys of the shortcuts, as the core takes them.
+keyboard-types = "0.7"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_UI_Input_KeyboardAndMouse"] }
 
 [dev-dependencies]
 podscope-core = { path = "../podscope-core", features = ["test-support"] }

@@ -3,10 +3,15 @@
 use std::ops::Range;
 
 use gpui_kit::base::TestSupportExt;
+use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu};
 use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::Sizable;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use podscope_core::clusters::{ADD_KUBECONFIG, FORGET_FILE, FORGET_FILE_TIP};
 use podscope_core::extensions::builtin_registry;
+use podscope_core::k8s::Problem;
 use podscope_core::main_window::WindowMessage as M;
 use podscope_core::navigation::{nav_rows, nav_sections, NavAction, NavRow};
 use podscope_core::page::Page;
@@ -14,8 +19,11 @@ use podscope_settings::{load_panel_width, save_panel_width, PanelKind};
 
 use crate::frame::Main;
 use crate::theme::colors;
-use crate::widgets::{column, dot, focus_line, hint, row};
+use crate::widgets::{button, column, dot, focus_line, hint, row, sends};
+use crate::{cluster_menu, hotbar};
 
+/// The title of the first part.
+const CLUSTERS: &str = "Clusters";
 const ROW_HEIGHT: Pixels = px(29.0);
 
 /// All rows have the same height, so that only those in view are drawn.
@@ -40,7 +48,7 @@ struct Cluster {
 pub struct Sidebar {
     main: Main,
     rows: Vec<Row>,
-    problems: Vec<String>,
+    problems: Vec<Problem>,
     page: Option<Page>,
     scroll: UniformListScrollHandle,
     width: u16,
@@ -88,24 +96,16 @@ impl Sidebar {
             builtin_registry().navigation(),
         );
         let pages = nav_rows(&sections, main.expanded()).into_iter();
-        let mut rows = vec![Row::Title("Clusters")];
+        let mut rows = vec![Row::Title(CLUSTERS)];
         rows.extend(clusters);
         rows.push(Row::Title("Cluster"));
         rows.extend(pages.map(Row::Nav));
-        let problems = main.problems.iter().map(|p| p.message.clone()).collect();
+        let problems = main.problems.clone();
         let page = main.page().cloned();
         if self.rows != rows || self.problems != problems || self.page != page {
             (self.rows, self.problems, self.page) = (rows, problems, page);
             cx.notify();
         }
-    }
-
-    fn sends(
-        &self,
-        message: impl Fn() -> M + 'static,
-    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-        let main = self.main.clone();
-        move |_, _, cx| main.update(cx, |main, cx| main.send(message(), cx))
     }
 
     /// What all rows that can be clicked have in common.
@@ -135,12 +135,13 @@ impl Sidebar {
         let color = cluster.color.and_then(|c| Rgba::try_from(c.as_str()).ok());
         let id = format!("cluster-{}", cluster.context);
         let context = cluster.context;
+        let (main, menu_context) = (self.main.clone(), context.clone());
         self.entry(id, &cluster.name, cluster.is_active, cx)
             .test_support()
             .when(!cluster.server.is_empty(), |this| {
                 this.tooltip(hint(cluster.server))
             })
-            .on_click(self.sends(move || M::OpenCluster(context.clone())))
+            .on_click(sends(&self.main, move || M::OpenCluster(context.clone())))
             .child(dot(cluster.state, p))
             .child(
                 div()
@@ -148,6 +149,9 @@ impl Sidebar {
                     .when_some(color, |this, color| this.text_color(color)),
             )
             .child(div().flex_1().truncate().child(cluster.name))
+            .context_menu(move |menu, window, cx| {
+                cluster_menu::fill(&main, &menu_context, None, menu, window, cx)
+            })
             .into_any_element()
     }
 
@@ -176,12 +180,12 @@ impl Sidebar {
                 caret.text_color(rgba(p.text_dimmed))
             }));
         match nav.action {
-            NavAction::Show(page) => entry
-                .on_click(self.sends(move || M::ShowPage(page.clone())))
+            NavAction::Show(page) => hotbar::draggable(entry, &page)
+                .on_click(sends(&self.main, move || M::ShowPage(page.clone())))
                 .into_any_element(),
             NavAction::Toggle { name, is_open } => entry
                 .aria_expanded(is_open)
-                .on_click(self.sends(move || M::ToggleGroup(name.clone())))
+                .on_click(sends(&self.main, move || M::ToggleGroup(name.clone())))
                 .into_any_element(),
             NavAction::None => entry
                 .italic()
@@ -191,18 +195,76 @@ impl Sidebar {
         }
     }
 
+    /// Adds a kubeconfig.
+    fn add_button(&self) -> impl IntoElement {
+        let main = self.main.clone();
+        button("add-kubeconfig", "+")
+            .ghost()
+            .with_size(px(20.0))
+            .accessibility_label(ADD_KUBECONFIG)
+            .tooltip(ADD_KUBECONFIG)
+            .dropdown_menu(move |menu, _, _| cluster_menu::fill_add(&main, menu))
+    }
+
+    /// A kubeconfig that cannot be read.
+    fn problem(&self, place: usize, problem: &Problem, cx: &App) -> impl IntoElement {
+        let p = colors(cx);
+        let forget = problem.added_file.clone().map(|file| {
+            button(("forget-file", place), FORGET_FILE)
+                .link()
+                .xsmall()
+                .p_0()
+                .tooltip(FORGET_FILE_TIP)
+                .on_click(sends(&self.main, move || M::ForgetFile(file.clone())))
+        });
+        column()
+            .items_start()
+            .gap(px(4.0))
+            .px(px(14.0))
+            .py(px(4.0))
+            .text_size(px(12.0))
+            .text_color(rgba(p.error_text))
+            .child(problem.message.clone())
+            .children(forget)
+    }
+
+    /// The name of the program.
+    fn logo(&self, cx: &App) -> impl IntoElement {
+        let p = colors(cx);
+        let mark = row()
+            .justify_center()
+            .size(px(22.0))
+            .rounded_full()
+            .border_2()
+            .border_color(rgba(p.text_accent))
+            .text_size(px(11.0));
+        row()
+            .flex_none()
+            .h(px(48.0))
+            .gap(px(10.0))
+            .px(px(14.0))
+            .bg(rgba(p.bg_logo))
+            .text_size(px(15.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgba(p.text_accent))
+            .child(mark.child("⌾"))
+            .child("Podscope")
+    }
+
     fn rows_in(&self, range: Range<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
         let p = colors(cx);
         let rows = range.filter_map(|index| Some((index, self.rows.get(index)?.clone())));
         let rows = rows.map(|(index, row)| match row {
             Row::Title(title) => self::row()
+                .w_full()
                 .h(ROW_HEIGHT)
                 .px(px(14.0))
                 .pt(px(6.0))
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgba(p.text_dimmed))
-                .child(title.to_uppercase())
+                .child(div().flex_1().child(title.to_uppercase()))
+                .children((title == CLUSTERS).then(|| self.add_button()))
                 .into_any_element(),
             Row::Cluster(cluster) => self.cluster(cluster, cx),
             Row::Nav(nav) => self.page(index, nav, cx),
@@ -276,10 +338,9 @@ impl Render for Sidebar {
                 });
             });
         }
-        let problems = self.problems.iter().map(|problem| {
-            let problem = div().px(px(14.0)).py(px(4.0)).child(problem.clone());
-            problem.text_size(px(12.0)).text_color(rgba(p.error_text))
-        });
+        let problems = self.problems.iter().enumerate();
+        let problems = problems.map(|(place, problem)| self.problem(place, problem, cx));
+        let problems: Vec<_> = problems.map(IntoElement::into_any_element).collect();
         let rows = cx.processor(|this, range, _, cx| this.rows_in(range, cx));
         column()
             .relative()
@@ -289,6 +350,7 @@ impl Render for Sidebar {
             .bg(rgba(p.bg_sidebar))
             .border_r_1()
             .border_color(rgba(p.border))
+            .child(self.logo(cx))
             .children(problems)
             .child(
                 div()
