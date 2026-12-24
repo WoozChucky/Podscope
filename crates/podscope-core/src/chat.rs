@@ -252,8 +252,13 @@ pub fn add_tool_call_delta(
 }
 
 /// The assembled tool calls of a finished reply. Calls without a name are left
-/// out; a missing id or missing arguments are filled in.
-pub fn finished_tool_calls(calls: &[ToolCallAcc]) -> Vec<ToolCall> {
+/// out; a missing id or missing arguments are filled in. A reply that was
+/// `cut_off` at the output limit has none, because the arguments of its last
+/// call may be incomplete.
+pub fn finished_tool_calls(calls: &[ToolCallAcc], cut_off: bool) -> Vec<ToolCall> {
+    if cut_off {
+        return Vec::new();
+    }
     calls
         .iter()
         .filter(|a| !a.name.is_empty())
@@ -731,13 +736,17 @@ mod tests {
         );
         add_tool_call_delta(&mut calls, 1, Some("x".into()), Some("y".into()), ":1}");
         add_tool_call_delta(&mut calls, 2, None, Some("events".into()), " ");
-        let done = finished_tool_calls(&calls);
+        let done = finished_tool_calls(&calls, false);
         assert_eq!(done.len(), 2, "the call without a name is left out");
         assert_eq!(done[0].id, "b");
         assert_eq!(done[0].name, "logs");
         assert_eq!(done[0].arguments, "{\"a\":1}");
         assert_eq!(done[1].id, "call_events");
         assert_eq!(done[1].arguments, "{}");
+        assert!(
+            finished_tool_calls(&calls, true).is_empty(),
+            "a reply that was cut off runs nothing"
+        );
     }
 
     #[test]

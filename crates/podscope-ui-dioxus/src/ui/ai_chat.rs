@@ -155,15 +155,10 @@ async fn send_turn(
             break;
         }
 
-        let mut calls = acc
+        let calls = acc
             .lock()
-            .map(|v| chat::finished_tool_calls(&v))
+            .map(|v| chat::finished_tool_calls(&v, cut_off))
             .unwrap_or_default();
-
-        if cut_off {
-            // The arguments of the last call may be incomplete.
-            calls.clear();
-        }
 
         // Finalise the assistant turn in both views.
         chat::record_reply(
