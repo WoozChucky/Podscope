@@ -194,6 +194,18 @@ mod tests {
     }
 
     #[test]
+    fn the_release_script_finds_the_public_key() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let script = std::fs::read_to_string(root.join("scripts/sign-release.ps1")).unwrap();
+        let (_, rest) = script
+            .split_once(r#"Get-Content "$PSScriptRoot\..\"#)
+            .unwrap();
+        let (path, _) = rest.split_once('"').unwrap();
+        let source = std::fs::read_to_string(root.join(path.replace('\\', "/"))).unwrap();
+        assert!(source.contains(&format!("const PUBLIC_KEY: &str = \"{PUBLIC_KEY}\"")));
+    }
+
+    #[test]
     fn only_the_installed_copy_updates_itself() {
         let local = Path::new(r"C:\Users\me\AppData\Local");
         let installed = |exe: &str| is_installed(local, Path::new(exe));

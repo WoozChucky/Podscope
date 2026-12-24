@@ -32,9 +32,9 @@ $repo = 'WoozChucky/Podscope'
 
 if (-not $env:CARGO_PACKAGER_SIGN_PRIVATE_KEY) { throw 'CARGO_PACKAGER_SIGN_PRIVATE_KEY is not set.' }
 if (-not $PublicKey) {
-    $source = Get-Content "$PSScriptRoot\..\src\updates.rs" -Raw
+    $source = Get-Content "$PSScriptRoot\..\crates\podscope-core\src\updates.rs" -Raw
     $PublicKey = [regex]::Match($source, 'const PUBLIC_KEY: &str =\s*"([^"]*)"').Groups[1].Value
-    if (-not $PublicKey) { throw 'There is no public key in src/updates.rs.' }
+    if (-not $PublicKey) { throw 'There is no public key in crates/podscope-core/src/updates.rs.' }
 }
 
 # Public keys and signatures are minisign files in base64. The second line starts

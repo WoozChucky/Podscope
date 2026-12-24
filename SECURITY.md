@@ -41,9 +41,10 @@ Podscope is pre-1.0. Fixes go to the latest version only.
   unless you turn that off under the version at the bottom right. Podscope
   sends nothing about you or your clusters, but as with any download GitHub sees
   your IP address. An update is installed only when you say so, and only if
-  its signature belongs to the public key in `src/updates.rs`. The private key is
-  a secret on GitHub that only the job that publishes a release can read, after
-  a maintainer has approved it.
+  its signature belongs to the public key in
+  `crates/podscope-core/src/updates.rs`. The private key is a secret on GitHub
+  that only the job that publishes a release can read, after a maintainer has
+  approved it.
 - **AI and MCP tools** are designed to be read-only. A way to change a cluster
   through them is a vulnerability; please report it.
 - **Plugins.** The plugin runtime is experimental and not enabled in the desktop
