@@ -134,7 +134,6 @@ impl TopBar {
     fn ask_ai(&self, is_connected: bool, cx: &App) -> impl IntoElement {
         let p = colors(cx);
         let look = ButtonCustomVariant::new(cx)
-            .color(rgba(p.btn_default).into())
             .foreground(rgba(p.btn_text).into())
             .hover(rgba(p.accent).into())
             .hover_foreground(rgba(p.on_accent).into())
@@ -144,6 +143,11 @@ impl TopBar {
             .small()
             .label(ASK_AI)
             .icon(icon(ToolIcon::Assistant.strokes()).size(px(14.0)))
+            // The kit thins out the background of a variant.
+            .bg(rgba(p.btn_default))
+            .when(!is_connected, |this| {
+                this.text_color(rgba(p.btn_text)).opacity(0.45)
+            })
             .tooltip(ask_ai_tip(is_connected))
             .disabled(!is_connected)
             .on_click(sends(&self.main, || W::OpenAsk))

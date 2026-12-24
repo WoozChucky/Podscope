@@ -8,6 +8,8 @@ use std::time::Duration;
 use keyboard_types::{Code, Key, Modifiers};
 use podscope_ai as ai;
 
+use crate::ask_ai::Around;
+use crate::background_prompts::{PromptForm, PromptFormMessage};
 use crate::clusters::{self, AddKubeconfig, ClusterCommand, RemoveTarget};
 use crate::discovery::{self, NavEntry};
 use crate::dock::{Dock, DockMenuAction, DockRequest, DockTab};
@@ -53,13 +55,13 @@ pub enum Dialog {
     BackgroundPrompts {
         shortcuts: Vec<PromptShortcut>,
         has_provider: bool,
+        form: PromptForm,
     },
 }
 
 /// What a front end can lack. One that has everything never says so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feature {
-    AskAi,
     SplitView,
     SeparateWindows,
 }
@@ -67,7 +69,6 @@ pub enum Feature {
 impl Feature {
     pub fn name(self) -> &'static str {
         match self {
-            Self::AskAi => "Ask AI",
             Self::SplitView => "Split view",
             Self::SeparateWindows => "Separate windows",
         }
@@ -225,6 +226,8 @@ pub enum WindowMessage {
     AskAbout(AskSeed),
     AiRuns(usize),
     BackgroundPrompts(Box<AiSettings>),
+    /// Something in the dialog for them.
+    InPrompts(PromptFormMessage),
     RunPrompt(String),
     /// Runs the prompt with this id.
     RunSavedPrompt(String),
@@ -301,6 +304,22 @@ impl MainWindow {
             (dock_tab.clone(), tab.and_then(Tab::connection).cloned())
         });
         panes.collect()
+    }
+
+    /// What the Ask AI panel has to know.
+    pub fn around_ask(&self) -> Around {
+        let tab = self.tab().cloned();
+        let conn = self.connection().cloned();
+        let (context, namespaces, nav_history) = tab
+            .map(|tab| (tab.context, tab.namespaces, tab.nav_history))
+            .unwrap_or_default();
+        Around {
+            conn,
+            context,
+            namespaces,
+            nav_history,
+            ask: self.ask.clone(),
+        }
     }
 
     /// The name a cluster is shown with.
@@ -867,9 +886,6 @@ impl MainWindow {
             ItemKind::ToggleSplit => self.update(M::ToggleSplit, cx),
             ItemKind::AskAi => self.update(M::OpenAsk, cx),
             ItemKind::RunPromptInBackground => {
-                if self.lacks(Feature::AskAi, cx) {
-                    return;
-                }
                 cx.start("prompts", |out| async move {
                     if let Some(ai) = blocking(settings::load_ai).await {
                         out.send(M::BackgroundPrompts(Box::new(ai)));
@@ -1128,23 +1144,13 @@ impl Model for MainWindow {
             M::MinimizeDock(is_minimized) => self.dock.is_minimized = is_minimized,
             M::DockHeight(height) => self.dock.height = height,
 
-            M::OpenAsk => {
-                if !self.lacks(Feature::AskAi, cx) {
-                    self.ask.open();
-                }
-            }
+            M::OpenAsk => self.ask.open(),
             M::CloseAsk => self.ask.is_open = false,
             M::ShowPrompts => {
-                if self.lacks(Feature::AskAi, cx) {
-                    return;
-                }
                 self.ask.open();
                 self.ask.show_prompts += 1;
             }
             M::AskAbout(seed) => {
-                if self.lacks(Feature::AskAi, cx) {
-                    return;
-                }
                 self.ask.seed = self.ask.next(seed);
                 self.ask.open();
             }
@@ -1153,7 +1159,15 @@ impl Model for MainWindow {
                 self.dialog = Some(Dialog::BackgroundPrompts {
                     has_provider: ai::is_configured(&ai),
                     shortcuts: ai.prompt_shortcuts,
+                    form: PromptForm::default(),
                 });
+            }
+            M::InPrompts(message) => {
+                if let Some(Dialog::BackgroundPrompts { form, .. }) = &mut self.dialog {
+                    if let Some(next) = form.update(message) {
+                        self.update(next, cx);
+                    }
+                }
             }
             M::RunSavedPrompt(id) => {
                 let prompt = self.prompts.iter().find(|prompt| prompt.id == id);
@@ -1162,9 +1176,6 @@ impl Model for MainWindow {
                 }
             }
             M::RunPrompt(prompt) => {
-                if self.lacks(Feature::AskAi, cx) {
-                    return;
-                }
                 cx.start("prompt", |out| async move {
                     if let Some(ai) = blocking(settings::load_ai).await {
                         out.send(M::CanRunPrompt(prompt, ai::is_configured(&ai)));
@@ -1704,19 +1715,8 @@ mod tests {
     #[test]
     fn a_front_end_says_what_it_lacks_and_does_nothing_else() {
         let mut window = connected(&["a"]);
-        window.missing = &[Feature::AskAi, Feature::SplitView, Feature::SeparateWindows];
-        let seed = AskSeed {
-            message: "why".into(),
-            instruction: None,
-            resource: None,
-        };
+        window.missing = &[Feature::SplitView, Feature::SeparateWindows];
         for (message, feature) in [
-            (M::OpenAsk, Feature::AskAi),
-            (M::ShowPrompts, Feature::AskAi),
-            (M::AskAbout(seed), Feature::AskAi),
-            (M::RunPrompt("check".into()), Feature::AskAi),
-            (M::Run(ItemKind::AskAi), Feature::AskAi),
-            (M::Run(ItemKind::RunPromptInBackground), Feature::AskAi),
             (M::Run(ItemKind::ToggleSplit), Feature::SplitView),
             (M::OpenSeparateWindow, Feature::SeparateWindows),
         ] {
@@ -1725,7 +1725,36 @@ mod tests {
             let requests = cx.take_requests();
             assert!(matches!(requests[..], [WindowRequest::NotYet(asked)] if asked == feature));
         }
-        assert!(!window.ask.was_opened && window.tabs[0].split_page.is_none());
+        assert!(window.tabs[0].split_page.is_none());
+    }
+
+    #[test]
+    fn ask_ai_knows_the_cluster_in_front_and_what_was_asked_for() {
+        let mut window = connected(&["a"]);
+        send(&mut window, M::ShowPrompts);
+        let around = window.around_ask();
+        assert!(around.conn.is_some() && around.ask.is_open);
+        assert_eq!((&*around.context, around.ask.show_prompts), ("a", 1));
+        send(&mut window, M::CloseAsk);
+        assert!(!window.ask.is_open && window.ask.was_opened);
+        assert!(window.around_ask() != around);
+    }
+
+    #[test]
+    fn a_background_prompt_closes_its_dialog_and_leaves_the_panel_closed() {
+        let mut window = connected(&["a"]);
+        send(&mut window, M::BackgroundPrompts(Box::default()));
+        let typed = PromptFormMessage::Prompt("check".into());
+        send(&mut window, M::InPrompts(typed));
+        let Some(Dialog::BackgroundPrompts { form, .. }) = &window.dialog else {
+            panic!("the dialog is open");
+        };
+        assert_eq!(form.prompt, "check");
+        send(&mut window, M::CanRunPrompt("check".into(), false));
+        assert!(window.ask.background.is_none(), "there is no provider");
+        send(&mut window, M::CanRunPrompt("check".into(), true));
+        assert_eq!(window.ask.background.as_ref().unwrap().message, "check");
+        assert!(window.dialog.is_none() && !window.ask.is_open && window.ask.was_opened);
     }
 
     #[test]

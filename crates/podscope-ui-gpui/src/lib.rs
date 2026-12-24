@@ -1,6 +1,11 @@
 //! Podscope's native front end, drawn with GPUI.
 
 mod about;
+mod ask_ai;
+mod ask_ai_dialogs;
+#[cfg(test)]
+mod ask_ai_tests;
+mod background_prompts;
 mod charts;
 #[cfg(test)]
 mod chrome_tests;
@@ -18,6 +23,7 @@ mod frame;
 mod hotbar;
 mod integration_list;
 mod keys;
+mod markdown;
 mod metrics_page;
 mod missing;
 mod node_details;

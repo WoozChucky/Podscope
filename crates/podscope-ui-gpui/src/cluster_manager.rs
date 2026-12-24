@@ -19,7 +19,7 @@ use crate::dialogs::{cancel_button, error, text, Modal};
 use crate::frame::Main;
 use crate::theme::colors;
 use crate::widgets::{button, column, row, sends};
-use crate::yaml;
+use crate::{background_prompts, yaml};
 
 /// The dialog that is open.
 pub fn draw(main: &Main, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
@@ -42,12 +42,23 @@ pub fn draw(main: &Main, window: &mut Window, cx: &mut App) -> Option<AnyElement
             Some(settings(main, context, name, window, cx))
         }
         Dialog::IconColor(context) => Some(icon_color(main, context, window, cx)),
-        // Ask AI is what opens this one.
-        Dialog::BackgroundPrompts { .. } => None,
+        Dialog::BackgroundPrompts {
+            shortcuts,
+            has_provider,
+            form,
+        } => Some(background_prompts::draw(
+            main,
+            form,
+            shortcuts,
+            has_provider,
+            window,
+            cx,
+        )),
     }
 }
 
-fn closes(main: &Main) -> Rc<dyn Fn(&mut App)> {
+/// Closes the dialog that is open.
+pub fn closes(main: &Main) -> Rc<dyn Fn(&mut App)> {
     let main = main.clone();
     Rc::new(move |cx| main.update(cx, |main, cx| main.send(W::CloseDialog, cx)))
 }
@@ -171,7 +182,7 @@ fn remove(
 }
 
 /// The small text above a field.
-fn caption(text: &'static str, cx: &App) -> impl IntoElement {
+pub fn caption(text: &'static str, cx: &App) -> impl IntoElement {
     div()
         .text_size(px(12.0))
         .text_color(rgba(colors(cx).text_secondary))

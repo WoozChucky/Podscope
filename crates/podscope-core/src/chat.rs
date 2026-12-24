@@ -1,5 +1,6 @@
 //! The Ask AI conversation: messages, prompts and what is attached to them.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -109,7 +110,7 @@ fn wire_from_json(v: &Value) -> Option<WireMessage> {
 
 /// The render view of a wire history. System messages (directives and the
 /// seeded command instructions) stay invisible.
-fn msgs_from_wire(wire: &[WireMessage]) -> Vec<Msg> {
+pub(crate) fn msgs_from_wire(wire: &[WireMessage]) -> Vec<Msg> {
     let mut names: std::collections::HashMap<&str, &str> = Default::default();
     for w in wire {
         for c in &w.tool_calls {
@@ -278,7 +279,9 @@ pub fn finished_tool_calls(calls: &[ToolCallAcc], cut_off: bool) -> Vec<ToolCall
         .collect()
 }
 
-/// Everything one turn needs beyond the conversation state.
+/// Everything one turn needs beyond the conversation state. It stays the same
+/// for the whole turn, wherever the user goes meanwhile: the thinking of a reply
+/// is only valid after the system prompt it was made for.
 pub struct TurnCtx {
     pub client: kube::Client,
     pub discovery: podscope_kube::discovery::DiscoveryCache,
@@ -443,10 +446,14 @@ pub async fn wait_for_search_answer(
     }
 }
 
-/// Run an Internet search the user was asked about.
-pub async fn answered_internet_search(args: &Value, approved: bool) -> Result<Value> {
+/// Run an Internet search the user was asked about. Without a yes, `search` is
+/// not even started.
+pub async fn answered_internet_search(
+    search: impl Future<Output = Result<Value>>,
+    approved: bool,
+) -> Result<Value> {
     if approved {
-        podscope_tools::ai_tools::confirmed_internet_search(args).await
+        search.await
     } else {
         Err(anyhow!(
             "The user declined the Internet search, or the AI run was stopped."
@@ -455,6 +462,67 @@ pub async fn answered_internet_search(args: &Value, approved: bool) -> Result<Va
 }
 
 // ------------------------------------------------------------------ wording ---
+
+pub const TITLE: &str = "Podscope AI";
+pub const CLOSE_TIP: &str = "Close";
+pub const SETTINGS_TIP: &str = "AI settings";
+pub const NEW_CHAT_TIP: &str = "New chat";
+pub const SEEN_TITLE: &str = "What the AI can see";
+pub const RESIZE_LABEL: &str = "Resize AI panel";
+
+/// Instead of an answer until its first words arrive.
+pub const THINKING: &str = "Thinking…";
+pub const USER: &str = "You";
+pub const CONFIGURE: &str = "Configure AI provider";
+pub const COPY: &str = "Copy";
+pub const COPY_TIP: &str = "Copy message";
+/// For the code in an answer.
+pub const COPY_CODE_TIP: &str = "Copy code";
+pub const COPIED: &str = "Copied";
+
+pub const SEARCH: &str = "Search the web";
+pub const DO_NOT_SEARCH: &str = "Don't search";
+
+pub const INPUT_LABEL: &str = "Message";
+pub const INPUT_PLACEHOLDER: &str = "Ask anything";
+pub const DETACH_TIP: &str = "Detach resource";
+
+pub const PROMPTS: &str = "Prompts";
+pub const PROMPTS_TIP: &str = "Insert a saved prompt";
+pub const PROMPTS_TITLE: &str = "Saved prompt shortcuts";
+pub const REMOVE_PROMPT_TIP: &str = "Remove prompt shortcut";
+pub const SAVE_DRAFT: &str = "Save draft";
+pub const SAVE_DRAFT_TIP: &str = "Save the current draft as a prompt shortcut";
+pub const SAVE_PROMPT_TITLE: &str = "Save prompt shortcut";
+pub const SAVE_PROMPT_NOTE: &str =
+    "This saves the current draft so you can insert it into another conversation.";
+pub const SAVE_PROMPT: &str = "Save shortcut";
+pub const PROMPT_NAME_LABEL: &str = "Shortcut name";
+pub const PROMPT_NAME_PLACEHOLDER: &str = "e.g. Investigate this workload";
+
+/// What screen readers call the modes and the messages.
+pub const MODE_LABEL: &str = "Mode";
+pub const CONVERSATION_LABEL: &str = "Conversation";
+
+pub const MODES: [ChatMode; 2] = [ChatMode::Ask, ChatMode::Agent];
+
+/// The name of a mode and what it is for.
+pub fn mode_label(mode: ChatMode) -> (&'static str, &'static str) {
+    match mode {
+        ChatMode::Ask => ("Ask", "Conversational help about your cluster"),
+        ChatMode::Agent => ("Agent", ChatMode::agent_tooltip()),
+    }
+}
+
+/// The line for a tool that the model called.
+pub fn call_title(name: &str) -> String {
+    format!("⚙ {name}")
+}
+
+/// The line for what a tool returned.
+pub fn result_title(name: &str, ok: bool) -> String {
+    format!("{} {name}", result_mark(ok))
+}
 
 /// The welcome line, or what to do first when no model is set up.
 pub fn welcome_text(configured: bool) -> &'static str {
@@ -524,7 +592,7 @@ pub fn has_arguments(args: &str) -> bool {
 }
 
 /// The mark in front of a tool result.
-pub fn result_mark(ok: bool) -> &'static str {
+fn result_mark(ok: bool) -> &'static str {
     if ok {
         "✓"
     } else {
@@ -587,14 +655,16 @@ pub fn provider_label(provider: ProviderKind) -> &'static str {
     }
 }
 
+pub const PROVIDERS: [ProviderKind; 2] = [ProviderKind::OpenAiCompatible, ProviderKind::Anthropic];
+
 /// The text of an optional number in the AI settings, empty for the default.
-pub fn number_text<T: ToString>(value: Option<T>) -> String {
+pub(crate) fn number_text<T: ToString>(value: Option<T>) -> String {
     value.map(|t| t.to_string()).unwrap_or_default()
 }
 
 /// An optional number typed into the AI settings. Anything else means the
 /// default.
-pub fn parse_number<T: std::str::FromStr>(text: &str) -> Option<T> {
+pub(crate) fn parse_number<T: std::str::FromStr>(text: &str) -> Option<T> {
     text.trim().parse().ok()
 }
 
