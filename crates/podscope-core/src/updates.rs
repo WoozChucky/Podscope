@@ -87,7 +87,7 @@ pub fn is_wanted(version: &str, settings: &UpdateSettings, today: &str) -> bool 
 
 /// The day where the user is.
 pub fn today() -> String {
-    k8s_openapi::jiff::Zoned::now().date().to_string()
+    jiff::Zoned::now().date().to_string()
 }
 
 /// Looks for a newer version.
@@ -149,6 +149,12 @@ impl Available {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn today_follows_the_clock_of_the_user() {
+        // Without the time zones of the system this is silently UTC.
+        assert!(!jiff::tz::TimeZone::system().is_unknown());
+    }
 
     #[test]
     fn the_public_key_is_complete() {
