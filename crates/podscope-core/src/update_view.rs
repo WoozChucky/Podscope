@@ -2,6 +2,7 @@
 
 use crate::updates::{self, Available};
 
+/// How far looking for an update, or installing it, is.
 #[derive(Clone, Default)]
 pub enum State {
     #[default]
@@ -20,6 +21,11 @@ pub const BUSY: &str = "A change to a cluster is still running. Try again when i
 
 /// The setting to look for updates without being asked.
 pub const CHECK_ON_START: &str = "Look for updates on GitHub when Podscope starts";
+
+/// Whether to look for an update when Podscope starts.
+pub fn is_checked_on_start() -> bool {
+    updates::unsupported().is_none() && podscope_settings::load_updates().check_on_start
+}
 
 /// Looks for a new version. Returns what came of it.
 pub async fn check() -> State {
@@ -44,6 +50,16 @@ impl State {
             | Self::Failed(_, Some(update)) => Some(update),
             Self::Unknown | Self::Checking | Self::UpToDate | Self::Failed(_, None) => None,
         }
+    }
+
+    /// Whether to tell about the update without being asked: one was found, and
+    /// the user did not put it off or skip it.
+    pub fn is_wanted(&self) -> bool {
+        let Self::Available(update) = self else {
+            return false;
+        };
+        let settings = podscope_settings::load_updates();
+        updates::is_wanted(&update.version, &settings, &updates::today())
     }
 
     /// The title of the card in the corner, if there is something to tell.

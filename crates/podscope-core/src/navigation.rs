@@ -456,6 +456,22 @@ impl HotbarCommand {
     }
 }
 
+/// Whether the empty place `slot` is drawn. One place to pin to is enough, but
+/// a dragged page can go to any.
+pub fn shows_empty_slot(
+    commands: &[Option<HotbarCommand>],
+    slot: usize,
+    is_dragging: bool,
+) -> bool {
+    is_dragging || commands.iter().position(Option::is_none) == Some(slot)
+}
+
+/// Whether an empty place takes a page: the dragged one, or else the open one
+/// if it has no place yet.
+pub fn can_fill_empty_slot(has_page: bool, is_page_pinned: bool, is_dragging: bool) -> bool {
+    is_dragging || (has_page && !is_page_pinned)
+}
+
 /// What an empty place in the hotbar says. `page_title` is the page to see, if
 /// any is open.
 pub fn empty_slot_label(page_title: Option<&str>, is_page_pinned: bool) -> String {
@@ -714,6 +730,25 @@ mod tests {
         assert!(empty_slot_label(Some("Pods"), false).starts_with("Add Pods to"));
         assert!(empty_slot_label(Some("Pods"), true).starts_with("Pods is in"));
         assert!(empty_slot_label(None, false).starts_with("Open a page"));
+    }
+
+    #[test]
+    fn a_dragged_page_can_go_to_any_empty_slot() {
+        let pods = HotbarCommand {
+            key: "page:pods".to_string(),
+            label: "Pods".to_string(),
+            icon: "⬢",
+            page: Some(Page::Pods),
+            prompt_id: None,
+        };
+        let commands = [Some(pods), None, None];
+        assert!(shows_empty_slot(&commands, 1, false));
+        assert!(!shows_empty_slot(&commands, 2, false));
+        assert!(shows_empty_slot(&commands, 2, true));
+        assert!(can_fill_empty_slot(true, false, false));
+        assert!(!can_fill_empty_slot(true, true, false));
+        assert!(!can_fill_empty_slot(false, false, false));
+        assert!(can_fill_empty_slot(false, false, true));
     }
 
     #[test]

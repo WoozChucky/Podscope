@@ -63,15 +63,12 @@ async fn install(update: Available) {
 #[component]
 pub fn UpdateCard() -> Element {
     use_future(|| async {
-        if updates::unsupported().is_some() || !settings::load_updates().check_on_start {
+        if !update_view::is_checked_on_start() {
             return;
         }
         check().await;
-        if let State::Available(update) = &*STATE.peek() {
-            let settings = settings::load_updates();
-            if updates::is_wanted(&update.version, &settings, &updates::today()) {
-                *CARD.write() = true;
-            }
+        if STATE.peek().is_wanted() {
+            *CARD.write() = true;
         }
     });
     if !CARD() {

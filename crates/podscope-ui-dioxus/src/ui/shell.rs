@@ -5,9 +5,9 @@ use std::time::Duration;
 use dioxus::prelude::*;
 use podscope_core::clusters::display_name;
 use podscope_core::navigation::{
-    connection_label, empty_slot_label, is_expanded, namespace_scope_label, nav_sections,
-    toggle_group, toggle_namespace, window_title, NavEntry, NavFolder, NavLink, NavSection,
-    ProcessRow,
+    can_fill_empty_slot, connection_label, empty_slot_label, is_expanded, namespace_scope_label,
+    nav_sections, shows_empty_slot, toggle_group, toggle_namespace, window_title, NavEntry,
+    NavFolder, NavLink, NavSection, ProcessRow,
 };
 pub use podscope_core::navigation::{HotbarCommand, TabView};
 use podscope_core::palette::toggle_theme_label;
@@ -71,7 +71,6 @@ pub fn TopBar(
     let theme_tip = toggle_theme_label(theme);
     let theme_icon = if theme == Theme::Dark { "☀" } else { "☾" };
 
-    let first_empty = hotbar_commands.iter().position(Option::is_none);
     let is_dragging = hotbar_dragged.read().is_some();
 
     rsx! {
@@ -168,9 +167,7 @@ pub fn TopBar(
                                 }
                             }
                         }
-                        // One place to pin to is enough, but a dragged page
-                        // can go to any.
-                        None if !is_dragging && first_empty != Some(slot) => rsx! {},
+                        None if !shows_empty_slot(&hotbar_commands, slot, is_dragging) => rsx! {},
                         None => {
                             let current_page = page.clone();
                             let label = empty_slot_label(page_title.as_deref(), is_page_pinned);
@@ -184,7 +181,7 @@ pub fn TopBar(
                                     },
                                     title: "{label}",
                                     aria_label: "{label}",
-                                    disabled: (is_page_pinned || page.is_none()) && !is_dragging,
+                                    disabled: !can_fill_empty_slot(page.is_some(), is_page_pinned, is_dragging),
                                     onmousedown: move |ev: MouseEvent| ev.stop_propagation(),
                                     onclick: move |_| {
                                         hotbar_dragged.set(current_page.clone());
