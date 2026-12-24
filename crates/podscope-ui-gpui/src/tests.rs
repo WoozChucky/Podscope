@@ -4,11 +4,13 @@ use gpui_kit::component::Root;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{px, size, App, AppContext, Entity, Role, TestAppContext, WindowHandle};
 use podscope_core::extensions::builtin_registry;
+use podscope_core::k8s::ContextInfo;
 use podscope_core::main_window::{MainWindow, WindowMessage};
 use podscope_core::navigation::{nav_rows, nav_sections};
 use podscope_core::page::Page;
 use podscope_core::resource_table::{ResourceTable, TableMessage as M};
 use podscope_core::test_support::{conn, row};
+use podscope_core::update_view::Updates;
 use podscope_core::watch::RowDelta;
 use podscope_core::workspace::{ConnState, Tab};
 
@@ -34,26 +36,30 @@ pub fn init(cx: &mut TestAppContext) {
 
 /// The whole window, connected to a cluster with the Pods open.
 pub fn open_all(cx: &mut TestAppContext) -> (WindowHandle<Root>, Main) {
-    let (window, frame) = open_frame(cx);
+    let (window, frame) = open_frame(Vec::new(), cx);
     let main = cx.update(|cx| frame.read(cx).main());
     (window, main)
 }
 
-pub fn open_frame(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Frame>) {
+pub fn open_frame(
+    contexts: Vec<ContextInfo>,
+    cx: &mut TestAppContext,
+) -> (WindowHandle<Root>, Entity<Frame>) {
     init(cx);
     let mut tab = Tab::new("test".into());
     tab.conn = ConnState::Connected { conn: conn() };
     (tab.page, tab.view_tabs) = (Page::Pods, vec![Page::Pods]);
     tab.discovery_done = true;
     let mut model = MainWindow::default();
-    model.tabs = vec![tab];
-    let mut shown = None;
+    (model.tabs, model.contexts) = (vec![tab], contexts);
+    let mut opened = None;
     let window = cx.open_window(size(px(1200.0), px(800.0)), |window, cx| {
-        let frame = cx.new(|cx| Frame::new(model, window, cx));
-        shown = Some(frame.clone());
+        // This never looks for updates.
+        let frame = cx.new(|cx| Frame::new(model, Updates::default(), window, cx));
+        opened = Some(frame.clone());
         Root::new(frame, window, cx)
     });
-    (window, shown.unwrap())
+    (window, opened.unwrap())
 }
 
 pub fn titles(main: &Main, cx: &App) -> Vec<String> {

@@ -2,7 +2,7 @@
 
 use podscope_ai::{self as ai, ai_cli};
 use podscope_core::page::Page;
-use podscope_core::{actions, extensions, k8s, rows, updates};
+use podscope_core::{actions, extensions, k8s, rows};
 use podscope_integrations::{eso, flux, helm, helm_cli};
 use podscope_kube::discovery;
 use podscope_kube::portforward;

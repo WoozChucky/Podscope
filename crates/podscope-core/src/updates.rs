@@ -146,6 +146,34 @@ impl Available {
     }
 }
 
+/// An update that is not there: nothing can be downloaded from its address.
+#[cfg(any(test, feature = "test-support"))]
+pub fn made_up(version: &str, notes: Option<&str>) -> Available {
+    let update = Update {
+        config: Config {
+            endpoints: Vec::new(),
+            pubkey: String::new(),
+            windows: None,
+        },
+        body: None,
+        current_version: VERSION.into(),
+        version: version.into(),
+        date: None,
+        target: String::new(),
+        extract_path: std::path::PathBuf::new(),
+        download_url: "http://127.0.0.1:9/".parse().unwrap(),
+        signature: String::new(),
+        timeout: Some(CHECK_TIMEOUT),
+        headers: Default::default(),
+        format: cargo_packager_updater::UpdateFormat::Wix,
+    };
+    Available {
+        version: version.into(),
+        notes: notes.map(String::from),
+        update: Arc::new(update),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

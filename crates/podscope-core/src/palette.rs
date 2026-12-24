@@ -350,6 +350,145 @@ pub fn filter_items(items: &[Item], query: &str) -> Vec<Item> {
         .collect()
 }
 
+/// What the field in the title bar that opens the palette says.
+pub const SEARCH: &str = "Search resources…";
+pub const SEARCH_TIP: &str = "Open command palette (Ctrl+`)";
+pub const SEARCH_KEY: &str = "Ctrl+`";
+
+/// The placeholder of the palette.
+pub const PLACEHOLDER: &str = "Search pages and clusters…";
+pub const NO_MATCHES: &str = "No matches";
+/// The keys of the palette and what they do.
+pub const KEYS: [(&str, &str); 3] = [("↑↓", "navigate"), ("Enter", "run"), ("Esc", "close")];
+
+pub const SHORTCUT_HELP: &str = "Press a shortcut using Ctrl, Alt, or Meta. It will run this command while Podscope is focused. Ctrl+` and Ctrl+Shift+P are reserved.";
+pub const SHORTCUT_PLACEHOLDER: &str = "Press shortcut…";
+
+/// The palette while it is open.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Palette {
+    pub query: String,
+    /// The place of the selected command among those found.
+    selected: usize,
+    /// The command whose shortcut is being changed.
+    pub editing: Option<ShortcutEdit>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShortcutEdit {
+    /// The [`item_key`] of the command.
+    pub command: String,
+    pub label: String,
+    /// The keys that were pressed last, or else the shortcut it has.
+    pub shortcut: String,
+}
+
+impl ShortcutEdit {
+    pub fn title(&self) -> String {
+        format!("Keyboard shortcut — {}", self.label)
+    }
+}
+
+/// What happens in the open palette.
+#[derive(Clone, Debug)]
+pub enum PaletteMessage {
+    Search(String),
+    /// Selects the command at this place.
+    Select(usize),
+    SelectNext,
+    SelectPrevious,
+    RunSelected,
+    /// Asks for the shortcut of the command at this place.
+    EditShortcut(usize),
+    /// A shortcut was pressed, as [`shortcut_from_key`] writes it.
+    PressShortcut(String),
+    SaveShortcut,
+    RemoveShortcut,
+    CancelShortcut,
+}
+
+/// One command in the palette, as it is seen.
+#[derive(Clone, PartialEq)]
+pub struct PaletteRow {
+    pub item: Item,
+    pub is_selected: bool,
+    /// The page, which can be pinned and dragged to the hotbar.
+    pub page: Option<Page>,
+    pub is_pinned: bool,
+    pub shortcut: Option<String>,
+}
+
+impl PaletteRow {
+    pub fn pin_tip(&self) -> &'static str {
+        if self.is_pinned {
+            "Remove from hotbar"
+        } else {
+            "Add to hotbar"
+        }
+    }
+
+    pub fn shortcut_tip(&self) -> String {
+        match &self.shortcut {
+            Some(shortcut) => format!("Change shortcut ({shortcut})"),
+            None => "Add keyboard shortcut".to_string(),
+        }
+    }
+}
+
+impl Palette {
+    /// The place of the selected command among `count` of them.
+    pub fn selected(&self, count: usize) -> usize {
+        self.selected.min(count.saturating_sub(1))
+    }
+
+    pub fn search(&mut self, query: String) {
+        self.query = query;
+        self.selected = 0;
+    }
+
+    pub fn select(&mut self, place: usize) {
+        self.selected = place;
+    }
+
+    /// Moves the selection down or up, as far as there are commands.
+    pub fn select_next(&mut self, count: usize) {
+        self.selected = self.selected(count) + 1;
+        self.selected = self.selected(count);
+    }
+
+    pub fn select_previous(&mut self, count: usize) {
+        self.selected = self.selected(count).saturating_sub(1);
+    }
+
+    /// The rows to see. `is_pinned` and `shortcut` are asked for the key of a
+    /// command.
+    pub fn rows(
+        &self,
+        items: &[Item],
+        is_pinned: impl Fn(&str) -> bool,
+        shortcut: impl Fn(&str) -> Option<String>,
+    ) -> Vec<PaletteRow> {
+        let items = filter_items(items, &self.query);
+        let selected = self.selected(items.len());
+        let row = |(place, item): (usize, Item)| {
+            let key = item_key(&item.kind);
+            let page = if let ItemKind::Page(page) = &item.kind {
+                Some(page.clone())
+            } else {
+                None
+            };
+            PaletteRow {
+                is_selected: place == selected,
+                is_pinned: page.is_some() && is_pinned(&key),
+                shortcut: shortcut(&key),
+                page,
+                item,
+            }
+        };
+        items.into_iter().enumerate().map(row).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -404,5 +543,40 @@ mod tests {
         assert_eq!(press("k", Modifiers::SHIFT), None);
         assert_eq!(press("`", control), None);
         assert_eq!(press("p", control | Modifiers::SHIFT), None);
+    }
+
+    #[test]
+    fn the_palette_filters_and_moves_its_selection_within_the_results() {
+        let items = all_items(&["dev".to_string()], &[], Theme::Dark);
+        let mut palette = Palette::default();
+        let selected = |palette: &Palette| {
+            let rows = palette.rows(&items, |_| false, |_| None);
+            let row = rows.iter().find(|row| row.is_selected);
+            row.map(|row| row.item.label.clone())
+        };
+        assert_eq!(selected(&palette).as_deref(), Some("Go to Overview"));
+        palette.select_previous(items.len());
+        assert_eq!(selected(&palette).as_deref(), Some("Go to Overview"));
+        palette.select(items.len() - 1);
+        palette.select_next(items.len());
+        assert_eq!(selected(&palette).as_deref(), Some("Suggest a feature"));
+        palette.search("cluster D".into());
+        assert_eq!(selected(&palette).as_deref(), Some("Open cluster dev"));
+        palette.select_next(1);
+        assert_eq!(selected(&palette).as_deref(), Some("Open cluster dev"));
+        palette.search("nothing like this".into());
+        assert_eq!(selected(&palette), None);
+    }
+
+    #[test]
+    fn only_pages_can_be_pinned() {
+        let items = all_items(&["dev".to_string()], &[], Theme::Dark);
+        let rows = Palette::default().rows(&items, |_| true, |key| Some(key.to_string()));
+        let row = |label: &str| rows.iter().find(|row| row.item.label == label).unwrap();
+        let pods = row("Go to Pods");
+        assert_eq!((&pods.page, pods.is_pinned), (&Some(Page::Pods), true));
+        assert_eq!(pods.shortcut_tip(), "Change shortcut (page:pods)");
+        let cluster = row("Open cluster dev");
+        assert_eq!((&cluster.page, cluster.is_pinned), (&None, false));
     }
 }

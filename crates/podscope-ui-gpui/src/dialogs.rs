@@ -139,17 +139,17 @@ pub fn draw_panel(owner: &Owner, window: &mut Window, cx: &mut App) -> Vec<AnyEl
 }
 
 /// The frame of a dialog. Escape and a click beside it do the same as `cancel`.
-struct Modal {
-    id: &'static str,
-    title: SharedString,
-    width: f32,
-    cancel: Cancel,
+pub struct Modal {
+    pub id: &'static str,
+    pub title: SharedString,
+    pub width: f32,
+    pub cancel: Cancel,
     /// What has the focus when the dialog opens, if not the dialog itself.
-    focus: Option<FocusHandle>,
+    pub focus: Option<FocusHandle>,
 }
 
 impl Modal {
-    fn draw(
+    pub fn draw(
         self,
         body: impl IntoElement,
         buttons: Vec<AnyElement>,
@@ -206,7 +206,7 @@ impl Modal {
     }
 }
 
-fn cancel_button(cancel: &Cancel) -> AnyElement {
+pub fn cancel_button(cancel: &Cancel) -> AnyElement {
     let cancel = cancel.clone();
     button("cancel", "Cancel")
         .secondary()
@@ -214,7 +214,7 @@ fn cancel_button(cancel: &Cancel) -> AnyElement {
         .into_any_element()
 }
 
-fn text(text: impl Into<SharedString>, cx: &App) -> Div {
+pub fn text(text: impl Into<SharedString>, cx: &App) -> Div {
     let p = colors(cx);
     let text: SharedString = text.into();
     div()
@@ -223,7 +223,7 @@ fn text(text: impl Into<SharedString>, cx: &App) -> Div {
         .child(text)
 }
 
-fn error(text: String, cx: &App) -> Stateful<Div> {
+pub fn error(text: String, cx: &App) -> Stateful<Div> {
     let p = colors(cx);
     div()
         .id("dialog-error-scroll")

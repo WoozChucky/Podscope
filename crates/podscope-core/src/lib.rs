@@ -38,6 +38,7 @@ pub mod overview;
 pub mod page;
 pub mod palette;
 pub mod port_forward_view;
+pub mod processes;
 pub mod resource_table;
 pub mod restart;
 pub mod rows;

@@ -567,6 +567,17 @@ impl HotbarCommand {
         self.page.is_none() && self.prompt_id.is_none()
     }
 
+    /// The first entry of its menu, which does the same as a click.
+    pub fn use_label(&self) -> Option<&'static str> {
+        if self.page.is_some() {
+            Some("Open")
+        } else if self.prompt_id.is_some() {
+            Some("Run")
+        } else {
+            None
+        }
+    }
+
     pub fn tip(&self) -> String {
         let label = &self.label;
         if self.is_missing() {
@@ -574,6 +585,31 @@ impl HotbarCommand {
         } else {
             format!("{label} · Right-click to remove")
         }
+    }
+}
+
+/// The last entry of the menu of a command in the hotbar.
+pub const REMOVE_FROM_HOTBAR: &str = "Remove from Hotbar";
+pub const PREVIOUS_BANK: &str = "Previous Hotbar page";
+pub const NEXT_BANK: &str = "Next Hotbar page";
+
+pub const CLOSE_CLUSTER_TAB: &str = "Close cluster tab";
+pub const NEW_WINDOW_TIP: &str = "Open the current view group in a new window";
+pub const ASK_AI: &str = "Ask AI";
+
+pub fn split_tip(is_split: bool) -> &'static str {
+    if is_split {
+        "Close split view"
+    } else {
+        "Split view side by side"
+    }
+}
+
+pub fn ask_ai_tip(is_connected: bool) -> &'static str {
+    if is_connected {
+        "Ask AI (Podscope AI assistant)"
+    } else {
+        "Connect to a cluster to use Ask AI"
     }
 }
 

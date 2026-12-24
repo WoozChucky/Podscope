@@ -8,7 +8,7 @@ use std::time::Duration;
 use keyboard_types::{Code, Key, Modifiers};
 use podscope_ai as ai;
 
-use crate::clusters::{self, RemoveTarget};
+use crate::clusters::{self, AddKubeconfig, ClusterCommand, RemoveTarget};
 use crate::discovery::{self, NavEntry};
 use crate::dock::{Dock, DockMenuAction, DockRequest, DockTab};
 use crate::k8s::{self, ClusterConn, ContextInfo, Contexts, Problem};
@@ -16,7 +16,9 @@ use crate::links;
 use crate::model::{Context, Model};
 use crate::navigation::{self, HotbarCommand, TabView};
 use crate::page::Page;
-use crate::palette::{self, BuiltInShortcut, Item, ItemKind};
+use crate::palette::{
+    self, BuiltInShortcut, Item, ItemKind, Palette, PaletteMessage, PaletteRow, ShortcutEdit,
+};
 use crate::rows;
 use crate::settings::{self, AiSettings, BackgroundPrompt, ClusterPref, PromptShortcut, Theme};
 use crate::workspace::{
@@ -36,16 +38,40 @@ pub enum Dialog {
     },
     RemoveCluster {
         target: RemoveTarget,
+        /// The context that takes over as the current one of the file.
+        new_current: Option<String>,
         error: Option<String>,
         is_busy: bool,
     },
     /// Name and color of the cluster with this context.
-    ClusterSettings(String),
+    ClusterSettings {
+        context: String,
+        /// The name as it is typed.
+        name: String,
+    },
     IconColor(String),
     BackgroundPrompts {
         shortcuts: Vec<PromptShortcut>,
         has_provider: bool,
     },
+}
+
+/// What a front end can lack. One that has everything never says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Feature {
+    AskAi,
+    SplitView,
+    SeparateWindows,
+}
+
+impl Feature {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AskAi => "Ask AI",
+            Self::SplitView => "Split view",
+            Self::SeparateWindows => "Separate windows",
+        }
+    }
 }
 
 /// The Ask AI drawer, as the window sees it.
@@ -94,9 +120,12 @@ pub struct MainWindow {
     pub hotbar: Vec<Option<String>>,
     pub shortcuts: HashMap<String, String>,
     pub prompts: Vec<BackgroundPrompt>,
-    pub is_palette_open: bool,
+    /// The palette, if it is open.
+    pub palette: Option<Palette>,
     pub dialog: Option<Dialog>,
     pub ask: Ask,
+    /// What the front end does not have yet. It is told when the user asks for it.
+    pub missing: &'static [Feature],
     /// The open groups of the navigator, by context.
     expanded: HashMap<String, Vec<String>>,
     hotbar_bank: usize,
@@ -123,22 +152,29 @@ pub enum WindowMessage {
     PickNamespaces(Vec<String>),
 
     // Kubeconfigs and how clusters look
-    AskForKubeconfig,
+    AddKubeconfig(AddKubeconfig),
     PasteKubeconfig(String),
     Pasted(Result<PathBuf, String>),
     AddFiles(Vec<PathBuf>),
     ForgetFile(PathBuf),
     AskToRemove(String),
     CanRemove(RemoveTarget),
-    /// Removes the cluster of the dialog. Another context can take over as the
-    /// current one of its file.
-    Remove(Option<String>),
+    /// Another context takes over as the current one of the file.
+    ChooseCurrent(Option<String>),
+    /// Removes the cluster of the dialog.
+    Remove,
     /// The added file that has no contexts any more, if any.
     Removed(String, Result<Option<PathBuf>, String>),
     EditCluster(String),
     PickColor(String),
+    /// The name in the dialog changed. It is not saved yet.
+    TypeName(String),
+    /// Gives the cluster of the dialog the name that was typed.
+    SaveName,
     Rename(String, String),
     Color(String, Option<String>),
+    /// Runs a command of the menu of this cluster.
+    Cluster(String, ClusterCommand),
     CloseDialog,
 
     // Pages of the cluster in front. `true` is the right side, which is the
@@ -170,6 +206,7 @@ pub enum WindowMessage {
     SetShortcut(String, Option<String>),
     /// Opens or closes the palette.
     Palette(bool),
+    InPalette(PaletteMessage),
     Run(ItemKind),
     ToggleTheme,
 
@@ -203,9 +240,21 @@ pub enum WindowMessage {
     DeletePrompt(String),
 }
 
+impl HotbarCommand {
+    /// What a click on it does. Nothing if it is missing.
+    pub fn message(&self) -> Option<WindowMessage> {
+        let show = self.page.clone().map(M::ShowPage);
+        show.or_else(|| self.prompt_id.clone().map(M::RunSavedPrompt))
+    }
+}
+
 pub enum WindowRequest {
     OpenUrl(&'static str),
     OpenWindow(Box<SeparateWindow>),
+    /// Lets the user choose kubeconfigs, for [`WindowMessage::AddFiles`].
+    PickKubeconfigs,
+    /// The front end does not have this yet.
+    NotYet(Feature),
 }
 
 type Cx = Context<MainWindow>;
@@ -371,6 +420,27 @@ impl MainWindow {
         command
     }
 
+    /// The color to start from when the user picks one for a cluster.
+    pub fn cluster_color(&self, context: &str) -> String {
+        let pref = self.prefs.get(context);
+        clusters::initial_color(pref.and_then(|pref| pref.color.clone()))
+    }
+
+    /// The commands to see in the palette.
+    pub fn palette_rows(&self) -> Vec<PaletteRow> {
+        let Some(palette) = &self.palette else {
+            return Vec::new();
+        };
+        let is_pinned = |key: &str| self.hotbar.iter().flatten().any(|pinned| pinned == key);
+        let shortcut = |key: &str| self.shortcuts.get(key).cloned();
+        palette.rows(&self.commands(), is_pinned, shortcut)
+    }
+
+    /// Whether the command whose shortcut is being changed has one.
+    pub fn has_shortcut(&self, edit: &ShortcutEdit) -> bool {
+        self.shortcuts.contains_key(&edit.command)
+    }
+
     /// Why a prompt cannot run in the background now.
     pub fn prompt_problem(&self, has_provider: bool) -> Option<&'static str> {
         if self.connection().is_none() {
@@ -387,7 +457,7 @@ impl MainWindow {
     /// What a key does wherever the focus is.
     pub fn shortcut(&self, code: Code, key: Key, modifiers: Modifiers) -> Option<WindowMessage> {
         match palette::built_in_shortcut(code, modifiers) {
-            Some(BuiltInShortcut::Palette) => return Some(M::Palette(!self.is_palette_open)),
+            Some(BuiltInShortcut::Palette) => return Some(M::Palette(self.palette.is_none())),
             Some(BuiltInShortcut::Prompts) => return Some(M::ShowPrompts),
             None => {}
         }
@@ -399,6 +469,15 @@ impl MainWindow {
     }
 
     // ------------------------------------------------------- to change it ---
+
+    /// Says so if the front end does not have `feature`.
+    fn lacks(&self, feature: Feature, cx: &mut Cx) -> bool {
+        let is_missing = self.missing.contains(&feature);
+        if is_missing {
+            cx.request(WindowRequest::NotYet(feature));
+        }
+        is_missing
+    }
 
     fn tab_mut(&mut self) -> Option<&mut Tab> {
         self.tabs.get_mut(self.active)
@@ -575,9 +654,10 @@ impl MainWindow {
         });
     }
 
-    fn remove(&mut self, new_current: Option<String>, cx: &mut Cx) {
+    fn remove(&mut self, cx: &mut Cx) {
         let Some(Dialog::RemoveCluster {
             target,
+            new_current,
             error,
             is_busy,
         }) = &mut self.dialog
@@ -593,6 +673,7 @@ impl MainWindow {
             return;
         };
         (*error, *is_busy) = (None, true);
+        let new_current = new_current.clone();
         cx.start("remove", move |out| async move {
             let work = move || clusters::remove_context(&context, new_current.as_deref());
             let result = blocking(work).await;
@@ -625,6 +706,85 @@ impl MainWindow {
         }
         self.change_pref(name, cx, |pref| *pref = ClusterPref::default());
         self.read_contexts(cx);
+    }
+
+    /// Runs a command of the menu of a cluster.
+    fn run_cluster_command(&mut self, context: String, command: ClusterCommand, cx: &mut Cx) {
+        let message = match command {
+            ClusterCommand::Settings => M::EditCluster(context),
+            ClusterCommand::Remove => M::AskToRemove(context),
+            ClusterCommand::PickColor => M::PickColor(context),
+            ClusterCommand::ResetColor => M::Color(context, None),
+            ClusterCommand::CloseTab(id) => M::CloseCluster(id),
+            ClusterCommand::CloseTabs(id, action) => M::CloseClusters(id, action),
+        };
+        self.update(message, cx);
+    }
+
+    fn edit_cluster(&mut self, context: String) {
+        let pref = self.prefs.get(&context);
+        let name = pref.and_then(|pref| pref.display_name.clone());
+        self.dialog = Some(Dialog::ClusterSettings {
+            context,
+            name: name.unwrap_or_default(),
+        });
+    }
+
+    fn save_name(&mut self, cx: &mut Cx) {
+        let Some(Dialog::ClusterSettings { context, name }) = &self.dialog else {
+            return;
+        };
+        let (context, name) = (context.clone(), name.trim().to_string());
+        let pref = self.prefs.get(&context);
+        let saved = pref.and_then(|pref| pref.display_name.as_deref());
+        if saved.unwrap_or_default() != name {
+            self.update(M::Rename(context, name), cx);
+        }
+    }
+
+    fn update_palette(&mut self, message: PaletteMessage, cx: &mut Cx) {
+        use PaletteMessage as P;
+        let rows = self.palette_rows();
+        let Some(palette) = &mut self.palette else {
+            return;
+        };
+        match message {
+            P::Search(query) => palette.search(query),
+            P::Select(place) => palette.select(place),
+            P::SelectNext => palette.select_next(rows.len()),
+            P::SelectPrevious => palette.select_previous(rows.len()),
+            P::RunSelected => {
+                if let Some(row) = rows.into_iter().find(|row| row.is_selected) {
+                    self.run_command(row.item.kind, cx);
+                }
+            }
+            P::EditShortcut(place) => {
+                palette.editing = rows.into_iter().nth(place).map(|row| ShortcutEdit {
+                    command: palette::item_key(&row.item.kind),
+                    label: row.item.label,
+                    shortcut: row.shortcut.unwrap_or_default(),
+                });
+            }
+            P::PressShortcut(shortcut) => {
+                if let Some(edit) = &mut palette.editing {
+                    edit.shortcut = shortcut;
+                }
+            }
+            P::SaveShortcut => {
+                if let Some(edit) = palette.editing.take() {
+                    let shortcut = edit.shortcut.trim().to_string();
+                    if !shortcut.is_empty() {
+                        self.update(M::SetShortcut(edit.command, Some(shortcut)), cx);
+                    }
+                }
+            }
+            P::RemoveShortcut => {
+                if let Some(edit) = palette.editing.take() {
+                    self.update(M::SetShortcut(edit.command, None), cx);
+                }
+            }
+            P::CancelShortcut => palette.editing = None,
+        }
     }
 
     fn save_hotbar(&mut self, cx: &mut Cx) {
@@ -699,18 +859,23 @@ impl MainWindow {
     }
 
     fn run_command(&mut self, command: ItemKind, cx: &mut Cx) {
-        self.is_palette_open = false;
+        self.palette = None;
         match command {
             ItemKind::Page(page) => self.update(M::ShowPage(page), cx),
             ItemKind::Cluster(name) => self.open_cluster(name, cx),
             ItemKind::ToggleTheme => self.update(M::ToggleTheme, cx),
             ItemKind::ToggleSplit => self.update(M::ToggleSplit, cx),
-            ItemKind::AskAi => self.ask.open(),
-            ItemKind::RunPromptInBackground => cx.start("prompts", |out| async move {
-                if let Some(ai) = blocking(settings::load_ai).await {
-                    out.send(M::BackgroundPrompts(Box::new(ai)));
+            ItemKind::AskAi => self.update(M::OpenAsk, cx),
+            ItemKind::RunPromptInBackground => {
+                if self.lacks(Feature::AskAi, cx) {
+                    return;
                 }
-            }),
+                cx.start("prompts", |out| async move {
+                    if let Some(ai) = blocking(settings::load_ai).await {
+                        out.send(M::BackgroundPrompts(Box::new(ai)));
+                    }
+                });
+            }
             ItemKind::ReportProblem => cx.request(WindowRequest::OpenUrl(links::REPORT_PROBLEM)),
             ItemKind::SuggestFeature => cx.request(WindowRequest::OpenUrl(links::SUGGEST_FEATURE)),
         }
@@ -790,7 +955,8 @@ impl Model for MainWindow {
                 }
             }
 
-            M::AskForKubeconfig => {
+            M::AddKubeconfig(AddKubeconfig::Files) => cx.request(WindowRequest::PickKubeconfigs),
+            M::AddKubeconfig(AddKubeconfig::Paste) => {
                 self.dialog = Some(Dialog::PasteKubeconfig {
                     error: None,
                     is_busy: false,
@@ -817,13 +983,26 @@ impl Model for MainWindow {
             M::CanRemove(target) => {
                 self.dialog = Some(Dialog::RemoveCluster {
                     target,
+                    new_current: None,
                     error: None,
                     is_busy: false,
                 });
             }
-            M::Remove(new_current) => self.remove(new_current, cx),
+            M::ChooseCurrent(name) => {
+                if let Some(Dialog::RemoveCluster { new_current, .. }) = &mut self.dialog {
+                    *new_current = name;
+                }
+            }
+            M::Remove => self.remove(cx),
             M::Removed(name, result) => self.removed(name, result, cx),
-            M::EditCluster(name) => self.dialog = Some(Dialog::ClusterSettings(name)),
+            M::EditCluster(name) => self.edit_cluster(name),
+            M::TypeName(typed) => {
+                if let Some(Dialog::ClusterSettings { name, .. }) = &mut self.dialog {
+                    *name = typed;
+                }
+            }
+            M::SaveName => self.save_name(cx),
+            M::Cluster(context, command) => self.run_cluster_command(context, command, cx),
             M::PickColor(name) => self.dialog = Some(Dialog::IconColor(name)),
             M::Rename(name, display) => self.change_pref(name, cx, |pref| {
                 pref.display_name = Some(display).filter(|display| !display.is_empty());
@@ -861,6 +1040,9 @@ impl Model for MainWindow {
                 }
             }
             M::ToggleSplit => {
+                if self.lacks(Feature::SplitView, cx) {
+                    return;
+                }
                 if let Some(tab) = self.tab_mut() {
                     tab.toggle_split();
                 }
@@ -876,6 +1058,9 @@ impl Model for MainWindow {
                 }
             }
             M::OpenSeparateWindow => {
+                if self.lacks(Feature::SeparateWindows, cx) {
+                    return;
+                }
                 if let Some(window) = self.tab().and_then(Tab::separate_window) {
                     cx.request(WindowRequest::OpenWindow(Box::new(window)));
                 }
@@ -913,7 +1098,11 @@ impl Model for MainWindow {
                 let shortcuts = self.shortcuts.clone();
                 cx.save(move || settings::save_keyboard_shortcuts(&shortcuts));
             }
-            M::Palette(is_open) => self.is_palette_open = is_open,
+            M::Palette(true) => {
+                self.palette.get_or_insert_with(Palette::default);
+            }
+            M::Palette(false) => self.palette = None,
+            M::InPalette(message) => self.update_palette(message, cx),
             M::Run(command) => self.run_command(command, cx),
             M::ToggleTheme => {
                 let theme = match self.theme {
@@ -939,13 +1128,23 @@ impl Model for MainWindow {
             M::MinimizeDock(is_minimized) => self.dock.is_minimized = is_minimized,
             M::DockHeight(height) => self.dock.height = height,
 
-            M::OpenAsk => self.ask.open(),
+            M::OpenAsk => {
+                if !self.lacks(Feature::AskAi, cx) {
+                    self.ask.open();
+                }
+            }
             M::CloseAsk => self.ask.is_open = false,
             M::ShowPrompts => {
+                if self.lacks(Feature::AskAi, cx) {
+                    return;
+                }
                 self.ask.open();
                 self.ask.show_prompts += 1;
             }
             M::AskAbout(seed) => {
+                if self.lacks(Feature::AskAi, cx) {
+                    return;
+                }
                 self.ask.seed = self.ask.next(seed);
                 self.ask.open();
             }
@@ -962,11 +1161,16 @@ impl Model for MainWindow {
                     self.update(M::RunPrompt(prompt), cx);
                 }
             }
-            M::RunPrompt(prompt) => cx.start("prompt", |out| async move {
-                if let Some(ai) = blocking(settings::load_ai).await {
-                    out.send(M::CanRunPrompt(prompt, ai::is_configured(&ai)));
+            M::RunPrompt(prompt) => {
+                if self.lacks(Feature::AskAi, cx) {
+                    return;
                 }
-            }),
+                cx.start("prompt", |out| async move {
+                    if let Some(ai) = blocking(settings::load_ai).await {
+                        out.send(M::CanRunPrompt(prompt, ai::is_configured(&ai)));
+                    }
+                });
+            }
             M::CanRunPrompt(prompt, has_provider) => {
                 let message = prompt.trim().to_string();
                 if message.is_empty() || self.prompt_problem(has_provider).is_some() {
@@ -1229,7 +1433,7 @@ mod tests {
         assert!(send(&mut window, M::PasteKubeconfig(text.into()))
             .started()
             .is_empty());
-        send(&mut window, M::AskForKubeconfig);
+        send(&mut window, M::AddKubeconfig(AddKubeconfig::Paste));
         send(&mut window, M::PasteKubeconfig("nope: [".into()));
         let error = |window: &MainWindow| match &window.dialog {
             Some(Dialog::PasteKubeconfig { error, .. }) => error.clone(),
@@ -1264,8 +1468,8 @@ mod tests {
             other_contexts: Vec::new(),
         };
         send(&mut window, M::CanRemove(target));
-        assert_eq!(send(&mut window, M::Remove(None)).started(), ["remove"]);
-        assert!(send(&mut window, M::Remove(None)).started().is_empty());
+        assert_eq!(send(&mut window, M::Remove).started(), ["remove"]);
+        assert!(send(&mut window, M::Remove).started().is_empty());
         send(&mut window, M::Removed("a".into(), Err("locked".into())));
         assert!(matches!(&window.dialog,
             Some(Dialog::RemoveCluster { error: Some(e), is_busy: false, .. }) if e == "locked"));
@@ -1291,6 +1495,13 @@ mod tests {
         assert_eq!(commands[0].as_ref().unwrap().label, "Overview");
         assert!(commands[1].as_ref().unwrap().is_missing());
         assert_eq!(commands[3].as_ref().unwrap().page, Some(Page::Pods));
+        let use_label = |place: usize| commands[place].as_ref().unwrap().use_label();
+        assert_eq!((use_label(1), use_label(3)), (None, Some("Open")));
+        assert!(commands[1].as_ref().unwrap().message().is_none());
+        assert!(matches!(
+            commands[3].as_ref().unwrap().message(),
+            Some(M::ShowPage(Page::Pods))
+        ));
         assert_eq!((commands.len(), window.hotbar_banks()), (HOTBAR_BANK, 1));
         send(&mut window, M::TogglePin("page:pods".into()));
         assert_eq!(window.hotbar.len(), 2);
@@ -1328,10 +1539,8 @@ mod tests {
         let mut window = window(&["a"]);
         send(&mut window, M::Palette(true));
         send(&mut window, M::Run(ItemKind::Page(Page::Pods)));
-        assert_eq!(
-            (window.is_palette_open, window.page()),
-            (false, Some(&Page::Pods))
-        );
+        assert!(window.palette.is_none());
+        assert_eq!(window.page(), Some(&Page::Pods));
         assert_eq!(window.tab().unwrap().nav_history, ["Overview", "Pods"]);
         let mut cx = send(&mut window, M::Run(ItemKind::ReportProblem));
         let requests = cx.take_requests();
@@ -1416,5 +1625,117 @@ mod tests {
             (Some("a"), Some(&Page::Nodes))
         );
         assert!(window.connection().is_some());
+    }
+
+    #[test]
+    fn the_palette_runs_what_is_selected() {
+        let mut window = window(&["a"]);
+        assert!(window.palette_rows().is_empty());
+        let palette = |window: &mut MainWindow, message| send(window, M::InPalette(message));
+        palette(&mut window, PaletteMessage::RunSelected);
+        assert_eq!(
+            window.page(),
+            Some(&Page::Overview),
+            "the palette is closed"
+        );
+        send(&mut window, M::Palette(true));
+        palette(&mut window, PaletteMessage::Search("replica".into()));
+        palette(&mut window, PaletteMessage::SelectNext);
+        palette(&mut window, PaletteMessage::RunSelected);
+        assert!(window.palette.is_none());
+        assert_eq!(window.page(), Some(&Page::ReplicaSets));
+        // It opens empty each time.
+        send(&mut window, M::Palette(true));
+        assert_eq!(window.palette, Some(Palette::default()));
+    }
+
+    #[test]
+    fn a_shortcut_is_saved_only_when_asked() {
+        let mut window = window(&["a"]);
+        let key = palette::page_key(&Page::Pods);
+        let edit = |window: &mut MainWindow, messages: &[PaletteMessage]| {
+            send(window, M::Palette(true));
+            let start = [
+                PaletteMessage::Search("go to pods".into()),
+                PaletteMessage::EditShortcut(0),
+            ];
+            for message in start.iter().chain(messages) {
+                send(window, M::InPalette(message.clone()));
+            }
+            window.shortcuts.get(&key).cloned()
+        };
+        use PaletteMessage as P;
+        let press = P::PressShortcut("Ctrl+K".into());
+        assert_eq!(edit(&mut window, &[P::SaveShortcut]), None);
+        assert_eq!(edit(&mut window, &[press.clone(), P::CancelShortcut]), None);
+        let saved = edit(&mut window, &[press, P::SaveShortcut]);
+        assert_eq!(saved.as_deref(), Some("Ctrl+K"));
+        edit(&mut window, &[]);
+        let editing = window.palette.as_ref().unwrap().editing.clone().unwrap();
+        assert_eq!(editing.shortcut, "Ctrl+K");
+        assert_eq!(editing.title(), "Keyboard shortcut — Go to Pods");
+        assert!(window.has_shortcut(&editing));
+        assert_eq!(edit(&mut window, &[P::RemoveShortcut]), None);
+    }
+
+    #[test]
+    fn a_name_counts_when_it_is_saved() {
+        let mut window = window(&["a"]);
+        let menu = |command| M::Cluster("a".into(), command);
+        send(&mut window, menu(ClusterCommand::Settings));
+        send(&mut window, M::TypeName(" Alpha ".into()));
+        assert_eq!(window.cluster_name("a"), "a");
+        send(&mut window, M::SaveName);
+        assert_eq!(window.cluster_name("a"), "Alpha");
+        send(&mut window, M::Color("a".into(), Some("#112233".into())));
+        assert_eq!(window.cluster_color("a"), "#112233");
+        send(&mut window, menu(ClusterCommand::ResetColor));
+        assert_eq!(window.cluster_color("a"), clusters::DEFAULT_COLOR);
+
+        send(&mut window, menu(ClusterCommand::Settings));
+        assert!(matches!(&window.dialog,
+            Some(Dialog::ClusterSettings { name, .. }) if name == "Alpha"));
+        send(&mut window, M::TypeName("  ".into()));
+        send(&mut window, M::SaveName);
+        assert_eq!(window.cluster_name("a"), "a");
+        assert!(window.prefs.is_empty());
+    }
+
+    #[test]
+    fn a_front_end_says_what_it_lacks_and_does_nothing_else() {
+        let mut window = connected(&["a"]);
+        window.missing = &[Feature::AskAi, Feature::SplitView, Feature::SeparateWindows];
+        let seed = AskSeed {
+            message: "why".into(),
+            instruction: None,
+            resource: None,
+        };
+        for (message, feature) in [
+            (M::OpenAsk, Feature::AskAi),
+            (M::ShowPrompts, Feature::AskAi),
+            (M::AskAbout(seed), Feature::AskAi),
+            (M::RunPrompt("check".into()), Feature::AskAi),
+            (M::Run(ItemKind::AskAi), Feature::AskAi),
+            (M::Run(ItemKind::RunPromptInBackground), Feature::AskAi),
+            (M::Run(ItemKind::ToggleSplit), Feature::SplitView),
+            (M::OpenSeparateWindow, Feature::SeparateWindows),
+        ] {
+            let mut cx = send(&mut window, message);
+            assert!(cx.started().is_empty());
+            let requests = cx.take_requests();
+            assert!(matches!(requests[..], [WindowRequest::NotYet(asked)] if asked == feature));
+        }
+        assert!(!window.ask.was_opened && window.tabs[0].split_page.is_none());
+    }
+
+    #[test]
+    fn kubeconfigs_are_pasted_or_chosen() {
+        let mut window = window(&["a"]);
+        let mut cx = send(&mut window, M::AddKubeconfig(AddKubeconfig::Files));
+        assert!(matches!(
+            cx.take_requests()[..],
+            [WindowRequest::PickKubeconfigs]
+        ));
+        assert!(window.dialog.is_none());
     }
 }

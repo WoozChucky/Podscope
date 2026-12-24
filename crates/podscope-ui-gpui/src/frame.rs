@@ -3,43 +3,45 @@
 use futures::StreamExt;
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{IconName, Sizable, TitleBar, WindowExt};
+use gpui_kit::component::{Sizable, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use podscope_core::clipboard::copy;
+use podscope_core::clusters::PICK_FILES;
 use podscope_core::integration_table::{IntegrationMessage, IntegrationTable, Source};
 use podscope_core::k8s::ClusterConn;
-use podscope_core::main_window::{MainWindow, WindowMessage as W, WindowRequest};
+use podscope_core::main_window::{Feature, MainWindow, WindowMessage as W, WindowRequest};
 use podscope_core::model::Model;
-use podscope_core::navigation::{
-    connection_hint, connection_label, namespace_scope_label, toggle_namespace, window_title,
-    TabView,
-};
+use podscope_core::navigation::{connection_hint, window_title};
 use podscope_core::notice;
 use podscope_core::object_menu::{Jump, JumpTo};
 use podscope_core::object_panel::{PanelMessage, PanelRequest};
 use podscope_core::page::Page;
 use podscope_core::port_forward_view::ForwardsMessage;
 use podscope_core::resource_table::{ResourceTable, TableMessage as M};
-use podscope_core::restart::restart_into;
+use podscope_core::update_view::{Updates, BUSY};
 use podscope_core::workspace::{ConnState, Tab, ViewCloseAction};
 use podscope_integrations::eso::EsoView;
 use podscope_integrations::flux::FluxView;
-use podscope_settings::Theme;
 
 use crate::dashboards::{self, DashboardPage};
 use crate::dock::DockPanel;
 use crate::integration_list::IntegrationList;
 use crate::metrics_page::MetricsPage;
+use crate::missing::USE_WEB;
+use crate::overlays::Overlays;
 use crate::overview::{Leave, OverviewPage};
 use crate::part::Part;
 use crate::port_forwards::{self, ForwardsPage};
 use crate::resource_list::ResourceList;
 use crate::sidebar::Sidebar;
+use crate::status_bar::StatusBar;
 use crate::theme::{self, colors};
-use crate::widgets::{button, class_color, column, dot, focus_line, hint, loading, outcome, row};
+use crate::title_bar::TopBar;
+use crate::widgets::{button, column, focus_line, loading, outcome, row, sends};
+use crate::{about, missing};
 
 /// What the window shows and what can be done in it.
 pub type Main = Entity<Part<MainWindow>>;
@@ -73,8 +75,11 @@ enum PageView {
 
 pub struct Frame {
     main: Main,
+    title_bar: Entity<TopBar>,
     sidebar: Entity<Sidebar>,
     dock: Entity<DockPanel>,
+    status_bar: Entity<StatusBar>,
+    overlays: Entity<Overlays>,
     open: Option<Open>,
     /// What the next page shows first.
     arrive: Option<JumpTo>,
@@ -85,16 +90,42 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub fn new(model: MainWindow, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        mut model: MainWindow,
+        updates: Updates,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         theme::apply(model.theme, cx);
-        let on_request = |_: &mut Part<MainWindow>, request, cx: &mut Context<_>| match request {
-            WindowRequest::OpenUrl(url) => cx.open_url(url),
-            // Nothing here asks for one yet.
-            WindowRequest::OpenWindow(_) => {}
+        model.missing = missing::FEATURES;
+        let own = window.window_handle();
+        let on_request = move |_: &mut Part<MainWindow>, request, cx: &mut Context<_>| {
+            match request {
+                WindowRequest::OpenUrl(url) => cx.open_url(url),
+                WindowRequest::PickKubeconfigs => pick_kubeconfigs(cx),
+                WindowRequest::NotYet(feature) => {
+                    let main = cx.entity();
+                    let tell = move |cx: &mut App| {
+                        let tell = |_, window: &mut Window, cx: &mut App| {
+                            missing::tell(feature, &main, window, cx);
+                        };
+                        // The window can be gone by then.
+                        let _ = own.update(cx, tell);
+                    };
+                    cx.defer(tell);
+                }
+                // The core says that these are missing.
+                WindowRequest::OpenWindow(_) => {}
+            }
         };
         let main = cx.new(|cx| Part::new(model, on_request, cx));
+        let updates = about::updates(updates, cx);
+        window.on_window_should_close(cx, may_close);
+        let title_bar = cx.new(|cx| TopBar::new(main.clone(), cx));
         let sidebar = cx.new(|cx| Sidebar::new(main.clone(), cx));
         let dock = cx.new(|cx| DockPanel::new(main.clone(), window, cx));
+        let status_bar = cx.new(|cx| StatusBar::new(main.clone(), updates.clone(), cx));
+        let overlays = cx.new(|cx| Overlays::new(main.clone(), updates, window, cx));
         let mut notices = notice::subscribe();
         let _notices = cx.spawn_in(window, async move |this, cx| {
             while let Some(notice) = notices.next().await {
@@ -114,8 +145,11 @@ impl Frame {
         Self {
             _main: cx.observe_in(&main, window, Self::main_changed),
             main,
+            title_bar,
             sidebar,
             dock,
+            status_bar,
+            overlays,
             open: None,
             arrive: None,
             problem: None,
@@ -139,6 +173,18 @@ impl Frame {
     #[cfg(test)]
     pub fn main(&self) -> Main {
         self.main.clone()
+    }
+
+    /// The updates and the background processes.
+    #[cfg(test)]
+    pub fn parts(
+        &self,
+        cx: &App,
+    ) -> (
+        about::Update,
+        Entity<Part<podscope_core::processes::Processes>>,
+    ) {
+        self.status_bar.read(cx).parts()
     }
 
     /// Opens the page that is to be seen now.
@@ -339,21 +385,9 @@ impl Frame {
         self.main.update(cx, |main, cx| main.send(message, cx));
     }
 
-    fn sends(
-        &self,
-        message: impl Fn() -> W + 'static,
-    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
-        let main = self.main.clone();
-        move |_, _, cx| {
-            // A button in a tab is not a click on the tab.
-            cx.stop_propagation();
-            main.update(cx, |main, cx| main.send(message(), cx));
-        }
-    }
-
     /// Closes Podscope and opens it with the web interface on this page.
     fn use_web(&mut self, page: Page, cx: &mut Context<Self>) {
-        match restart_into("web", &page) {
+        match missing::start_web(&page) {
             Ok(()) => cx.quit(),
             Err(text) => self.problem = Some(text),
         }
@@ -390,117 +424,6 @@ impl Frame {
         })
     }
 
-    fn close_button(&self, tip: &'static str, message: impl Fn() -> W + 'static) -> Button {
-        Button::new("close")
-            .ghost()
-            .with_size(px(18.0))
-            .label("✕")
-            .text_size(px(10.0))
-            .accessibility_label(tip)
-            .tooltip(tip)
-            .on_click(self.sends(message))
-    }
-
-    fn cluster_tab(
-        &self,
-        place: usize,
-        count: usize,
-        tab: TabView,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let p = colors(cx);
-        let id = tab.id;
-        let color = tab.color.and_then(|c| Rgba::try_from(c.as_str()).ok());
-        let (text, bg, border) = match tab.active {
-            true => (p.text_primary, p.active_bg, p.border),
-            false => (p.text_dimmed, p.bg_primary, p.border_faint),
-        };
-        let strip = row()
-            .id(SharedString::from(format!("cluster-tab-{id}")))
-            .test_support()
-            .role(Role::Tab)
-            .aria_label(tab.display.clone())
-            .aria_selected(tab.active)
-            .tab_index(0)
-            .flex_none()
-            .h(px(26.0))
-            .gap(px(6.0))
-            .pl(px(8.0))
-            .pr(px(4.0))
-            .border_1()
-            .border_color(rgba(border))
-            .rounded(px(3.0))
-            .bg(rgba(bg))
-            .text_color(rgba(text))
-            .text_size(px(12.0))
-            .cursor_pointer()
-            .hover(|style| style.text_color(rgba(p.text_primary)))
-            .focus_visible(|style| style.shadow(focus_line(p)))
-            .tooltip(hint(tab.context))
-            // Otherwise the title bar moves the window.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(self.sends(move || W::SelectCluster(id)))
-            .child(
-                div()
-                    .child("⬢")
-                    .when_some(color, |this, color| this.text_color(color)),
-            )
-            .child(div().max_w(px(240.0)).truncate().child(tab.display))
-            .child(self.close_button("Close cluster tab", move || W::CloseCluster(id)));
-        self.close_menu(strip, place, count, move |action| {
-            W::CloseClusters(id, action)
-        })
-    }
-
-    fn title_bar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let p = colors(cx);
-        let tabs = self.main.read(cx).model().tab_views();
-        let count = tabs.len();
-        let tabs = tabs.into_iter().enumerate();
-        let tabs = tabs.map(|(place, tab)| self.cluster_tab(place, count, tab, cx));
-        let tabs: Vec<_> = tabs.map(IntoElement::into_any_element).collect();
-        let (icon, tip) = match theme::current(cx) {
-            Theme::Dark => (IconName::Sun, "Switch to light theme"),
-            Theme::Light => (IconName::Moon, "Switch to dark theme"),
-        };
-        TitleBar::new()
-            .h(px(40.0))
-            .bg(rgba(p.bg_main))
-            .child(
-                row()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex_none()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgba(p.text_accent))
-                            .child("Podscope"),
-                    )
-                    .child(
-                        row()
-                            .id("cluster-tabs")
-                            .role(Role::TabList)
-                            .aria_label("Clusters")
-                            .overflow_x_scroll()
-                            .gap(px(6.0))
-                            .children(tabs),
-                    ),
-            )
-            .child(
-                Button::new("theme")
-                    .ghost()
-                    .small()
-                    .mr(px(8.0))
-                    .icon(icon)
-                    .accessibility_label(tip)
-                    .tooltip(tip)
-                    .on_click(self.sends(|| W::ToggleTheme)),
-            )
-    }
-
     /// The tabs of the open pages.
     fn page_tabs(&self, tab: &Tab, cx: &Context<Self>) -> impl IntoElement {
         let p = colors(cx);
@@ -533,9 +456,11 @@ impl Frame {
                 })
                 .hover(|style| style.bg(rgba(p.hover)).text_color(rgba(p.text_primary)))
                 .focus_visible(|style| style.shadow(focus_line(p)))
-                .on_click(self.sends(move || W::ShowViewTab(true, shown.clone())))
+                .on_click(sends(&self.main, move || {
+                    W::ShowViewTab(true, shown.clone())
+                }))
                 .child(div().flex_1().truncate().child(title))
-                .child(self.close_button("Close view tab", move || {
+                .child(close_button(&self.main, "Close view tab", move || {
                     W::CloseViewTab(true, closed.clone())
                 }));
             let menu = move |action| W::CloseViewTabs(true, anchor.clone(), action);
@@ -558,83 +483,6 @@ impl Frame {
             .children(tabs)
     }
 
-    /// The namespaces to show, to choose from.
-    fn namespaces(&self, tab: &Tab) -> impl IntoElement {
-        let label = namespace_scope_label(&tab.ns_filter);
-        let (all, chosen) = (tab.namespaces.clone(), tab.ns_filter.clone());
-        let main = self.main.clone();
-        button("namespaces", format!("{label} ▾"))
-            .ghost()
-            .xsmall()
-            .accessibility_label(format!("Namespaces: {label}"))
-            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-                let pick = |menu: component::menu::PopupMenu, label: &str, is_on, names: Vec<_>| {
-                    let main = main.clone();
-                    let item = PopupMenuItem::new(label.to_string()).checked(is_on);
-                    menu.item(item.on_click(move |_, _, cx| {
-                        let names = names.clone();
-                        main.update(cx, |main, cx| main.send(W::PickNamespaces(names), cx));
-                    }))
-                };
-                let menu = menu.scrollable(true).max_h(px(420.0)).min_w(px(200.0));
-                let menu = pick(menu, "All namespaces", chosen.is_empty(), Vec::new()).separator();
-                all.iter().fold(menu, |menu, name| {
-                    let next = toggle_namespace(&chosen, name, all.len());
-                    pick(menu, name, chosen.contains(name), next)
-                })
-            })
-    }
-
-    fn status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let p = colors(cx);
-        let model = self.main.read(cx).model();
-        let tab = model.tab();
-        let disconnected = ConnState::Disconnected;
-        let conn = tab.map_or(&disconnected, |tab| &tab.conn);
-        let class = match conn {
-            ConnState::Connected { .. } => "ok",
-            ConnState::Connecting => "notice",
-            ConnState::Failed(_) => "error",
-            ConnState::Disconnected => "unknown",
-        };
-        let version = match conn {
-            ConnState::Connected { conn } => conn.version.clone(),
-            _ => None,
-        };
-        let name = tab.map_or("no cluster".into(), |tab| model.cluster_name(&tab.context));
-        let label_color = match conn {
-            ConnState::Connected { .. } | ConnState::Failed(_) => class_color(class, p),
-            _ => None,
-        };
-        row()
-            .id("status-bar")
-            .role(Role::Status)
-            .flex_none()
-            .h(px(24.0))
-            .gap(px(14.0))
-            .px(px(12.0))
-            .bg(rgba(p.bg_main))
-            .border_t_1()
-            .border_color(rgba(p.border))
-            .text_size(px(12.0))
-            .text_color(rgba(p.text_secondary))
-            .child(
-                row()
-                    .gap(px(6.0))
-                    .child(dot(class, p))
-                    .child(name)
-                    .children(version.map(|v| div().text_color(rgba(p.text_dimmed)).child(v))),
-            )
-            .child(div().flex_1())
-            .children(tab.map(|tab| self.namespaces(tab)))
-            .child(
-                div()
-                    .text_color(label_color.unwrap_or(rgba(p.text_secondary)))
-                    .child(connection_label(conn)),
-            )
-            .child(concat!("Podscope ", env!("CARGO_PKG_VERSION")))
-    }
-
     /// What is there instead of a page while there is no connection.
     fn no_connection(&self, tab: Option<&Tab>, cx: &Context<Self>) -> AnyElement {
         let Some(tab) = tab else {
@@ -651,7 +499,7 @@ impl Frame {
             .px(px(16.0))
             .py(px(12.0))
             .child(outcome("connection", false, text.clone(), cx).w_full())
-            .child(again.on_click(self.sends(move || W::OpenCluster(context.clone()))))
+            .child(again.on_click(sends(&self.main, move || W::OpenCluster(context.clone()))))
             .into_any_element()
     }
 
@@ -664,7 +512,7 @@ impl Frame {
             cx,
         )
         .child(
-            button("use-web", "Restart into the web interface")
+            button("use-web", USE_WEB)
                 .secondary()
                 .on_click(cx.listener(move |this, _, _, cx| this.use_web(page.clone(), cx))),
         )
@@ -696,6 +544,18 @@ impl Frame {
     }
 }
 
+/// The small button that closes a tab.
+pub fn close_button(main: &Main, tip: &'static str, message: impl Fn() -> W + 'static) -> Button {
+    Button::new("close")
+        .ghost()
+        .with_size(px(18.0))
+        .label("✕")
+        .text_size(px(10.0))
+        .accessibility_label(tip)
+        .tooltip(tip)
+        .on_click(sends(main, message))
+}
+
 /// A short text in the middle of the page.
 fn note(title: impl Into<SharedString>, text: &'static str, cx: &App) -> Div {
     let p = colors(cx);
@@ -711,6 +571,34 @@ fn note(title: impl Into<SharedString>, text: &'static str, cx: &App) -> Div {
                 .child(title.into()),
         )
         .child(text)
+}
+
+/// Lets the user choose kubeconfigs to add.
+fn pick_kubeconfigs(cx: &mut Context<Part<MainWindow>>) {
+    let options = PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: true,
+        prompt: Some(PICK_FILES.into()),
+    };
+    let picked = cx.prompt_for_paths(options);
+    cx.spawn(async move |main, cx| {
+        if let Ok(Ok(Some(files))) = picked.await {
+            // The window can be gone by then.
+            let _ = main.update(cx, |main, cx| main.send(W::AddFiles(files), cx));
+        }
+    })
+    .detach();
+}
+
+/// Closing the window ends Podscope, and with it a change to a cluster that is
+/// not done yet.
+pub fn may_close(window: &mut Window, cx: &mut App) -> bool {
+    let is_running = notice::is_running();
+    if is_running {
+        window.push_notification(Notification::warning(BUSY), cx);
+    }
+    !is_running
 }
 
 /// Tells the window something, which can be in the middle of telling the table
@@ -746,7 +634,7 @@ fn run(frame: &WeakEntity<Frame>, request: PanelRequest, cx: &mut App) -> Result
         PanelRequest::PickNamespaces(names) => later(frame, cx, move |frame, cx| {
             frame.send(W::PickNamespaces(names), cx);
         }),
-        PanelRequest::AskAi(_) => return Err(not_yet("Ask AI")),
+        PanelRequest::AskAi(_) => return Err(not_yet(Feature::AskAi.name())),
         PanelRequest::OpenDock(request) => later(frame, cx, |frame, cx| {
             frame.send(W::OpenDock(request), cx);
         }),
@@ -765,11 +653,12 @@ impl Render for Frame {
         let tabs = tab.filter(|tab| tab.connection().is_some() && !tab.view_tabs.is_empty());
         let tabs = tabs.map(|tab| self.page_tabs(tab, cx).into_any_element());
         column()
+            .relative()
             .size_full()
             .line_height(relative(1.4))
             .bg(rgba(p.bg_primary))
             .text_color(rgba(p.text_primary))
-            .child(self.title_bar(cx))
+            .child(self.title_bar.clone())
             .child(
                 div()
                     .flex()
@@ -785,6 +674,7 @@ impl Render for Frame {
                             .child(self.dock.clone()),
                     ),
             )
-            .child(self.status_bar(cx))
+            .child(self.status_bar.clone())
+            .child(self.overlays.clone())
     }
 }

@@ -17,6 +17,11 @@ futures = "0.3"
 # Knows the time zone of the user. GPUI uses it too.
 jiff = "0.2"
 serde_json = "1"
+# The keys of the shortcuts, as the core takes them.
+keyboard-types = "0.7"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_UI_Input_KeyboardAndMouse"] }
 
 [dev-dependencies]
 podscope-core = { path = "../podscope-core", features = ["test-support"] }

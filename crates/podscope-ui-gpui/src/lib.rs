@@ -1,31 +1,43 @@
 //! Podscope's native front end, drawn with GPUI.
 
+mod about;
 mod charts;
+#[cfg(test)]
+mod chrome_tests;
+mod cluster_manager;
+mod cluster_menu;
 mod dashboards;
 mod dialogs;
 mod dock;
 #[cfg(test)]
 mod dock_tests;
 mod frame;
+mod hotbar;
 mod integration_list;
+mod keys;
 mod metrics_page;
+mod missing;
 mod node_details;
 mod object_details;
 mod object_menu;
 mod object_metrics;
+mod overlays;
 mod overview;
 #[cfg(test)]
 mod page_tests;
+mod palette;
 mod part;
 mod pod_logs;
 mod pod_terminal;
 mod port_forwards;
 mod resource_list;
 mod sidebar;
+mod status_bar;
 mod table;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod title_bar;
 mod widgets;
 mod yaml;
 
@@ -34,6 +46,7 @@ use gpui_kit::*;
 
 use frame::Frame;
 use podscope_core::main_window::MainWindow;
+use podscope_core::update_view::Updates;
 
 /// Opens the main window and returns when Podscope ends. `first_page` is the
 /// key of a page, like `page:pods`.
@@ -53,7 +66,8 @@ pub fn run(first_page: Option<String>) {
         };
         let window = open_window(options, cx, |window, cx| {
             let model = MainWindow::from_settings(first_page);
-            cx.new(|cx| Frame::new(model, window, cx))
+            let updates = Updates::from_settings();
+            cx.new(|cx| Frame::new(model, updates, window, cx))
         });
         window.detach_and_log_err(cx);
     });

@@ -29,7 +29,7 @@ struct Test<'a> {
 
 impl<'a> Test<'a> {
     fn new(cx: &'a mut TestAppContext) -> Self {
-        let (window, frame) = open_frame(cx);
+        let (window, frame) = open_frame(Vec::new(), cx);
         Self { window, frame, cx }
     }
 

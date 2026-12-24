@@ -8119,12 +8119,14 @@ dependencies = [
  "futures",
  "gpui-kit",
  "jiff 0.2.46",
+ "keyboard-types",
  "podscope-core",
  "podscope-integrations",
  "podscope-kube",
  "podscope-observability",
  "podscope-settings",
  "serde_json",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

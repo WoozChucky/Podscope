@@ -3,36 +3,37 @@
 //! (display name) and the icon color picker.
 
 use dioxus::prelude::*;
-pub use podscope_core::clusters::RemoveTarget;
-use podscope_core::clusters::{initial_color, DEFAULT_COLOR};
+use podscope_core::clusters::{
+    paste_folder, settings_title, RemoveTarget, CHOOSE_CURRENT, COLOR_LABEL, NAME_HELP, NAME_LABEL,
+    NO_CURRENT, PASTE_HELP, PASTE_PLACEHOLDER, PASTE_TITLE, REMOVE_QUESTION, REMOVE_TITLE,
+    RESET_COLOR_TIP,
+};
+use podscope_core::main_window::{MainWindow, WindowMessage as M};
 
+use crate::part::Part;
 use crate::ui::yaml::YamlEditor;
 
 /// Paste a kubeconfig YAML; the app writes it
 /// to its own kubeconfigs folder (never merged into the system file) and
 /// registers it. `error` shows parse/validation failures inline.
 #[component]
-pub fn PasteKubeconfigDialog(
-    sync_folder: String,
-    error: Option<String>,
-    on_close: EventHandler<()>,
-    on_add: EventHandler<String>,
-) -> Element {
+pub fn PasteKubeconfigDialog(window: Part<MainWindow>, error: Option<String>) -> Element {
     let text = use_signal(String::new);
-    let on_add_click = move |_| on_add.call(text.read().clone());
+    let sync_folder = use_hook(paste_folder);
+    let (before, after) = PASTE_HELP;
 
     rsx! {
-        div { class: "modal-backdrop", onclick: move |_| on_close.call(()) }
+        div { class: "modal-backdrop", onclick: move |_| window.send(M::CloseDialog) }
         div { class: "modal modal-wide",
-            div { class: "modal-title", "Paste a kubeconfig" }
+            div { class: "modal-title", {PASTE_TITLE} }
             p { class: "modal-text",
-                "Podscope saves it as a new file in "
+                {before}
                 span { class: "mono", "{sync_folder}" }
-                " and does not change your own kubeconfig."
+                {after}
             }
             YamlEditor {
                 class: "kubeconfig-paste",
-                placeholder: "apiVersion: v1\nkind: Config\n…",
+                placeholder: PASTE_PLACEHOLDER,
                 text,
             }
             if let Some(err) = error {
@@ -41,12 +42,12 @@ pub fn PasteKubeconfigDialog(
             div { class: "modal-buttons",
                 button {
                     class: "btn",
-                    onclick: move |_| on_close.call(()),
+                    onclick: move |_| window.send(M::CloseDialog),
                     "Cancel"
                 }
                 button {
                     class: "btn primary",
-                    onclick: on_add_click,
+                    onclick: move |_| window.send(M::PasteKubeconfig(text.read().clone())),
                     "Add"
                 }
             }
@@ -59,38 +60,39 @@ pub fn PasteKubeconfigDialog(
 /// user can choose which one takes over.
 #[component]
 pub fn RemoveClusterDialog(
+    window: Part<MainWindow>,
     target: RemoveTarget,
+    new_current: Option<String>,
     error: Option<String>,
-    on_close: EventHandler<()>,
-    /// Submit, with the new current context if one was chosen.
-    on_remove: EventHandler<Option<String>>,
 ) -> Element {
-    let mut new_current = use_signal(String::new);
     let choose_current = target.can_choose_current();
     let consequence = target.consequence();
+    let new_current = new_current.unwrap_or_default();
+    let (remove, from, unchanged) = REMOVE_QUESTION;
 
     rsx! {
-        div { class: "modal-backdrop", onclick: move |_| on_close.call(()) }
+        div { class: "modal-backdrop", onclick: move |_| window.send(M::CloseDialog) }
         div { class: "modal",
-            div { class: "modal-title", "Remove cluster" }
+            div { class: "modal-title", {REMOVE_TITLE} }
             p { class: "modal-text",
-                "Remove "
+                {remove}
                 b { "{target.context}" }
-                " from "
+                {from}
                 span { class: "mono", "{target.source_label}" }
-                "? The cluster itself is not changed."
+                {unchanged}
             }
             p { class: "modal-text dialog-warning", "{consequence}" }
             if choose_current {
                 label { class: "settings-section",
-                    div { class: "settings-label",
-                        "It is the file's current context. Use this one instead:"
-                    }
+                    div { class: "settings-label", {CHOOSE_CURRENT} }
                     select {
                         class: "ctx-select",
                         value: "{new_current}",
-                        onchange: move |ev: FormEvent| new_current.set(ev.value()),
-                        option { value: "", "None" }
+                        onchange: move |ev: FormEvent| {
+                            let chosen = Some(ev.value()).filter(|name| !name.is_empty());
+                            window.send(M::ChooseCurrent(chosen));
+                        },
+                        option { value: "", {NO_CURRENT} }
                         for name in target.other_contexts.clone() {
                             option { key: "{name}", value: "{name}", "{name}" }
                         }
@@ -103,15 +105,12 @@ pub fn RemoveClusterDialog(
             div { class: "modal-buttons",
                 button {
                     class: "btn",
-                    onclick: move |_| on_close.call(()),
+                    onclick: move |_| window.send(M::CloseDialog),
                     "Cancel"
                 }
                 button {
                     class: "btn danger",
-                    onclick: move |_| {
-                        let chosen = new_current.read().clone();
-                        on_remove.call(Some(chosen).filter(|name| !name.is_empty()));
-                    },
+                    onclick: move |_| window.send(M::Remove),
                     "Remove"
                 }
             }
@@ -124,76 +123,50 @@ pub fn RemoveClusterDialog(
 /// the native picker changes.
 #[component]
 pub fn ClusterSettingsDialog(
+    window: Part<MainWindow>,
     context: String,
-    display_name: Option<String>,
-    color: Option<String>,
-    on_close: EventHandler<()>,
-    on_rename: EventHandler<String>,
-    on_color: EventHandler<Option<String>>,
+    /// The name as it is typed.
+    name: String,
+    /// The name that is saved, or else that of the context.
+    shown_name: String,
+    color: String,
 ) -> Element {
-    let mut name = use_signal(|| display_name.clone().unwrap_or_default());
-    let color_val = use_signal(|| initial_color(color.clone()));
-
-    let commit_name = {
-        let name = name;
-        let on_rename = on_rename;
-        move || {
-            let v = name.read().trim().to_string();
-            on_rename.call(v)
-        }
-    };
-    let on_name_input = move |ev: FormEvent| name.set(ev.value());
-    let on_name_blur = move |_| commit_name();
-    let on_name_key = {
-        move |ev: KeyboardEvent| {
-            if ev.key() == Key::Enter {
-                commit_name();
-            }
-        }
-    };
-    let on_color_change = move |ev: FormEvent| {
-        let v = ev.value();
-        on_color.call(Some(v))
-    };
-    let on_color_reset = {
-        let mut color_val = color_val;
-        move |_| {
-            color_val.set(DEFAULT_COLOR.to_string());
-            on_color.call(None)
-        }
-    };
-
-    let title = display_name.clone().unwrap_or_else(|| context.clone());
+    let title = settings_title(&shown_name);
+    let (picked, reset) = (context.clone(), context.clone());
     rsx! {
-        div { class: "modal-backdrop", onclick: move |_| on_close.call(()) }
+        div { class: "modal-backdrop", onclick: move |_| window.send(M::CloseDialog) }
         div { class: "modal",
-            div { class: "modal-title", "Settings for {title}" }
+            div { class: "modal-title", "{title}" }
             div { class: "settings-section",
-                div { class: "settings-label", "Display name" }
+                div { class: "settings-label", {NAME_LABEL} }
                 input {
                     class: "text-input",
                     placeholder: "{context}",
                     value: "{name}",
-                    oninput: on_name_input,
-                    onblur: on_name_blur,
-                    onkeydown: on_name_key,
+                    oninput: move |ev: FormEvent| window.send(M::TypeName(ev.value())),
+                    onblur: move |_| window.send(M::SaveName),
+                    onkeydown: move |ev: KeyboardEvent| {
+                        if ev.key() == Key::Enter {
+                            window.send(M::SaveName);
+                        }
+                    },
                 }
-                div { class: "settings-hint",
-                    "Leave empty to show the context name."
-                }
+                div { class: "settings-hint", {NAME_HELP} }
             }
             div { class: "settings-section",
-                div { class: "settings-label", "Icon color" }
+                div { class: "settings-label", {COLOR_LABEL} }
                 div { class: "color-row",
                     input {
                         r#type: "color",
-                        value: "{color_val}",
-                        onchange: on_color_change,
+                        value: "{color}",
+                        onchange: move |ev: FormEvent| {
+                            window.send(M::Color(picked.clone(), Some(ev.value())));
+                        },
                     }
                     button {
                         class: "btn",
-                        title: "Remove the custom color",
-                        onclick: on_color_reset,
+                        title: RESET_COLOR_TIP,
+                        onclick: move |_| window.send(M::Color(reset.clone(), None)),
                         "Reset"
                     }
                 }
@@ -201,7 +174,7 @@ pub fn ClusterSettingsDialog(
             div { class: "modal-buttons",
                 button {
                     class: "btn primary",
-                    onclick: move |_| on_close.call(()),
+                    onclick: move |_| window.send(M::CloseDialog),
                     "Close"
                 }
             }
@@ -212,52 +185,31 @@ pub fn ClusterSettingsDialog(
 /// A small dialog around the native color input.
 /// Picks commit immediately; Reset clears the custom color.
 #[component]
-pub fn IconColorDialog(
-    color: Option<String>,
-    on_close: EventHandler<()>,
-    on_pick: EventHandler<String>,
-    on_reset: EventHandler<()>,
-) -> Element {
-    let color_val = use_signal(|| initial_color(color));
-    // Keep the local readout in sync as well — the input's `value` binds to
-    // `color_val`, and picking commits without re-initialising the signal.
-    let on_change = {
-        let mut color_val = color_val;
-        move |ev: FormEvent| {
-            let v = ev.value();
-            color_val.set(v.clone());
-            on_pick.call(v);
-        }
-    };
-    let on_reset_click = {
-        let mut color_val = color_val;
-        move |_| {
-            color_val.set(DEFAULT_COLOR.to_string());
-            on_reset.call(())
-        }
-    };
-
+pub fn IconColorDialog(window: Part<MainWindow>, context: String, color: String) -> Element {
+    let reset = context.clone();
     rsx! {
-        div { class: "modal-backdrop", onclick: move |_| on_close.call(()) }
+        div { class: "modal-backdrop", onclick: move |_| window.send(M::CloseDialog) }
         div { class: "modal modal-narrow",
-            div { class: "modal-title", "Icon color" }
+            div { class: "modal-title", {COLOR_LABEL} }
             div { class: "color-row",
                 input {
                     r#type: "color",
-                    value: "{color_val}",
-                    onchange: on_change,
+                    value: "{color}",
+                    onchange: move |ev: FormEvent| {
+                        window.send(M::Color(context.clone(), Some(ev.value())));
+                    },
                 }
-                span { class: "mono", "{color_val}" }
+                span { class: "mono", "{color}" }
             }
             div { class: "modal-buttons",
                 button {
                     class: "btn",
-                    onclick: on_reset_click,
+                    onclick: move |_| window.send(M::Color(reset.clone(), None)),
                     "Reset"
                 }
                 button {
                     class: "btn primary",
-                    onclick: move |_| on_close.call(()),
+                    onclick: move |_| window.send(M::CloseDialog),
                     "Close"
                 }
             }

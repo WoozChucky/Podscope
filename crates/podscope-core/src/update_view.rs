@@ -1,6 +1,12 @@
-//! What is told about a new version of Podscope.
+//! Looks for a new version of Podscope, tells about it and installs it.
 
-use crate::updates::{self, Available};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::links;
+use crate::model::{Context, Model};
+use crate::notice;
+use crate::updates::{self, Available, Progress};
 
 /// How far looking for an update, or installing it, is.
 #[derive(Clone, Default)]
@@ -22,13 +28,29 @@ pub const BUSY: &str = "A change to a cluster is still running. Try again when i
 /// The setting to look for updates without being asked.
 pub const CHECK_ON_START: &str = "Look for updates on GitHub when Podscope starts";
 
-/// Whether to look for an update when Podscope starts.
-pub fn is_checked_on_start() -> bool {
-    updates::unsupported().is_none() && podscope_settings::load_updates().check_on_start
+pub const ABOUT: &str = "About Podscope";
+/// What the version in the status bar opens.
+pub const ABOUT_TIP: &str = "About Podscope: updates, help and feedback";
+pub const CHECK_NOW: &str = "Check now";
+pub const INSTALL: &str = "Update and restart";
+pub const SNOOZE: &str = "Not today";
+pub const SNOOZE_TIP: &str = "Say nothing about updates until tomorrow";
+pub const SKIP: &str = "Skip this version";
+pub const NOTES: &str = "What's new";
+pub const CLOSE_CARD: &str = "Close until the next start";
+
+/// What skipping `version` does.
+pub fn skip_tip(version: &str) -> String {
+    format!("Say nothing until there is a newer version than {version}")
+}
+
+/// The version that runs, for the title of the About window.
+pub fn about_title() -> String {
+    format!("Podscope {}", updates::VERSION)
 }
 
 /// Looks for a new version. Returns what came of it.
-pub async fn check() -> State {
+async fn check() -> State {
     match updates::check().await {
         Ok(Some(update)) => State::Available(update),
         Ok(None) => State::UpToDate,
@@ -54,7 +76,7 @@ impl State {
 
     /// Whether to tell about the update without being asked: one was found, and
     /// the user did not put it off or skip it.
-    pub fn is_wanted(&self) -> bool {
+    fn is_wanted(&self) -> bool {
         let Self::Available(update) = self else {
             return false;
         };
@@ -109,9 +131,347 @@ pub fn install_text() -> String {
     format!("You have {}. Podscope closes to install the update and starts again. Terminals and port forwards end.", updates::VERSION)
 }
 
+/// The update that was found, for its texts and buttons.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Offer {
+    /// It can be installed. With what went wrong the last time, if anything.
+    Ready {
+        version: String,
+        notes: Option<String>,
+        error: Option<String>,
+    },
+    /// How far its download is, in words.
+    Downloading(String),
+}
+
+/// The About window, the card about a new version, and what they do.
+#[derive(Default)]
+pub struct Updates {
+    pub state: State,
+    /// Why this copy cannot update itself, if it cannot.
+    pub unsupported: Option<&'static str>,
+    pub check_on_start: bool,
+    pub is_about_open: bool,
+    /// The card in the corner. It is there only while there is an update.
+    is_card_open: bool,
+}
+
+pub enum UpdateMessage {
+    Check,
+    /// What came of a check, and whether to tell about it without being asked.
+    Checked(State, bool),
+    /// Downloads and installs. Ends Podscope unless something goes wrong.
+    Install,
+    Progress(Option<u64>),
+    /// The installer is here and its signature is right.
+    Downloaded(Vec<u8>),
+    Failed(String),
+    Snooze,
+    Skip,
+    CloseCard,
+    About(bool),
+    CheckOnStart(bool),
+    OpenLink(&'static str),
+}
+
+pub enum UpdateRequest {
+    /// Call [`Installer::run`].
+    Install(Installer),
+    OpenUrl(&'static str),
+}
+
+/// An installer that was downloaded and checked.
+pub struct Installer {
+    update: Available,
+    bytes: Vec<u8>,
+}
+
+impl Installer {
+    /// Ends this process and starts the new version. Returns what went wrong
+    /// otherwise, for [`UpdateMessage::Failed`].
+    pub fn run(self) -> Option<String> {
+        let result = self.update.install(self.bytes);
+        result.err().map(|e| format!("{e:#}"))
+    }
+}
+
+impl Updates {
+    pub fn from_settings() -> Self {
+        Self {
+            unsupported: updates::unsupported(),
+            check_on_start: podscope_settings::load_updates().check_on_start,
+            ..Self::default()
+        }
+    }
+
+    /// The title of the card in the corner, if it is there.
+    pub fn card_title(&self) -> Option<String> {
+        self.state.card_title().filter(|_| self.is_card_open)
+    }
+
+    /// The version in the status bar.
+    pub fn status_label(&self) -> String {
+        self.state.status_label(self.is_card_open)
+    }
+
+    /// Whether the user can look for updates: this copy can update itself, and
+    /// none was found yet.
+    pub fn can_check(&self) -> bool {
+        self.unsupported.is_none() && self.state.found().is_none()
+    }
+
+    /// The update that was found, if any.
+    pub fn offer(&self) -> Option<Offer> {
+        if let State::Downloading(_, percent) = &self.state {
+            return Some(Offer::Downloading(download_text(*percent)));
+        }
+        let update = self.state.found()?;
+        let error = match &self.state {
+            State::Failed(error, _) => Some(error.clone()),
+            State::Unknown
+            | State::Checking
+            | State::UpToDate
+            | State::Available(_)
+            | State::Downloading(..) => None,
+        };
+        Some(Offer::Ready {
+            version: update.version.clone(),
+            notes: update.notes.clone(),
+            error,
+        })
+    }
+
+    fn check(&mut self, is_start: bool, cx: &mut Context<Self>) {
+        if self.state.is_busy() {
+            return;
+        }
+        self.state = State::Checking;
+        cx.start("check", move |out| async move {
+            let state = check().await;
+            let tell = is_start && state.is_wanted();
+            out.send(UpdateMessage::Checked(state, tell));
+        });
+    }
+
+    fn failed(&mut self, text: String) {
+        self.state = State::Failed(text, self.state.found().cloned());
+        self.is_card_open = true;
+    }
+
+    /// `is_changing` says whether a change to a cluster is running.
+    fn install(&mut self, is_changing: bool, cx: &mut Context<Self>) {
+        let Some(update) = self.state.found().cloned() else {
+            return;
+        };
+        if self.state.is_busy() {
+            return;
+        }
+        if is_changing {
+            return self.failed(BUSY.into());
+        }
+        self.state = State::Downloading(update.clone(), None);
+        cx.start("download", |out| async move {
+            let progress = Arc::new(Progress::default());
+            let download = update.download(progress.clone());
+            tokio::pin!(download);
+            let mut ticker = tokio::time::interval(Duration::from_millis(200));
+            let installer = loop {
+                tokio::select! {
+                    result = &mut download => break result,
+                    _ = ticker.tick() => {
+                        out.send(UpdateMessage::Progress(progress.percent()));
+                    }
+                }
+            };
+            out.send(match installer {
+                Ok(installer) => UpdateMessage::Downloaded(installer),
+                Err(e) => UpdateMessage::Failed(format!("{e:#}")),
+            });
+        });
+    }
+
+    fn downloaded(&mut self, bytes: Vec<u8>, is_changing: bool, cx: &mut Context<Self>) {
+        // Something can have been started during the download.
+        if is_changing {
+            return self.failed(BUSY.into());
+        }
+        if let Some(update) = self.state.found().cloned() {
+            cx.request(UpdateRequest::Install(Installer { update, bytes }));
+        }
+    }
+}
+
+impl Model for Updates {
+    type Message = UpdateMessage;
+    type Request = UpdateRequest;
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        if self.unsupported.is_none() && self.check_on_start {
+            self.check(true, cx);
+        }
+    }
+
+    fn update(&mut self, message: UpdateMessage, cx: &mut Context<Self>) {
+        use UpdateMessage as U;
+        match message {
+            U::Check => self.check(false, cx),
+            U::Checked(state, tell) => {
+                self.state = state;
+                self.is_card_open |= tell;
+            }
+            U::Install => self.install(notice::is_running(), cx),
+            U::Progress(percent) => {
+                if let State::Downloading(_, shown) = &mut self.state {
+                    *shown = percent;
+                }
+            }
+            U::Downloaded(installer) => self.downloaded(installer, notice::is_running(), cx),
+            U::Failed(text) => self.failed(text),
+            U::Snooze => {
+                cx.save(|| podscope_settings::snooze_updates(&updates::today()));
+                self.is_card_open = false;
+            }
+            U::Skip => {
+                if let Some(version) = self.state.found().map(|update| update.version.clone()) {
+                    cx.save(move || podscope_settings::skip_update(&version));
+                }
+                self.is_card_open = false;
+            }
+            U::CloseCard => self.is_card_open = false,
+            U::About(is_open) => self.is_about_open = is_open,
+            U::CheckOnStart(is_on) => {
+                self.check_on_start = is_on;
+                cx.save(move || podscope_settings::save_check_for_updates(is_on));
+            }
+            U::OpenLink(url) => {
+                debug_assert!(links::ABOUT.iter().any(|(_, known)| *known == url));
+                cx.request(UpdateRequest::OpenUrl(url));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn send(model: &mut Updates, message: UpdateMessage) -> Context<Updates> {
+        let mut cx = Context::default();
+        model.update(message, &mut cx);
+        cx
+    }
+
+    /// An update was found at the start.
+    fn found() -> Updates {
+        let mut model = Updates::default();
+        let state = State::Available(updates::made_up("9.0.0", None));
+        send(&mut model, UpdateMessage::Checked(state, true));
+        model
+    }
+
+    #[test]
+    fn the_start_looks_for_updates_only_if_allowed() {
+        let started = |unsupported, check_on_start| {
+            let mut model = Updates {
+                unsupported,
+                check_on_start,
+                ..Updates::default()
+            };
+            let mut cx = Context::default();
+            model.start(&mut cx);
+            cx.started()
+        };
+        assert_eq!(started(None, true), ["check"]);
+        assert!(started(None, false).is_empty());
+        assert!(started(Some("no"), true).is_empty());
+    }
+
+    #[test]
+    fn one_check_at_a_time_and_the_card_only_without_being_asked() {
+        let mut model = Updates::default();
+        assert!(model.can_check());
+        let check = |model: &mut Updates| send(model, UpdateMessage::Check).started();
+        assert_eq!(check(&mut model), ["check"]);
+        assert!(check(&mut model).is_empty());
+        let state = State::Available(updates::made_up("9.0.0", None));
+        send(&mut model, UpdateMessage::Checked(state, false));
+        assert_eq!(model.card_title(), None);
+        assert!(!model.can_check());
+        assert_eq!(model.status_label(), about_title());
+
+        let mut model = found();
+        assert_eq!(
+            model.card_title().as_deref(),
+            Some("Podscope 9.0.0 is available")
+        );
+        assert_eq!(model.status_label(), "Update to 9.0.0");
+        send(&mut model, UpdateMessage::CloseCard);
+        assert_eq!(model.card_title(), None);
+        assert!(model.offer().is_some(), "the About window still has it");
+    }
+
+    #[test]
+    fn an_update_downloads_once_and_a_failure_can_be_tried_again() {
+        let mut model = found();
+        send(&mut model, UpdateMessage::CloseCard);
+        let install = |model: &mut Updates| {
+            let mut cx = Context::default();
+            model.install(false, &mut cx);
+            cx.started()
+        };
+        assert_eq!(install(&mut model), ["download"]);
+        assert!(install(&mut model).is_empty());
+        send(&mut model, UpdateMessage::Progress(Some(40)));
+        assert_eq!(
+            model.offer(),
+            Some(Offer::Downloading("Downloading… 40%".into()))
+        );
+        send(&mut model, UpdateMessage::Failed("No network".into()));
+        assert!(model.card_title().is_some(), "a failure is told");
+        let error = Some("No network".to_string());
+        assert_eq!(
+            model.offer(),
+            Some(Offer::Ready {
+                version: "9.0.0".into(),
+                notes: None,
+                error
+            })
+        );
+    }
+
+    #[test]
+    fn a_running_change_to_a_cluster_stops_the_update() {
+        let is_busy = |model: &Updates| {
+            matches!(&model.state, State::Failed(text, Some(_)) if text == BUSY)
+                && model.card_title().is_some()
+        };
+        let mut cx = Context::default();
+        let mut model = found();
+        model.install(true, &mut cx);
+        assert!(cx.started().is_empty() && is_busy(&model));
+        // Also when it was started during the download.
+        let update = || updates::made_up("9.0.0", None);
+        model.state = State::Downloading(update(), Some(100));
+        model.downloaded(Vec::new(), true, &mut cx);
+        assert!(cx.take_requests().is_empty() && is_busy(&model));
+        model.state = State::Downloading(update(), Some(100));
+        model.downloaded(Vec::new(), false, &mut cx);
+        assert!(matches!(
+            cx.take_requests()[..],
+            [UpdateRequest::Install(_)]
+        ));
+    }
+
+    #[test]
+    fn putting_an_update_off_closes_the_card() {
+        for message in [UpdateMessage::Snooze, UpdateMessage::Skip] {
+            let mut model = found();
+            // What it saves is not run here.
+            send(&mut model, message);
+            assert_eq!(model.card_title(), None);
+            assert!(model.offer().is_some());
+        }
+    }
 
     #[test]
     fn a_check_without_an_update_is_told_only_when_asked() {

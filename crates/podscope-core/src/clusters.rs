@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::k8s::{self, ContextInfo};
 use crate::settings::{self, ClusterPref};
+use crate::workspace::ViewCloseAction;
 
 /// The icon color to start from when none is set.
 pub const DEFAULT_COLOR: &str = "#7aa2f7";
@@ -149,6 +150,121 @@ fn is_hex_color(s: &str) -> bool {
     hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+pub const ADD_KUBECONFIG: &str = "Add kubeconfig";
+
+/// The ways to add a kubeconfig.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AddKubeconfig {
+    Paste,
+    /// Choose files that stay where they are.
+    Files,
+}
+
+impl AddKubeconfig {
+    pub const ALL: [Self; 2] = [Self::Paste, Self::Files];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Paste => "Add kubeconfig by pasting",
+            Self::Files => "Add kubeconfig from filesystem",
+        }
+    }
+}
+
+/// The title of the window to choose files in.
+pub const PICK_FILES: &str = "Sync file(s)";
+/// What takes an added file that cannot be used away.
+pub const FORGET_FILE: &str = "Remove from Podscope";
+pub const FORGET_FILE_TIP: &str = "Stop using this kubeconfig file. It stays on disk.";
+
+/// A command in the menu of a cluster.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ClusterCommand {
+    /// Its name and color.
+    Settings,
+    Remove,
+    PickColor,
+    ResetColor,
+    CloseTab(u64),
+    CloseTabs(u64, ViewCloseAction),
+}
+
+/// One line in the menu of a cluster.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClusterEntry {
+    Item(&'static str, ClusterCommand),
+    Separator,
+    Submenu(&'static str, Vec<(&'static str, ClusterCommand)>),
+}
+
+/// The menu of a cluster. With `tab`, the id of its tab, it is the menu of that
+/// tab and can close it.
+pub fn cluster_menu(tab: Option<u64>) -> Vec<ClusterEntry> {
+    use ClusterCommand::*;
+    use ClusterEntry::*;
+    let mut menu = vec![
+        Item("Cluster settings…", Settings),
+        Item("Remove cluster…", Remove),
+        Separator,
+        Submenu(
+            "Appearance",
+            vec![
+                ("Change icon color…", PickColor),
+                ("Reset icon color", ResetColor),
+            ],
+        ),
+    ];
+    if let Some(id) = tab {
+        menu.extend([
+            Separator,
+            Item("Close tab", CloseTab(id)),
+            Item("Close other tabs", CloseTabs(id, ViewCloseAction::Others)),
+            Item(
+                "Close tabs to the left",
+                CloseTabs(id, ViewCloseAction::Left),
+            ),
+            Item(
+                "Close tabs to the right",
+                CloseTabs(id, ViewCloseAction::Right),
+            ),
+            Item("Close all tabs", CloseTabs(id, ViewCloseAction::All)),
+        ]);
+    }
+    menu
+}
+
+pub const PASTE_TITLE: &str = "Paste a kubeconfig";
+/// What becomes of the text, before and after the folder it is saved in.
+pub const PASTE_HELP: (&str, &str) = (
+    "Podscope saves it as a new file in ",
+    " and does not change your own kubeconfig.",
+);
+pub const PASTE_PLACEHOLDER: &str = "apiVersion: v1\nkind: Config\n…";
+
+/// Where pasted kubeconfigs are saved, to show.
+pub fn paste_folder() -> String {
+    let dir = settings::kubeconfigs_dir();
+    dir.map(|dir| dir.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+pub const REMOVE_TITLE: &str = "Remove cluster";
+/// The question around the context and the file it is in.
+pub const REMOVE_QUESTION: (&str, &str, &str) =
+    ("Remove ", " from ", "? The cluster itself is not changed.");
+pub const CHOOSE_CURRENT: &str = "It is the file's current context. Use this one instead:";
+pub const NO_CURRENT: &str = "None";
+
+pub const NAME_LABEL: &str = "Display name";
+pub const NAME_HELP: &str = "Leave empty to show the context name.";
+pub const COLOR_LABEL: &str = "Icon color";
+pub const RESET_COLOR_TIP: &str = "Remove the custom color";
+
+/// The title of the dialog for the name and color of a cluster.
+pub fn settings_title(name: &str) -> String {
+    format!("Settings for {name}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +329,17 @@ mod tests {
         assert!(!target.can_choose_current());
         target.internal = true;
         assert!(target.consequence().contains("paste it again"));
+    }
+
+    #[test]
+    fn only_the_menu_of_a_tab_closes_tabs() {
+        let closes = |entry: &ClusterEntry| {
+            use ClusterCommand::{CloseTab, CloseTabs};
+            matches!(entry, ClusterEntry::Item(_, CloseTab(7) | CloseTabs(7, _)))
+        };
+        let count =
+            |menu: Vec<ClusterEntry>| (menu.len(), menu.iter().filter(|e| closes(e)).count());
+        assert_eq!(count(cluster_menu(None)), (4, 0));
+        assert_eq!(count(cluster_menu(Some(7))), (10, 5));
     }
 }

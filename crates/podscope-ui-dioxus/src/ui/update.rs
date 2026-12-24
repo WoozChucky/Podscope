@@ -1,80 +1,18 @@
 //! Tells about a new version of Podscope and installs it.
 
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Duration;
 
 use dioxus::prelude::*;
-use podscope_core::update_view::{self, State, BUSY};
+use podscope_core::update_view::{self, Offer, State, UpdateMessage as U, Updates};
 
 use super::links;
 use super::markdown::Markdown;
-use super::notice;
-use crate::settings;
-use crate::updates::{self, Available, Progress};
+use crate::part::Part;
 
-static STATE: GlobalSignal<State> = Signal::global(State::default);
-/// Whether the card in the corner is there.
-static CARD: GlobalSignal<bool> = Signal::global(|| false);
-
-async fn check() {
-    if STATE.peek().is_busy() {
-        return;
-    }
-    *STATE.write() = State::Checking;
-    let state = update_view::check().await;
-    *STATE.write() = state;
-}
-
-/// Downloads and installs. Ends the process unless something goes wrong.
-async fn install(update: Available) {
-    let failed = |text: String| {
-        *STATE.write() = State::Failed(text, Some(update.clone()));
-        *CARD.write() = true;
-    };
-    if notice::is_running() {
-        return failed(BUSY.into());
-    }
-    *STATE.write() = State::Downloading(update.clone(), None);
-    let progress = Arc::new(Progress::default());
-    let download = update.download(progress.clone());
-    tokio::pin!(download);
-    let mut ticker = tokio::time::interval(Duration::from_millis(200));
-    let installer = loop {
-        tokio::select! {
-            result = &mut download => break result,
-            _ = ticker.tick() => {
-                *STATE.write() = State::Downloading(update.clone(), progress.percent());
-            }
-        }
-    };
-    // Something can have been started during the download.
-    let result = match installer {
-        Ok(_) if notice::is_running() => return failed(BUSY.into()),
-        Ok(installer) => update.install(installer),
-        Err(e) => Err(e),
-    };
-    if let Err(e) = result {
-        failed(format!("{e:#}"));
-    }
-}
-
-/// Looks for a new version at the start, and shows a card if there is one.
+/// The card about a new version, if there is something to tell.
 #[component]
-pub fn UpdateCard() -> Element {
-    use_future(|| async {
-        if !update_view::is_checked_on_start() {
-            return;
-        }
-        check().await;
-        if STATE.peek().is_wanted() {
-            *CARD.write() = true;
-        }
-    });
-    if !CARD() {
-        return rsx! {};
-    }
-    let Some(title) = STATE.read().card_title() else {
+pub fn UpdateCard(updates: Part<Updates>) -> Element {
+    let Some(title) = updates.read().card_title() else {
         return rsx! {};
     };
     rsx! {
@@ -83,38 +21,39 @@ pub fn UpdateCard() -> Element {
                 span { class: "update-title", "{title}" }
                 button {
                     class: "btn-link",
-                    "aria-label": "Close until the next start",
-                    title: "Close until the next start",
-                    onclick: move |_| *CARD.write() = false,
+                    "aria-label": update_view::CLOSE_CARD,
+                    title: update_view::CLOSE_CARD,
+                    onclick: move |_| updates.send(U::CloseCard),
                     "✕"
                 }
             }
-            UpdateActions {}
+            UpdateActions { updates }
         }
     }
 }
 
 /// What there is to say and do about the update that was found.
 #[component]
-fn UpdateActions() -> Element {
-    let state = STATE.read().clone();
-    let (update, error) = match state {
-        State::Available(update) => (update, None),
-        State::Failed(error, Some(update)) => (update, Some(error)),
-        State::Downloading(_, percent) => {
-            let text = update_view::download_text(percent);
+fn UpdateActions(updates: Part<Updates>) -> Element {
+    let offer = updates.read().offer();
+    let (version, notes, error) = match offer {
+        Some(Offer::Ready {
+            version,
+            notes,
+            error,
+        }) => (version, notes, error),
+        Some(Offer::Downloading(text)) => {
             return rsx! { div { class: "update-text", "{text}" } };
         }
-        _ => return rsx! {},
+        None => return rsx! {},
     };
-    let version = update.version.clone();
     rsx! {
         div { class: "update-text",
             {update_view::install_text()}
         }
-        if let Some(notes) = update.notes.clone() {
+        if let Some(notes) = notes {
             details { class: "update-notes",
-                summary { "What's new" }
+                summary { {update_view::NOTES} }
                 Markdown { text: notes }
             }
         }
@@ -124,29 +63,20 @@ fn UpdateActions() -> Element {
         div { class: "update-buttons",
             button {
                 class: "btn primary",
-                onclick: move |_| {
-                    // Goes on when the dialog is closed.
-                    dioxus::core::spawn_forever(install(update.clone()));
-                },
-                "Update and restart"
+                onclick: move |_| updates.send(U::Install),
+                {update_view::INSTALL}
             }
             button {
                 class: "btn",
-                title: "Say nothing about updates until tomorrow",
-                onclick: move |_| {
-                    settings::snooze_updates(&updates::today());
-                    *CARD.write() = false;
-                },
-                "Not today"
+                title: update_view::SNOOZE_TIP,
+                onclick: move |_| updates.send(U::Snooze),
+                {update_view::SNOOZE}
             }
             button {
                 class: "btn",
-                title: "Say nothing until there is a newer version than {version}",
-                onclick: move |_| {
-                    settings::skip_update(&version);
-                    *CARD.write() = false;
-                },
-                "Skip this version"
+                title: update_view::skip_tip(&version),
+                onclick: move |_| updates.send(U::Skip),
+                {update_view::SKIP}
             }
         }
     }
@@ -154,25 +84,25 @@ fn UpdateActions() -> Element {
 
 /// The version in the status bar. Opens [`AboutDialog`].
 #[component]
-pub fn VersionButton() -> Element {
-    let mut open = use_signal(|| false);
-    let label = STATE.read().status_label(CARD());
+pub fn VersionButton(updates: Part<Updates>) -> Element {
+    let model = updates.read();
+    let (label, is_open) = (model.status_label(), model.is_about_open);
     rsx! {
         button {
             class: "status-process-button",
-            title: "About Podscope: updates, help and feedback",
-            onclick: move |_| open.set(true),
+            title: update_view::ABOUT_TIP,
+            onclick: move |_| updates.send(U::About(true)),
             "{label}"
         }
-        if open() {
-            AboutDialog { on_close: move |()| open.set(false) }
+        if is_open {
+            AboutDialog { updates }
         }
     }
 }
 
 #[component]
-fn AboutDialog(on_close: EventHandler<()>) -> Element {
-    let mut check_on_start = use_signal(|| settings::load_updates().check_on_start);
+fn AboutDialog(updates: Part<Updates>) -> Element {
+    let close = move || updates.send(U::About(false));
     let mut dialog = use_signal(|| None::<Rc<MountedData>>);
     let focus_dialog = move || {
         if let Some(dialog) = dialog.peek().clone() {
@@ -181,20 +111,21 @@ fn AboutDialog(on_close: EventHandler<()>) -> Element {
             });
         }
     };
-    let unsupported = updates::unsupported();
-    let state = STATE.read().clone();
-    let checking = matches!(state, State::Checking);
-    let text = state.about_text();
-    let found = state.found().is_some();
+    let model = updates.read();
+    let unsupported = model.unsupported;
+    let checking = matches!(model.state, State::Checking);
+    let text = model.state.about_text();
+    let check_on_start = model.check_on_start;
+    let title = update_view::about_title();
     rsx! {
-        div { class: "modal-backdrop", onclick: move |_| on_close.call(()) }
+        div { class: "modal-backdrop", onclick: move |_| close() }
         // Focus that leaves the dialog comes back, so Escape always works.
         div { tabindex: "0", onfocus: move |_| focus_dialog() }
         div {
             class: "modal about",
             role: "dialog",
             aria_modal: "true",
-            aria_label: "About Podscope",
+            aria_label: update_view::ABOUT,
             tabindex: "-1",
             onmounted: move |ev| {
                 dialog.set(Some(ev.data()));
@@ -204,27 +135,22 @@ fn AboutDialog(on_close: EventHandler<()>) -> Element {
                 if ev.key() == Key::Escape {
                     ev.prevent_default();
                     ev.stop_propagation();
-                    on_close.call(());
+                    close();
                 }
             },
-            div { class: "modal-title", "Podscope {updates::VERSION}" }
+            div { class: "modal-title", "{title}" }
             if let Some(reason) = unsupported {
                 div { class: "modal-text", "{reason}" }
             } else {
                 if let Some(text) = text {
                     div { class: "modal-text", role: "status", "{text}" }
                 }
-                if found {
-                    UpdateActions {}
-                }
+                UpdateActions { updates }
                 label { class: "checkbox-row",
                     input {
                         r#type: "checkbox",
-                        checked: check_on_start(),
-                        onchange: move |ev| {
-                            check_on_start.set(ev.checked());
-                            settings::save_check_for_updates(ev.checked());
-                        },
+                        checked: check_on_start,
+                        onchange: move |ev| updates.send(U::CheckOnStart(ev.checked())),
                     }
                     span { class: "checkbox-label", {update_view::CHECK_ON_START} }
                 }
@@ -234,23 +160,21 @@ fn AboutDialog(on_close: EventHandler<()>) -> Element {
                     button {
                         class: "btn-link",
                         title: "{url}",
-                        onclick: move |_| links::open(url),
+                        onclick: move |_| updates.send(U::OpenLink(url)),
                         "{label}"
                     }
                 }
             }
             div { class: "modal-buttons",
-                if unsupported.is_none() && !found {
+                if model.can_check() {
                     button {
                         class: "btn",
                         disabled: checking,
-                        onclick: move |_| {
-                            dioxus::core::spawn_forever(check());
-                        },
-                        "Check now"
+                        onclick: move |_| updates.send(U::Check),
+                        {update_view::CHECK_NOW}
                     }
                 }
-                button { class: "btn", onclick: move |_| on_close.call(()), "Close" }
+                button { class: "btn", onclick: move |_| close(), "Close" }
             }
         }
         div { tabindex: "0", onfocus: move |_| focus_dialog() }

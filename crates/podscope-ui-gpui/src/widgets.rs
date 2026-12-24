@@ -6,8 +6,10 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Icon, Sizable};
 use gpui_kit::*;
+use podscope_core::main_window::WindowMessage;
 use podscope_core::theme::Palette;
 
+use crate::frame::Main;
 use crate::theme::colors;
 
 /// A row of elements, centred like the toolbars.
@@ -173,4 +175,61 @@ pub fn meta(text: impl Into<SharedString>, cx: &App) -> Div {
         .text_color(rgba(colors(cx).text_dimmed))
         .whitespace_nowrap()
         .child(text)
+}
+
+/// Sends a message to the window when something is clicked.
+pub fn sends(
+    main: &Main,
+    message: impl Fn() -> WindowMessage + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let main = main.clone();
+    move |_, _, cx| {
+        // A button in a tab or a row is not a click on that.
+        cx.stop_propagation();
+        main.update(cx, |main, cx| main.send(message(), cx));
+    }
+}
+
+/// The name of a key, as it looks on a keyboard.
+pub fn key(name: impl Into<SharedString>, cx: &App) -> Div {
+    let p = colors(cx);
+    div()
+        .flex_none()
+        .px(px(5.0))
+        .bg(rgba(p.bg_sidebar))
+        .border_1()
+        .border_color(rgba(p.border_faint))
+        .rounded(px(3.0))
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_size(px(11.0))
+        .child(name.into())
+}
+
+/// Covers the window below something that closes when the user clicks beside
+/// it.
+pub fn cover(
+    id: &'static str,
+    color: u32,
+    close: impl Fn(&mut App) + 'static,
+    window: &Window,
+) -> impl IntoElement + ParentElement {
+    let size = window.viewport_size();
+    div()
+        .id(id)
+        .test_support()
+        .occlude()
+        .relative()
+        .w(size.width)
+        .h(size.height)
+        .bg(rgba(color))
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+            cx.stop_propagation();
+            close(cx);
+        })
+}
+
+/// Draws something above the rest of the window, from its top left corner.
+pub fn over_all(content: impl IntoElement) -> impl IntoElement {
+    let origin = point(px(0.0), px(0.0));
+    deferred(anchored().position(origin).child(content)).with_priority(1)
 }
