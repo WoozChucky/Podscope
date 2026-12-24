@@ -1,18 +1,18 @@
 //! Draws the main window and the windows with pages of their own.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use dioxus::prelude::*;
 use podscope_core::integration_table::Source;
 use podscope_core::main_window::{Dialog, MainWindow, WindowMessage as M, WindowRequest};
 use podscope_core::navigation::{connection_hint, NO_CLUSTER, NO_PAGE};
+use podscope_core::update_view::{UpdateMessage, UpdateRequest, Updates};
 
 use crate::eso::EsoView;
 use crate::flux::FluxView;
 use crate::k8s::ClusterConn;
 use crate::part::{use_part, Part};
-use crate::settings::{self, ClusterPref, Theme};
+use crate::settings::{self, Theme};
 use crate::ui::ai_chat::{AiChatDrawer, BackgroundPromptModal};
 use crate::ui::cluster_manager::{
     ClusterSettingsDialog, IconColorDialog, PasteKubeconfigDialog, RemoveClusterDialog,
@@ -720,7 +720,7 @@ fn ClusterView(window: Part<MainWindow>) -> Element {
 fn pick_kubeconfigs(window: Part<MainWindow>) {
     spawn(async move {
         let picker = rfd::AsyncFileDialog::new()
-            .set_title("Sync file(s)")
+            .set_title(podscope_core::clusters::PICK_FILES)
             .set_show_hidden_files(true);
         if let Some(files) = picker.pick_files().await {
             let files = files.iter().map(|file| file.path().to_path_buf());
@@ -730,62 +730,37 @@ fn pick_kubeconfigs(window: Part<MainWindow>) {
 }
 
 #[component]
-fn ClusterDialog(
-    window: Part<MainWindow>,
-    dialog: Dialog,
-    prefs: HashMap<String, ClusterPref>,
-) -> Element {
-    let on_close = move |_| window.send(M::CloseDialog);
+fn ClusterDialog(window: Part<MainWindow>, dialog: Dialog) -> Element {
+    let main = window.read();
     match dialog {
         Dialog::PasteKubeconfig { error, .. } => rsx! {
-            PasteKubeconfigDialog {
-                sync_folder: settings::kubeconfigs_dir()
-                    .map(|d| d.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                error,
-                on_close,
-                on_add: move |text| window.send(M::PasteKubeconfig(text)),
-            }
+            PasteKubeconfigDialog { window, error }
         },
-        Dialog::RemoveCluster { target, error, .. } => rsx! {
-            RemoveClusterDialog {
-                target,
-                error,
-                on_close,
-                on_remove: move |new_current| window.send(M::Remove(new_current)),
-            }
+        Dialog::RemoveCluster {
+            target,
+            new_current,
+            error,
+            ..
+        } => rsx! {
+            RemoveClusterDialog { window, target, new_current, error }
         },
-        Dialog::ClusterSettings(context) => {
-            let pref = prefs.get(&context).cloned().unwrap_or_default();
-            let (renamed, colored) = (context.clone(), context.clone());
+        Dialog::ClusterSettings { context, name } => {
+            let shown_name = main.cluster_name(&context);
+            let color = main.cluster_color(&context);
             rsx! {
-                ClusterSettingsDialog {
-                    context,
-                    display_name: pref.display_name,
-                    color: pref.color,
-                    on_close,
-                    on_rename: move |name| window.send(M::Rename(renamed.clone(), name)),
-                    on_color: move |color| window.send(M::Color(colored.clone(), color)),
-                }
+                ClusterSettingsDialog { window, context, name, shown_name, color }
             }
         }
         Dialog::IconColor(context) => {
-            let color = prefs.get(&context).and_then(|pref| pref.color.clone());
-            let reset = context.clone();
+            let color = main.cluster_color(&context);
             rsx! {
-                IconColorDialog {
-                    color,
-                    on_close,
-                    on_pick: move |color| window.send(M::Color(context.clone(), Some(color))),
-                    on_reset: move |_| window.send(M::Color(reset.clone(), None)),
-                }
+                IconColorDialog { window, context, color }
             }
         }
         Dialog::BackgroundPrompts {
             shortcuts,
             has_provider,
         } => {
-            let main = window.read();
             let problem = main.prompt_problem(has_provider);
             rsx! {
                 BackgroundPromptModal {
@@ -798,7 +773,7 @@ fn ClusterDialog(
                         window.send(M::SavePrompt { id, label, prompt, pin })
                     },
                     on_delete_command: move |id| window.send(M::DeletePrompt(id)),
-                    on_cancel: on_close,
+                    on_cancel: move |_| window.send(M::CloseDialog),
                 }
             }
         }
@@ -818,6 +793,17 @@ pub fn App() -> Element {
     let window = use_part(first_window, |window, request| match request {
         WindowRequest::OpenUrl(url) => links::open(url),
         WindowRequest::OpenWindow(apart) => open_page_window(window, *apart),
+        WindowRequest::PickKubeconfigs => pick_kubeconfigs(window),
+        // This front end has everything.
+        WindowRequest::NotYet(_) => {}
+    });
+    let updates = use_part(Updates::from_settings, |updates, request| match request {
+        UpdateRequest::Install(installer) => {
+            if let Some(problem) = installer.run() {
+                updates.send(UpdateMessage::Failed(problem));
+            }
+        }
+        UpdateRequest::OpenUrl(url) => links::open(url),
     });
     let pick_namespaces = use_callback(move |names| window.send(M::PickNamespaces(names)));
     use_context_provider(move || NamespacePicker(pick_namespaces));
@@ -882,10 +868,8 @@ pub fn App() -> Element {
                 theme: main.theme,
                 on_select_tab: move |id| window.send(M::SelectCluster(id)),
                 on_close_tab: move |id| window.send(M::CloseCluster(id)),
-                on_close_tabs: move |(id, action)| window.send(M::CloseClusters(id, action)),
                 on_open_palette: move |_| window.send(M::Palette(true)),
-                on_hotbar_page: move |page| window.send(M::ShowPage(page)),
-                on_hotbar_prompt: move |id| window.send(M::RunSavedPrompt(id)),
+                on_hotbar_command: move |message| window.send(message),
                 on_change_hotbar_bank: move |bank| window.send(M::ShowHotbarBank(bank)),
                 on_drop_hotbar_page,
                 on_unpin: move |key| window.send(M::TogglePin(key)),
@@ -895,10 +879,7 @@ pub fn App() -> Element {
                 new_window_enabled: tab.is_some_and(Tab::can_separate),
                 on_ask_ai: move |_| window.send(M::OpenAsk),
                 ask_enabled: conn.is_some(),
-                on_cluster_settings: move |name| window.send(M::EditCluster(name)),
-                on_remove_cluster: move |name| window.send(M::AskToRemove(name)),
-                on_pick_color: move |name| window.send(M::PickColor(name)),
-                on_reset_color: move |name| window.send(M::Color(name, None)),
+                on_cluster_command: move |(name, command)| window.send(M::Cluster(name, command)),
             }
             div { class: "main",
                 for sidebar_key in [context.clone().unwrap_or_default()] {
@@ -917,12 +898,10 @@ pub fn App() -> Element {
                         on_select_context: move |name| window.send(M::OpenCluster(name)),
                         on_select_page: move |page| window.send(M::ShowPage(page)),
                         hotbar_dragged,
-                        on_cluster_settings: move |name| window.send(M::EditCluster(name)),
-                        on_remove_cluster: move |name| window.send(M::AskToRemove(name)),
-                        on_pick_color: move |name| window.send(M::PickColor(name)),
-                        on_reset_color: move |name| window.send(M::Color(name, None)),
-                        on_paste_kubeconfig: move |_| window.send(M::AskForKubeconfig),
-                        on_add_from_filesystem: move |_| pick_kubeconfigs(window),
+                        on_cluster_command: move |(name, command)| {
+                            window.send(M::Cluster(name, command))
+                        },
+                        on_add_kubeconfig: move |way| window.send(M::AddKubeconfig(way)),
                         on_forget_file: move |file| window.send(M::ForgetFile(file)),
                     }
                 }
@@ -966,27 +945,17 @@ pub fn App() -> Element {
                 namespaces: tab.map(|tab| tab.namespaces.clone()).unwrap_or_default(),
                 ns_filter: tab.map(|tab| tab.ns_filter.clone()).unwrap_or_default(),
                 on_namespace: pick_namespaces,
+                updates,
             }
-            if main.is_palette_open {
-                CommandPalette {
-                    contexts: main.contexts.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
-                    discovery: main.discovery().to_vec(),
-                    theme: main.theme,
-                    pinned_page_ids: main.pinned(),
-                    shortcuts: main.shortcuts.clone(),
-                    hotbar_dragged,
-                    on_toggle_pin: move |key| window.send(M::TogglePin(key)),
-                    on_set_shortcut: move |(id, shortcut)| window.send(M::SetShortcut(id, shortcut)),
-                    on_run: move |item: podscope_core::palette::Item| window.send(M::Run(item.kind)),
-                    on_close: move |_| window.send(M::Palette(false)),
-                }
+            if main.palette.is_some() {
+                CommandPalette { window, hotbar_dragged }
             }
             if let Some(dialog) = main.dialog.clone() {
-                ClusterDialog { window, dialog, prefs: main.prefs.clone() }
+                ClusterDialog { window, dialog }
             }
             ContextMenu {}
             Notices {}
-            UpdateCard {}
+            UpdateCard { updates }
         }
     }
 }

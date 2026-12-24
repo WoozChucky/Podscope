@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use dioxus::prelude::*;
 use futures::StreamExt;
-pub use podscope_core::notice::is_running;
 use podscope_core::notice::{subscribe, Running};
 
 #[derive(Clone, PartialEq)]

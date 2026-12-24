@@ -3,23 +3,53 @@
 use std::time::Duration;
 
 use dioxus::prelude::*;
-use podscope_core::clusters::display_name;
+use podscope_core::clusters::{
+    cluster_menu, display_name, AddKubeconfig, ClusterCommand, ClusterEntry, ADD_KUBECONFIG,
+    FORGET_FILE, FORGET_FILE_TIP,
+};
+use podscope_core::main_window::WindowMessage;
 use podscope_core::navigation::{
-    can_fill_empty_slot, connection_label, empty_slot_label, is_expanded, namespace_scope_label,
-    nav_sections, shows_empty_slot, toggle_namespace, window_title, NavEntry, NavFolder, NavLink,
-    NavSection, ProcessRow,
+    ask_ai_tip, can_fill_empty_slot, connection_label, empty_slot_label, is_expanded,
+    namespace_scope_label, nav_sections, shows_empty_slot, split_tip, toggle_namespace,
+    window_title, NavEntry, NavFolder, NavLink, NavSection, ProcessRow, ASK_AI, CLOSE_CLUSTER_TAB,
+    NEW_WINDOW_TIP, NEXT_BANK, PREVIOUS_BANK, REMOVE_FROM_HOTBAR,
 };
 pub use podscope_core::navigation::{HotbarCommand, TabView};
-use podscope_core::palette::toggle_theme_label;
+use podscope_core::palette::{toggle_theme_label, SEARCH, SEARCH_KEY, SEARCH_TIP};
+use podscope_core::processes::{self, ProcessMessage, Processes};
+use podscope_core::update_view::Updates;
 
-use crate::app::{ConnState, Page, ViewCloseAction};
+use crate::app::{ConnState, Page};
 // Alias: the navigator has its own `NavEntry` for the Flux nav tree.
 use crate::discovery::NavEntry as DiscoveryEntry;
 use crate::k8s::{ContextInfo, Problem};
-use crate::portforward;
+use crate::part::{use_part, Part};
 use crate::settings::{ClusterPref, Theme};
 use crate::ui::context_menu::{ctx_menu_event, use_menu_ctx, MenuItem};
 use crate::ui::icons::{Icon, IconName};
+
+/// The menu of a cluster, or of its tab if `tab` is the id of that.
+fn cluster_menu_items(
+    context: &str,
+    tab: Option<u64>,
+    on_command: EventHandler<(String, ClusterCommand)>,
+) -> Vec<MenuItem> {
+    let action = |label, command| {
+        let context = context.to_string();
+        let run = move |()| on_command.call((context.clone(), command));
+        MenuItem::action(label, Callback::new(run))
+    };
+    let entry = |entry| match entry {
+        ClusterEntry::Item(label, command) => action(label, command),
+        ClusterEntry::Separator => MenuItem::separator(),
+        ClusterEntry::Submenu(label, items) => {
+            let items = items.into_iter();
+            let items = items.map(|(label, command)| action(label, command));
+            MenuItem::submenu(label, items.collect())
+        }
+    };
+    cluster_menu(tab).into_iter().map(entry).collect()
+}
 
 /// Top bar: hotbar, cluster tab strip and window controls. The cluster and the
 /// page are named by their tabs, so the bar does not repeat them; the title of
@@ -40,11 +70,9 @@ pub fn TopBar(
     theme: Theme,
     on_select_tab: EventHandler<u64>,
     on_close_tab: EventHandler<u64>,
-    /// Close several tabs around the one with this id.
-    on_close_tabs: EventHandler<(u64, ViewCloseAction)>,
     on_open_palette: EventHandler<()>,
-    on_hotbar_page: EventHandler<Page>,
-    on_hotbar_prompt: EventHandler<String>,
+    /// Open the page of a command in the hotbar, or run its prompt.
+    on_hotbar_command: EventHandler<WindowMessage>,
     on_change_hotbar_bank: EventHandler<usize>,
     on_drop_hotbar_page: EventHandler<usize>,
     /// Remove a command from the hotbar, by its key.
@@ -55,11 +83,8 @@ pub fn TopBar(
     new_window_enabled: bool,
     on_ask_ai: EventHandler<()>,
     ask_enabled: bool,
-    /// Cluster menu actions (tab right-click), keyed by context name.
-    on_cluster_settings: EventHandler<String>,
-    on_remove_cluster: EventHandler<String>,
-    on_pick_color: EventHandler<String>,
-    on_reset_color: EventHandler<String>,
+    /// A command of the menu of a tab, for the context of that tab.
+    on_cluster_command: EventHandler<(String, ClusterCommand)>,
 ) -> Element {
     // Shared context-menu overlay (for the tab strip's right-click menu).
     let menu = use_menu_ctx();
@@ -75,18 +100,18 @@ pub fn TopBar(
         CaptionBar { class: "topbar",
             div {
                 class: "hotbar",
-                title: "Open command palette (Ctrl+`)",
+                title: SEARCH_TIP,
                 onmousedown: move |ev: MouseEvent| ev.stop_propagation(),
                 onclick: move |_| on_open_palette.call(()),
                 span { "⌕" }
-                span { "Search resources…" }
-                kbd { "Ctrl+`" }
+                span { {SEARCH} }
+                kbd { {SEARCH_KEY} }
             }
             div { class: "hotbar-pins",
                 if hotbar_bank_count > 1 {
                     button {
                         class: "hotbar-bank-btn",
-                        title: "Previous Hotbar page",
+                        title: PREVIOUS_BANK,
                         disabled: hotbar_bank == 0,
                         onmousedown: move |ev: MouseEvent| ev.stop_propagation(),
                         onclick: move |_| on_change_hotbar_bank.call(hotbar_bank.saturating_sub(1)),
@@ -99,30 +124,29 @@ pub fn TopBar(
                             let key = command.key.clone();
                             let label = command.label.clone();
                             let page = command.page.clone();
-                            let prompt_id = command.prompt_id.clone();
                             let icon = command.icon;
                             let drag_page = page.clone();
                             let is_missing = command.is_missing();
                             let tip = command.tip();
                             let menu_key = key.clone();
-                            let menu_page = page.clone();
-                            let menu_prompt = prompt_id.clone();
+                            let clicked = command.clone();
+                            let use_command = move || {
+                                if let Some(message) = clicked.message() {
+                                    on_hotbar_command.call(message);
+                                }
+                            };
+                            let use_from_menu = use_command.clone();
+                            let use_label = command.use_label();
                             let oncontextmenu = move |ev: MouseEvent| {
                                 let mut items = Vec::new();
-                                if let Some(page) = menu_page.clone() {
-                                    items.push(MenuItem::action(
-                                        "Open",
-                                        Callback::new(move |()| on_hotbar_page.call(page.clone())),
-                                    ));
-                                } else if let Some(id) = menu_prompt.clone() {
-                                    items.push(MenuItem::action(
-                                        "Run",
-                                        Callback::new(move |()| on_hotbar_prompt.call(id.clone())),
-                                    ));
+                                if let Some(label) = use_label {
+                                    let use_command = use_from_menu.clone();
+                                    let run = Callback::new(move |()| use_command());
+                                    items.push(MenuItem::action(label, run));
                                 }
                                 let key = menu_key.clone();
                                 items.push(MenuItem::action(
-                                    "Remove from Hotbar",
+                                    REMOVE_FROM_HOTBAR,
                                     Callback::new(move |()| on_unpin.call(key.clone())),
                                 ));
                                 ctx_menu_event(ev, menu, items);
@@ -135,13 +159,7 @@ pub fn TopBar(
                                     oncontextmenu,
                                     draggable: page.is_some(),
                                     onmousedown: move |ev: MouseEvent| ev.stop_propagation(),
-                                    onclick: move |_| {
-                                        if let Some(page) = page.clone() {
-                                            on_hotbar_page.call(page);
-                                        } else if let Some(id) = prompt_id.clone() {
-                                            on_hotbar_prompt.call(id);
-                                        }
-                                    },
+                                    onclick: move |_| use_command(),
                                     ondragstart: move |_: DragEvent| {
                                         if let Some(page) = drag_page.clone() {
                                             hotbar_dragged.set(Some(page));
@@ -207,7 +225,7 @@ pub fn TopBar(
                     span { class: "hotbar-bank-label", "{hotbar_bank + 1}/{hotbar_bank_count}" }
                     button {
                         class: "hotbar-bank-btn",
-                        title: "Next Hotbar page",
+                        title: NEXT_BANK,
                         disabled: hotbar_bank + 1 >= hotbar_bank_count,
                         onmousedown: move |ev: MouseEvent| ev.stop_propagation(),
                         onclick: move |_| on_change_hotbar_bank.call(hotbar_bank + 1),
@@ -237,62 +255,10 @@ pub fn TopBar(
                                 on_close_tab.call(id);
                             }
                         };
-                        let oncontextmenu = {
-                            let on_close = on_close_tab;
-                            let on_settings = on_cluster_settings;
-                            let on_remove = on_remove_cluster;
-                            let on_pick = on_pick_color;
-                            let on_reset = on_reset_color;
-                            // Own copy for the closure (`name` stays free for
-                            // the tab's title attribute below).
-                            let menu_name = name.clone();
-                            move |ev: MouseEvent| {
-                                // Each menu callback owns its own copy of the
-                                // context name (String is not Copy, and the
-                                // outer closure is Fn, so clone per item).
-                                let n1 = menu_name.clone();
-                                let n2 = menu_name.clone();
-                                let n3 = menu_name.clone();
-                                let n4 = menu_name.clone();
-                                let close = |label, action| {
-                                    let run = move |()| on_close_tabs.call((id, action));
-                                    MenuItem::action(label, Callback::new(run))
-                                };
-                                let items = vec![
-                                    MenuItem::action(
-                                        "Cluster settings…",
-                                        Callback::new(move |()| on_settings.call(n1.clone())),
-                                    ),
-                                    MenuItem::action(
-                                        "Remove cluster…",
-                                        Callback::new(move |()| on_remove.call(n2.clone())),
-                                    ),
-                                    MenuItem::separator(),
-                                    MenuItem::submenu(
-                                        "Appearance",
-                                        vec![
-                                            MenuItem::action(
-                                                "Change icon color…",
-                                                Callback::new(move |()| on_pick.call(n3.clone())),
-                                            ),
-                                            MenuItem::action(
-                                                "Reset icon color",
-                                                Callback::new(move |()| on_reset.call(n4.clone())),
-                                            ),
-                                        ],
-                                    ),
-                                    MenuItem::separator(),
-                                    MenuItem::action(
-                                        "Close tab",
-                                        Callback::new(move |()| on_close.call(id)),
-                                    ),
-                                    close("Close other tabs", ViewCloseAction::Others),
-                                    close("Close tabs to the left", ViewCloseAction::Left),
-                                    close("Close tabs to the right", ViewCloseAction::Right),
-                                    close("Close all tabs", ViewCloseAction::All),
-                                ];
-                                ctx_menu_event(ev, menu, items);
-                            }
+                        let menu_name = name.clone();
+                        let oncontextmenu = move |ev: MouseEvent| {
+                            let items = cluster_menu_items(&menu_name, Some(id), on_cluster_command);
+                            ctx_menu_event(ev, menu, items);
                         };
                         rsx! {
                             div {
@@ -306,7 +272,7 @@ pub fn TopBar(
                                 span { class: "tab-name", "{display}" }
                                 span {
                                     class: "tab-close",
-                                    title: "Close cluster tab",
+                                    title: CLOSE_CLUSTER_TAB,
                                     onclick: onclose,
                                     "✕"
                                 }
@@ -318,7 +284,7 @@ pub fn TopBar(
             CaptionSpace {}
             button {
                 class: "split-view-btn",
-                title: "Open the current view group in a new window",
+                title: NEW_WINDOW_TIP,
                 disabled: !new_window_enabled,
                 onmousedown: move |ev: MouseEvent| ev.stop_propagation(),
                 onclick: move |_| on_open_new_window.call(()),
@@ -326,23 +292,19 @@ pub fn TopBar(
             }
             button {
                 class: if split_active { "split-view-btn active" } else { "split-view-btn" },
-                title: if split_active { "Close split view" } else { "Split view side by side" },
+                title: split_tip(split_active),
                 onmousedown: move |ev: MouseEvent| ev.stop_propagation(),
                 onclick: move |_| on_toggle_split.call(()),
                 Icon { name: IconName::Split }
             }
             button {
                 class: if ask_enabled { "ask-ai-btn" } else { "ask-ai-btn disabled" },
-                title: if ask_enabled {
-                    "Ask AI (Podscope AI assistant)"
-                } else {
-                    "Connect to a cluster to use Ask AI"
-                },
+                title: ask_ai_tip(ask_enabled),
                 disabled: !ask_enabled,
                 onmousedown: move |ev: MouseEvent| ev.stop_propagation(),
                 onclick: move |_| on_ask_ai.call(()),
                 AssistantIcon { size: 14 }
-                span { "Ask AI" }
+                span { {ASK_AI} }
             }
             button {
                 class: "theme-toggle",
@@ -532,14 +494,9 @@ pub fn Sidebar(
     expanded: Vec<String>,
     on_toggle_group: EventHandler<String>,
     hotbar_dragged: Signal<Option<Page>>,
-    /// Cluster menu actions (row right-click), keyed by context name.
-    on_cluster_settings: EventHandler<String>,
-    on_remove_cluster: EventHandler<String>,
-    on_pick_color: EventHandler<String>,
-    on_reset_color: EventHandler<String>,
-    /// "Add kubeconfig" submenu actions on the Clusters section title.
-    on_paste_kubeconfig: EventHandler<()>,
-    on_add_from_filesystem: EventHandler<()>,
+    /// A command of the menu of a cluster, for its context.
+    on_cluster_command: EventHandler<(String, ClusterCommand)>,
+    on_add_kubeconfig: EventHandler<AddKubeconfig>,
     /// Stop using an added kubeconfig file.
     on_forget_file: EventHandler<std::path::PathBuf>,
 ) -> Element {
@@ -569,24 +526,15 @@ pub fn Sidebar(
                     // "+" opens the "Add kubeconfig" menu.
                     button {
                         class: "cluster-add-btn",
-                        title: "Add kubeconfig",
-                        onclick: {
-                            let on_paste = on_paste_kubeconfig;
-                            let on_fs = on_add_from_filesystem;
-                            move |ev: MouseEvent| {
-                                ev.stop_propagation();
-                                let items = vec![
-                                    MenuItem::action(
-                                        "Add kubeconfig by pasting",
-                                        Callback::new(move |()| on_paste.call(())),
-                                    ),
-                                    MenuItem::action(
-                                        "Add kubeconfig from filesystem",
-                                        Callback::new(move |()| on_fs.call(())),
-                                    ),
-                                ];
-                                ctx_menu_event(ev, menu, items);
-                            }
+                        title: ADD_KUBECONFIG,
+                        onclick: move |ev: MouseEvent| {
+                            ev.stop_propagation();
+                            let item = |way: AddKubeconfig| {
+                                let add = move |()| on_add_kubeconfig.call(way);
+                                MenuItem::action(way.label(), Callback::new(add))
+                            };
+                            let items = AddKubeconfig::ALL.map(item).to_vec();
+                            ctx_menu_event(ev, menu, items);
                         },
                         "+"
                     }
@@ -597,9 +545,9 @@ pub fn Sidebar(
                         if let Some(file) = problem.added_file {
                             button {
                                 class: "btn-link",
-                                title: "Stop using this kubeconfig file. It stays on disk.",
+                                title: FORGET_FILE_TIP,
                                 onclick: move |_| on_forget_file.call(file.clone()),
-                                "Remove from Podscope"
+                                {FORGET_FILE}
                             }
                         }
                     }
@@ -626,47 +574,10 @@ pub fn Sidebar(
                             .as_ref()
                             .map(|c| format!("color: {c};"))
                             .unwrap_or_else(|| "color: inherit;".to_string());
-                        let oncontextmenu = {
-                            let on_settings = on_cluster_settings;
-                            let on_remove = on_remove_cluster;
-                            let on_pick = on_pick_color;
-                            let on_reset = on_reset_color;
-                            // Own copy for the closure (`ctx` stays free for
-                            // the row's key attribute below).
-                            let ctx_name = ctx.name.clone();
-                            move |ev: MouseEvent| {
-                                // Each menu callback owns its own copy of the
-                                // context name (String is not Copy).
-                                let n1 = ctx_name.clone();
-                                let n2 = ctx_name.clone();
-                                let n3 = ctx_name.clone();
-                                let n4 = ctx_name.clone();
-                                let items = vec![
-                                    MenuItem::action(
-                                        "Cluster settings…",
-                                        Callback::new(move |()| on_settings.call(n1.clone())),
-                                    ),
-                                    MenuItem::action(
-                                        "Remove cluster…",
-                                        Callback::new(move |()| on_remove.call(n2.clone())),
-                                    ),
-                                    MenuItem::separator(),
-                                    MenuItem::submenu(
-                                        "Appearance",
-                                        vec![
-                                            MenuItem::action(
-                                                "Change icon color…",
-                                                Callback::new(move |()| on_pick.call(n3.clone())),
-                                            ),
-                                            MenuItem::action(
-                                                "Reset icon color",
-                                                Callback::new(move |()| on_reset.call(n4.clone())),
-                                            ),
-                                        ],
-                                    ),
-                                ];
-                                ctx_menu_event(ev, menu, items);
-                            }
+                        let menu_name = ctx.name.clone();
+                        let oncontextmenu = move |ev: MouseEvent| {
+                            let items = cluster_menu_items(&menu_name, None, on_cluster_command);
+                            ctx_menu_event(ev, menu, items);
                         };
                         rsx! {
                             div {
@@ -1028,22 +939,8 @@ pub fn StatusBar(
     namespaces: Vec<String>,
     ns_filter: Vec<String>,
     on_namespace: EventHandler<Vec<String>>,
+    updates: Part<Updates>,
 ) -> Element {
-    let mut forwards = use_signal(portforward::list);
-    let mut ai_runs = use_signal(crate::ai::list_runs);
-    let mut process_panel_open = use_signal(|| false);
-    use_future(move || async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(1));
-        loop {
-            ticker.tick().await;
-            forwards.set(portforward::list());
-            ai_runs.set(crate::ai::list_runs());
-        }
-    });
-    let forwards_value = forwards.read().clone();
-    let ai_runs_value = ai_runs.read().clone();
-    let process_count = forwards_value.len() + ai_runs_value.len();
-
     let (dot, cls) = match &conn {
         ConnState::Connected { .. } => ("ok", "conn-ok"),
         ConnState::Connecting => ("notice", ""),
@@ -1066,85 +963,65 @@ pub fn StatusBar(
                 }
             }
             div { class: "spacer" }
-            div { class: "status-processes",
-                button {
-                    class: "status-process-button",
-                    title: "View and stop background port-forwards",
-                    onclick: move |_| process_panel_open.set(!process_panel_open()),
-                    "Processes"
-                    if process_count > 0 {
-                        span { class: "process-count", "{process_count}" }
-                    }
-                }
-                if process_panel_open() {
-                    div {
-                        class: "ctx-backdrop",
-                        onclick: move |_| process_panel_open.set(false),
-                    }
-                    div { class: "status-process-panel",
-                        div { class: "status-process-heading", "Background Processes" }
-                        if forwards_value.is_empty() && ai_runs_value.is_empty() {
-                            div { class: "status-process-empty", "No active background processes" }
-                        } else {
-                            if !forwards_value.is_empty() {
-                                div { class: "status-process-section", "Port Forwards" }
-                                for forward in forwards_value.clone() {
-                                    {
-                                        let mut forwards = forwards;
-                                        let ProcessRow { id, summary, target } = ProcessRow::from(&forward);
-                                        rsx! {
-                                            div { key: "forward-{id}", class: "status-process-row",
-                                                div { class: "status-process-details",
-                                                    div { class: "status-process-summary", "{summary}" }
-                                                    div { class: "status-process-target", "{target}" }
-                                                }
-                                                button {
-                                                    class: "status-process-stop",
-                                                    title: "Stop port-forward",
-                                                    onclick: move |_| {
-                                                        portforward::stop(id);
-                                                        forwards.set(portforward::list());
-                                                    },
-                                                    "Stop"
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if !ai_runs_value.is_empty() {
-                                div { class: "status-process-section", "Ask AI" }
-                                for run in ai_runs_value.clone() {
-                                    {
-                                        let ProcessRow { id, summary, target } = ProcessRow::from(&run);
-                                        rsx! {
-                                            div { key: "ai-{id}", class: "status-process-row",
-                                                div { class: "status-process-details",
-                                                    div { class: "status-process-summary", "{summary}" }
-                                                    div { class: "status-process-target", "{target}" }
-                                                }
-                                                button {
-                                                    class: "status-process-stop",
-                                                    title: "Stop AI run",
-                                                    onclick: move |_| crate::ai::cancel_run(id),
-                                                    "Stop"
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            ProcessesButton {}
             NamespaceFilter {
                 namespaces: namespaces,
                 selected: ns_filter,
                 on_change: on_namespace,
             }
             div { class: "statusbar-item {cls}", "{label}" }
-            super::update::VersionButton {}
+            super::update::VersionButton { updates }
+        }
+    }
+}
+
+/// What runs in the background, with a panel to stop it.
+#[component]
+fn ProcessesButton() -> Element {
+    let part = use_part(Processes::default, |_, ()| {});
+    let model = part.read();
+    let (count, is_open) = (model.count(), model.is_open);
+    let sections = model.sections();
+    rsx! {
+        div { class: "status-processes",
+            button {
+                class: "status-process-button",
+                title: processes::TIP,
+                onclick: move |_| part.send(ProcessMessage::Open(!is_open)),
+                {processes::LABEL}
+                if count > 0 {
+                    span { class: "process-count", "{count}" }
+                }
+            }
+            if is_open {
+                div {
+                    class: "ctx-backdrop",
+                    onclick: move |_| part.send(ProcessMessage::Open(false)),
+                }
+                div { class: "status-process-panel",
+                    div { class: "status-process-heading", {processes::TITLE} }
+                    if sections.is_empty() {
+                        div { class: "status-process-empty", {processes::EMPTY} }
+                    }
+                    for (kind, rows) in sections {
+                        div { class: "status-process-section", {kind.title()} }
+                        for ProcessRow { id, summary, target } in rows {
+                            div { key: "{kind:?}-{id}", class: "status-process-row",
+                                div { class: "status-process-details",
+                                    div { class: "status-process-summary", "{summary}" }
+                                    div { class: "status-process-target", "{target}" }
+                                }
+                                button {
+                                    class: "status-process-stop",
+                                    title: kind.stop_tip(),
+                                    onclick: move |_| part.send(ProcessMessage::Stop(kind, id)),
+                                    "Stop"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
