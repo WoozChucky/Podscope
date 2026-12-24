@@ -335,6 +335,16 @@ pub struct UsageRow {
     pub usage: Usage,
 }
 
+impl UsageRow {
+    pub fn cpu(&self) -> String {
+        metrics::fmt_cpu(self.usage.cpu_cores)
+    }
+
+    pub fn memory(&self) -> String {
+        metrics::fmt_mem(self.usage.mem_bytes)
+    }
+}
+
 /// What the keys of nodes start with.
 pub const NODE_PREFIX: &str = "node/";
 /// What the keys of pods start with.
@@ -391,6 +401,9 @@ pub fn record_history(history: &mut Samples, prefix: &str, rows: &[UsageRow]) {
 pub fn usage_series(samples: &Samples, key: &str) -> (Vec<f64>, Vec<f64>) {
     samples.get(key).into_iter().flatten().copied().unzip()
 }
+
+/// What the dash means that is there instead of a line.
+pub const WAITING: &str = "Waiting for another sample";
 
 /// How high a line goes at each sample, from 0 to 1 for the highest one.
 /// `None` until there are two samples to connect.

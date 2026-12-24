@@ -2,13 +2,12 @@
 //! with sparkline history sampled client-side while the page is open.
 
 use dioxus::prelude::*;
-use podscope_core::charts::{sparkline_heights, UsageRow};
+use podscope_core::charts::{sparkline_heights, UsageRow, WAITING};
 use podscope_core::metrics_page::{
     MetricsMessage, MetricsPage as Page, UsageTable, HINT, SOURCE_TEXT,
 };
 
 use crate::k8s::ClusterConn;
-use crate::metrics;
 use crate::part::use_part;
 use crate::ui::loading::LoadingIndicator;
 
@@ -93,8 +92,8 @@ fn metric_row(page: &Page, r: &UsageRow) -> Element {
     let key = r.key.clone();
     let ns = r.namespace.clone();
     let name = r.name.clone();
-    let cpu = metrics::fmt_cpu(r.usage.cpu_cores);
-    let mem = metrics::fmt_mem(r.usage.mem_bytes);
+    let cpu = r.cpu();
+    let mem = r.memory();
     let (cpu_series, mem_series) = page.trends(r);
     rsx! {
         tr {
@@ -116,7 +115,7 @@ pub(crate) fn sparkline(samples: &[f64], color: &str) -> Element {
     const W: f64 = 120.0;
     const H: f64 = 26.0;
     let Some(heights) = sparkline_heights(samples) else {
-        return rsx! { span { class: "dim", title: "Waiting for another sample", "—" } };
+        return rsx! { span { class: "dim", title: "{WAITING}", "—" } };
     };
     let step = W / (heights.len() as f64 - 1.0);
     let points = heights

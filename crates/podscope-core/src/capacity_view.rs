@@ -532,6 +532,7 @@ pub struct Capacity {
     loading: bool,
 }
 
+#[derive(Clone)]
 pub enum CapacityMessage {
     /// The nodes of the cluster and what their pods reserve.
     Nodes(Vec<NodeCapacity>),
