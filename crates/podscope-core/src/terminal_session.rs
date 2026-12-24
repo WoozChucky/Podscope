@@ -186,6 +186,7 @@ pub struct SpanView {
     pub text: String,
     pub fg: Color,
     pub bg: Color,
+    /// As in [`Cell::flags`]. The colors of inverse text are already swapped.
     pub flags: u8,
 }
 

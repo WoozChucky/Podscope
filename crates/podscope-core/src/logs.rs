@@ -4,6 +4,9 @@
 //! as it arrived, with the ANSI codes that carry its colors, and as plain text
 //! for the search. [`layout_line`] turns a line into the pieces to draw.
 
+use std::collections::BTreeMap;
+use std::ops::Range;
+
 use futures::{
     stream::{self, LocalBoxStream, SelectAll},
     AsyncBufReadExt, StreamExt, TryStreamExt,
@@ -135,6 +138,16 @@ impl SearchState {
         }
     }
 
+    /// The matches on the shown lines `lines`, by [`Match::line_idx`]. Lines
+    /// without a match have no entry.
+    pub fn matches_by_line(&self, lines: Range<usize>) -> BTreeMap<usize, Vec<Match>> {
+        let mut by_line: BTreeMap<usize, Vec<Match>> = BTreeMap::new();
+        for m in self.matches.iter().filter(|m| lines.contains(&m.line_idx)) {
+            by_line.entry(m.line_idx).or_default().push(m.clone());
+        }
+        by_line
+    }
+
     /// `active` limited to the matches there are, 0 without any.
     pub fn active_index(&self, active: usize) -> usize {
         active.min(self.matches.len().saturating_sub(1))
@@ -174,10 +187,10 @@ pub fn match_scroll_top(line_idx: usize, line_height: f64, viewport_height: f64)
 #[derive(Debug, PartialEq)]
 pub struct Piece {
     pub text: String,
-    /// `None` = default log foreground (or, for `ts`, the dimmed class
+    /// `None` = default log foreground (or, for `ts`, a dimmed
     /// color). Some(style) = an ANSI-styled content run.
     pub style: Option<Style>,
-    /// Part of the timestamp prefix (rendered with its own class).
+    /// Part of the timestamp prefix (drawn with its own look).
     pub ts: bool,
     /// Inside a search match.
     pub hl: bool,
@@ -819,6 +832,25 @@ mod tests {
         let filtered = compute_search_state("foo", false, false, true, &log);
         assert_eq!(filtered.view(log.len()), vec![0, 2]);
         assert_eq!(filtered.visible_text(&log), "foo\na foo");
+    }
+
+    #[test]
+    fn matches_are_grouped_for_the_lines_in_view() {
+        let log = lines(&["foo", "foo foo", "bar", "foo"]);
+        let state = compute_search_state("foo", false, false, false, &log);
+        let starts = |range| -> Vec<(usize, Vec<usize>)> {
+            state
+                .matches_by_line(range)
+                .into_iter()
+                .map(|(line, ms)| (line, ms.iter().map(|m| m.start).collect()))
+                .collect()
+        };
+        assert_eq!(starts(1..3), vec![(1, vec![0, 4])]);
+        assert_eq!(starts(2..4), vec![(3, vec![0])]);
+        // The view can be scrolled past the end when lines go away.
+        #[allow(clippy::reversed_empty_ranges)]
+        let past_the_end = 9..4;
+        assert!(starts(past_the_end).is_empty());
     }
 
     #[test]

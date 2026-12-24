@@ -23,7 +23,7 @@ use dioxus::prelude::*;
 use futures::StreamExt;
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::Api;
-use podscope_core::logs::{self, Match, SearchState};
+use podscope_core::logs::{self, SearchState};
 
 use crate::ansi;
 use crate::k8s::ClusterConn;
@@ -439,12 +439,7 @@ pub fn PodLogs(
     // The window of lines to mount, with their matches attached. The text
     // is the RAW line (ANSI codes intact — layout_line turns them into
     // colors); the plain buffer only feeds search.
-    let mut per_line: std::collections::BTreeMap<usize, Vec<Match>> = Default::default();
-    for m in matches.iter() {
-        if m.line_idx >= first && m.line_idx < last {
-            per_line.entry(m.line_idx).or_default().push(m.clone());
-        }
-    }
+    let per_line = st.matches_by_line(first..last);
     let window: Vec<(usize, String)> = (first..last)
         .map(|li| (li, lines_ref[view[li]].clone()))
         .collect();
