@@ -3,47 +3,27 @@
 //! tab; the pane fetches the
 //! pod's container list itself and carries the container selector.
 //!
-//! The exec streams feed a shared `Screen` (behind a mutex) through a
-//! `vte::Parser`; keystrokes are encoded with `terminal::key_bytes` and
-//! queued through a channel so they reach the pod's stdin in order.
+//! The exec streams feed a shared [`TermState`] (behind a mutex); keystrokes
+//! are encoded with `terminal::key_bytes` and queued through a channel so they
+//! reach the pod's stdin in order.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use dioxus::html::ModifiersInteraction;
 use dioxus::prelude::*;
-use futures::{SinkExt, StreamExt};
-use k8s_openapi::api::core::v1::Pod;
-use kube::api::{Api, AttachParams, AttachedProcess, TerminalSize};
+use futures::StreamExt;
+use kube::api::AttachedProcess;
+use podscope_core::logs::pick_container;
+use podscope_core::terminal_session::{
+    exit_message, fetch_containers, open_shell, row_spans, SpanView, TermState, RENDER_INTERVAL,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::k8s::ClusterConn;
-use crate::terminal::{self, Cell, Screen};
+use crate::terminal;
 use crate::ui::loading::LoadingIndicator;
-use crate::ui::pod_logs::fetch_containers;
-
-/// Grid size announced to the container's TTY (also the render size).
-const COLS: usize = 110;
-const ROWS: usize = 28;
-/// Minimum gap between UI re-renders triggered by terminal output.
-const RENDER_INTERVAL: Duration = Duration::from_millis(100);
-/// Lines scrolled per wheel notch.
-const SCROLL_STEP: usize = 3;
-
-/// Emulator state shared between the reader tasks and the render function.
-struct TermState {
-    parser: vte::Parser,
-    screen: Screen,
-}
-
-/// One styled run of characters within a row.
-struct SpanView {
-    text: String,
-    fg: crate::terminal::Color,
-    bg: crate::terminal::Color,
-    flags: u8,
-}
 
 /// Terminal pane for a dock tab: container selector + restart + the session
 /// grid. Self-contained — it fetches the pod's container list itself.
@@ -84,12 +64,7 @@ pub fn TerminalPane(
             // On failure the session still starts, against the pod's default
             // container (empty selection in the exec params).
             if let Ok(cs) = fetch_containers(&client, &ns_fc, &pod_fc).await {
-                let pick = initial
-                    .as_ref()
-                    .filter(|c| cs.contains(c))
-                    .cloned()
-                    .or_else(|| cs.first().cloned())
-                    .unwrap_or_default();
+                let pick = pick_container(initial.as_ref(), &cs).unwrap_or_default();
                 container.set(pick);
                 containers.set(cs);
             }
@@ -171,12 +146,7 @@ fn TermSession(
     let client = conn.client.clone();
 
     // Emulator state shared between the reader tasks and the render function.
-    let state = use_signal(|| {
-        Arc::new(Mutex::new(TermState {
-            parser: vte::Parser::new(),
-            screen: Screen::new(COLS, ROWS),
-        }))
-    });
+    let state = use_signal(|| Arc::new(Mutex::new(TermState::default())));
     // Sender half of the stdin queue; the session future owns the receiver
     // and writes to the stream in order.
     let mut stdin_tx = use_signal(|| None::<futures::channel::mpsc::UnboundedSender<Vec<u8>>>);
@@ -195,39 +165,13 @@ fn TermSession(
         let name = name.clone();
         let container = container.clone();
         async move {
-            let ap = AttachParams {
-                container: if container.is_empty() {
-                    None
-                } else {
-                    Some(container)
-                },
-                stdin: true,
-                stdout: true,
-                // The API rejects tty+stderr together; with a TTY the server
-                // merges stderr into stdout anyway.
-                stderr: false,
-                tty: true,
-                ..Default::default()
-            };
-            let api = Api::<Pod>::namespaced(client, &namespace);
-            let mut proc = match api.exec(&name, ["/bin/sh"], &ap).await {
+            let mut proc = match open_shell(client, &namespace, &name, container).await {
                 Ok(p) => p,
                 Err(e) => {
-                    ended.set(Some(format!("{e:#}")));
+                    ended.set(Some(e));
                     return;
                 }
             };
-
-            // Tell the container's TTY the grid size so line wrapping matches
-            // what we render.
-            if let Some(mut size_tx) = proc.terminal_size() {
-                let _ = size_tx
-                    .send(TerminalSize {
-                        width: COLS as u16,
-                        height: ROWS as u16,
-                    })
-                    .await;
-            }
 
             // stdin goes through a queue so keystrokes are written in order.
             let (tx, mut rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
@@ -240,14 +184,7 @@ fn TermSession(
             // Exit status watcher.
             if let Some(status_fut) = proc.take_status() {
                 spawn(async move {
-                    let msg = match status_fut.await {
-                        Some(status) => match status.code {
-                            Some(0) => "Process exited (0)".to_string(),
-                            Some(code) => format!("Process exited with code {code}"),
-                            None => "Process ended".to_string(),
-                        },
-                        None => "Connection closed".to_string(),
-                    };
+                    let msg = exit_message(status_fut.await.as_ref());
                     ended.set(Some(msg));
                     tick.set(tick() + 1);
                 });
@@ -275,10 +212,7 @@ fn TermSession(
                         match reader.read(&mut buf).await {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
-                                {
-                                    let TermState { parser, screen } = &mut *st.lock().unwrap();
-                                    parser.advance(screen, &buf[..n]);
-                                }
+                                st.lock().unwrap().feed(&buf[..n]);
                                 // Always render the first chunk (the shell
                                 // prompt) and anything after a quiet gap;
                                 // throttled bursts schedule one deferred tick
@@ -351,12 +285,12 @@ fn TermSession(
             return;
         }
         ev.prevent_default();
-        let sb = state.read().lock().unwrap().screen.scrollback_len();
-        if dy > 0.0 {
-            scroll_off.set(scroll_off().saturating_sub(SCROLL_STEP).min(sb));
-        } else {
-            scroll_off.set((scroll_off() + SCROLL_STEP).min(sb));
-        }
+        let off = state
+            .read()
+            .lock()
+            .unwrap()
+            .scrolled(scroll_off(), dy > 0.0);
+        scroll_off.set(off);
     };
 
     // Take the keyboard whenever the grid comes into view.
@@ -375,44 +309,14 @@ fn TermSession(
     let scroll_value = scroll_off();
 
     // Snapshot the grid into owned rows so the mutex isn't held during rsx.
-    let (rows, cursor_row, cursor_col, cursor_on, effective_off) = {
-        let st = state.read().clone();
-        let mut g = st.lock().unwrap();
-        // Alternate-screen enter/leave (vim &co): snap back to the live view.
-        let mut off = scroll_value.min(g.screen.scrollback_len());
-        if g.screen.screen_switched || g.screen.take_return_to_main {
-            g.screen.screen_switched = false;
-            g.screen.take_return_to_main = false;
-            scroll_off.set(0);
-            off = 0;
-        }
-        let screen = &g.screen;
-        let sb = screen.scrollback_len();
-        let mut rows: Vec<Vec<Cell>> = Vec::with_capacity(ROWS);
-        if off == 0 {
-            rows.extend(screen.visible_rows().iter().map(|r| r.to_vec()));
-        } else {
-            rows.extend(
-                screen
-                    .scrollback_rows()
-                    .iter()
-                    .skip(sb - off)
-                    .take(ROWS)
-                    .cloned(),
-            );
-            if rows.len() < ROWS {
-                rows.extend(
-                    screen
-                        .visible_rows()
-                        .iter()
-                        .take(ROWS - rows.len())
-                        .map(|r| r.to_vec()),
-                );
-            }
-        }
-        let cursor_on = off == 0 && screen.cursor_visible && ended_value.is_none();
-        (rows, screen.cursor_row, screen.cursor_col, cursor_on, off)
-    };
+    let view = state
+        .read()
+        .lock()
+        .unwrap()
+        .view(scroll_value, ended_value.is_some());
+    if view.back_to_live {
+        scroll_off.set(0);
+    }
 
     rsx! {
         if connecting {
@@ -424,48 +328,22 @@ fn TermSession(
             onkeydown: on_key,
             onwheel: on_wheel,
             onmounted: move |ev: MountedEvent| grid.set(Some(ev.data())),
-            for (i, row) in rows.iter().enumerate() {
+            for (i, row) in view.rows.iter().enumerate() {
                 div {
                     class: "term-row",
-                    for sp in row_spans(row, if cursor_on && i == cursor_row { Some(cursor_col) } else { None }) {
+                    for sp in row_spans(row, view.cursor.filter(|c| c.0 == i).map(|c| c.1)) {
                         span { style: "{span_style(&sp)}", "{sp.text}" }
                     }
                 }
             }
         }
-        if effective_off > 0 {
+        if view.offset > 0 {
             div { class: "term-scrolled", "Viewing history — scroll down to follow output" }
         }
         if let Some(msg) = ended_value {
             div { class: "term-ended", "{msg}" }
         }
     }
-}
-
-/// Split a row into styled runs, grouping consecutive cells that share the
-/// same appearance. `cursor` marks the cell to draw as a block cursor.
-fn row_spans(cells: &[Cell], cursor: Option<usize>) -> Vec<SpanView> {
-    let mut spans: Vec<SpanView> = Vec::new();
-    for (i, cell) in cells.iter().enumerate() {
-        let (mut fg, mut bg, mut flags) = (cell.fg, cell.bg, cell.flags);
-        if Some(i) == cursor {
-            // Block cursor: swap the cell's colors and force bold.
-            std::mem::swap(&mut fg, &mut bg);
-            flags |= 1;
-        }
-        match spans.last_mut() {
-            Some(last) if last.fg == fg && last.bg == bg && last.flags == flags => {
-                last.text.push(cell.ch);
-            }
-            _ => spans.push(SpanView {
-                text: cell.ch.to_string(),
-                fg,
-                bg,
-                flags,
-            }),
-        }
-    }
-    spans
 }
 
 /// CSS for one span's resolved colors/flags.
