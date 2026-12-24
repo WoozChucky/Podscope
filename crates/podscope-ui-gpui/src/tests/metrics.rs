@@ -75,7 +75,7 @@ fn open_overview(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Overvie
     let conn = conn();
     conn.cache.set_overview(snapshot());
     let mut page = None;
-    let window = cx.open_window(size(px(1200.0), px(900.0)), |window, cx| {
+    let window = open_window(cx, size(px(1200.0), px(900.0)), |window, cx| {
         let overview = cx.new(|cx| OverviewPage::new(conn, "dev".into(), window, cx));
         page = Some(overview.clone());
         Root::new(overview, window, cx)
@@ -226,7 +226,7 @@ fn a_cluster_without_sources_gets_one_quiet_line(cx: &mut TestAppContext) {
 fn open_metrics(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<MetricsPage>) {
     init(cx);
     let mut page = None;
-    let window = cx.open_window(size(px(1200.0), px(800.0)), |window, cx| {
+    let window = open_window(cx, size(px(1200.0), px(800.0)), |window, cx| {
         let metrics = cx.new(|cx| MetricsPage::new(conn(), Vec::new(), cx));
         page = Some(metrics.clone());
         Root::new(metrics, window, cx)
@@ -295,7 +295,7 @@ fn open_metrics_tab(
         table
     });
     let mut details = None;
-    let window = cx.open_window(size(px(1200.0), px(800.0)), |window, cx| {
+    let window = open_window(cx, size(px(1200.0), px(800.0)), |window, cx| {
         let panel = cx.new(|cx| ObjectDetails::new(conn(), Owner::Resources(table), window, cx));
         details = Some(panel.clone());
         Root::new(panel, window, cx)

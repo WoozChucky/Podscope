@@ -2,11 +2,14 @@
 
 use gpui_kit::component::Root;
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{px, size, App, AppContext, Entity, Role, TestAppContext, WindowHandle};
+use gpui_kit::{
+    px, size, App, AppContext, Context, Entity, Pixels, Role, Size, TestAppContext,
+    VisualTestContext, Window, WindowHandle,
+};
 use podscope_core::extensions::builtin_registry;
 use podscope_core::k8s::ContextInfo;
 use podscope_core::main_window::{MainWindow, WindowMessage};
-use podscope_core::navigation::{nav_rows, nav_sections};
+use podscope_core::navigation::{nav_rows, nav_sections, NavAction};
 use podscope_core::page::Page;
 use podscope_core::resource_table::{ResourceTable, TableMessage as M};
 use podscope_core::test_support::{conn, row};
@@ -34,6 +37,18 @@ pub fn init(cx: &mut TestAppContext) {
     });
 }
 
+/// Opens a window with a screen reader attached, because GPUI only then
+/// notices when two elements have the same name.
+pub fn open_window(
+    cx: &mut TestAppContext,
+    size: Size<Pixels>,
+    build: impl FnOnce(&mut Window, &mut Context<Root>) -> Root,
+) -> WindowHandle<Root> {
+    let window = cx.open_window(size, build);
+    VisualTestContext::from_window(window.into(), cx).simulate_accessibility_activation();
+    window
+}
+
 /// The whole window, connected to a cluster with the Pods open.
 pub fn open_all(cx: &mut TestAppContext) -> (WindowHandle<Root>, Main) {
     let (window, frame) = open_frame(Vec::new(), cx);
@@ -53,7 +68,7 @@ pub fn open_frame(
     let mut model = MainWindow::default();
     (model.tabs, model.contexts) = (vec![tab], contexts);
     let mut opened = None;
-    let window = cx.open_window(size(px(1200.0), px(800.0)), |window, cx| {
+    let window = open_window(cx, size(px(1200.0), px(800.0)), |window, cx| {
         // This never looks for updates.
         let frame = cx.new(|cx| Frame::new(model, Updates::default(), window, cx));
         opened = Some(frame.clone());
@@ -105,6 +120,41 @@ fn the_navigator_opens_groups_and_pages(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn every_page_opens(cx: &mut TestAppContext) {
+    let (window, main) = open_all(cx);
+    let sections = nav_sections(&[], false, builtin_registry().navigation());
+    let mut open = Vec::new();
+    let rows = loop {
+        let rows = nav_rows(&sections, &open);
+        let closed = rows.iter().filter_map(|row| match &row.action {
+            NavAction::Toggle { name, is_open } if !is_open => Some(name.clone()),
+            NavAction::Show(_) | NavAction::Toggle { .. } | NavAction::None => None,
+        });
+        let closed: Vec<_> = closed.collect();
+        if closed.is_empty() {
+            break rows;
+        }
+        open.extend(closed);
+    };
+    let pages = rows.into_iter().filter_map(|row| match row.action {
+        NavAction::Show(page) => Some(page),
+        NavAction::Toggle { .. } | NavAction::None => None,
+    });
+    let pages: Vec<_> = pages.collect();
+    assert!(pages.len() > 20);
+    for page in pages {
+        cx.update(|cx| {
+            main.update(cx, |main, cx| {
+                main.send(WindowMessage::ShowPage(page), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn a_page_that_is_missing_says_so(cx: &mut TestAppContext) {
     let (window, main) = open_all(cx);
     cx.update(|cx| {
@@ -132,7 +182,7 @@ fn open(cx: &mut TestAppContext) -> (WindowHandle<Root>, Table) {
         table
     });
     let shown = table.clone();
-    let window = cx.open_window(size(px(1200.0), px(800.0)), |window, cx| {
+    let window = open_window(cx, size(px(1200.0), px(800.0)), |window, cx| {
         let list = cx.new(|cx| ResourceList::new(conn(), shown, window, cx));
         Root::new(list, window, cx)
     });

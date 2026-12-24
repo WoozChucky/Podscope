@@ -120,7 +120,8 @@ pub fn loading(text: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
     let p = colors(cx);
     let text = text.into();
     row()
-        .id("loading")
+        // A page can wait for more than one thing.
+        .id(SharedString::from(format!("loading-{text}")))
         .role(Role::Status)
         .aria_label(text.clone())
         .justify_center()

@@ -39,7 +39,7 @@ use crate::object_menu::{Owner, Table};
 use crate::part::Part;
 use crate::port_forwards::{self, Forwards, ForwardsPage};
 use crate::resource_list::ResourceList;
-use crate::tests::{init, open_all, titles};
+use crate::tests::{init, open_all, open_window, titles};
 
 type Requests = Rc<RefCell<Vec<PanelRequest>>>;
 type Integration = Entity<Part<IntegrationTable>>;
@@ -48,7 +48,7 @@ fn show<V: Render>(
     cx: &mut TestAppContext,
     make: impl FnOnce(&mut Window, &mut Context<V>) -> V,
 ) -> WindowHandle<Root> {
-    cx.open_window(size(px(1200.0), px(800.0)), |window, cx| {
+    open_window(cx, size(px(1200.0), px(800.0)), |window, cx| {
         let view = cx.new(|cx| make(window, cx));
         Root::new(view, window, cx)
     })
