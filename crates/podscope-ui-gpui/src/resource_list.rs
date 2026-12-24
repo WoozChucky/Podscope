@@ -7,10 +7,8 @@ use gpui_kit::base::TestSupportExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::scroll::Scrollbar;
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable};
+use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use podscope_core::k8s::ClusterConn;
@@ -20,14 +18,15 @@ use podscope_core::resource_table::{
 };
 use podscope_core::rows::RowView;
 
-use crate::dialogs;
+use crate::dialogs::{self, FocusBefore};
 use crate::object_details::ObjectDetails;
-use crate::object_menu::{Table, Target};
+use crate::object_menu::{Owner, Table, Target};
+use crate::table::{self, Rows};
 use crate::theme::colors;
-use crate::widgets::{button, class_color, column, dot, focus_line, hint, loading, outcome, row};
+use crate::widgets::{
+    button, column, focus_line, hint, loading, meta, outcome, row, title, toolbar,
+};
 
-const ROW_HEIGHT: Pixels = px(35.0);
-const HEADER_HEIGHT: Pixels = px(36.0);
 const CHECK_WIDTH: Pixels = px(34.0);
 
 /// A column that is being resized with the mouse.
@@ -41,11 +40,9 @@ pub struct ResourceList {
     conn: ClusterConn,
     table: Table,
     filter: Entity<InputState>,
-    rows: UniformListScrollHandle,
-    across: ScrollHandle,
+    rows: Rows,
     drag: Option<ColumnDrag>,
-    /// What had the focus before a dialog took it.
-    before_dialog: Option<Option<FocusHandle>>,
+    before_dialog: FocusBefore,
     _subscriptions: [Subscription; 2],
 }
 
@@ -70,10 +67,9 @@ impl ResourceList {
             conn,
             table,
             filter,
-            rows: UniformListScrollHandle::new(),
-            across: ScrollHandle::new(),
+            rows: Rows::new(cx),
             drag: None,
-            before_dialog: None,
+            before_dialog: FocusBefore::default(),
             _subscriptions,
         }
     }
@@ -91,13 +87,7 @@ impl ResourceList {
             self.filter
                 .update(cx, |input, cx| input.set_value(filter, window, cx));
         }
-        if has_dialog && self.before_dialog.is_none() {
-            self.before_dialog = Some(window.focused(cx));
-        } else if !has_dialog {
-            if let Some(focus) = self.before_dialog.take().flatten() {
-                focus.focus(window, cx);
-            }
-        }
+        self.before_dialog.follow(has_dialog, window, cx);
         cx.notify();
     }
 
@@ -112,34 +102,11 @@ impl ResourceList {
 
     fn toolbar(&self, model: &ResourceTable, cx: &Context<Self>) -> impl IntoElement {
         let p = colors(cx);
-        let meta = |text: String| {
-            let meta = div().text_size(px(12.5)).text_color(rgba(p.text_dimmed));
-            meta.whitespace_nowrap().child(text)
-        };
         let deleting = model.deleting;
-        row()
-            .id("toolbar")
-            .role(Role::Toolbar)
-            .flex_none()
-            .flex_wrap()
-            .gap(px(12.0))
-            .px(px(16.0))
-            .py(px(10.0))
-            .bg(rgba(p.bg_primary))
-            .border_b_1()
-            .border_color(rgba(p.border))
-            .child(
-                div()
-                    .id("title")
-                    .role(Role::Heading)
-                    .aria_label(model.title().to_string())
-                    .text_size(px(16.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgba(p.text_accent))
-                    .child(model.title().to_string()),
-            )
+        toolbar(cx)
+            .child(title(model.title().to_string(), cx))
             .when(model.loaded, |this| {
-                this.child(meta(model.count_text()))
+                this.child(meta(model.count_text(), cx))
                     .children(model.only_text().map(|what| {
                         button("show-all", format!("{what} ✕"))
                             .secondary()
@@ -147,7 +114,7 @@ impl ResourceList {
                             .tooltip(format!("{what}. Click to show all."))
                             .on_click(self.sends(|_| M::ShowAll))
                     }))
-                    .children(model.stale_text().map(|text| meta(text.to_string())))
+                    .children(model.stale_text().map(|text| meta(text, cx)))
             })
             .children(model.checked_text().map(|text| {
                 let label = if deleting {
@@ -157,7 +124,7 @@ impl ResourceList {
                 };
                 row()
                     .gap(px(12.0))
-                    .child(meta(text).text_color(rgba(p.accent)))
+                    .child(meta(text, cx).text_color(rgba(p.accent)))
                     .child(
                         button("delete-checked", label)
                             .danger()
@@ -285,7 +252,7 @@ impl ResourceList {
         let width = CHECK_WIDTH + px(widths.sum::<f32>());
         let empty = match (model.loading_text(), model.empty_text()) {
             (Some(text), _) => Some(loading(text, cx).into_any_element()),
-            (None, Some(text)) => Some(nothing(text, cx).into_any_element()),
+            (None, Some(text)) => Some(table::nothing("▤", text, cx)),
             (None, None) => None,
         };
         let list = uniform_list(
@@ -293,40 +260,10 @@ impl ResourceList {
             model.len(),
             cx.processor(|this, range, _, cx| this.visible_rows(range, cx)),
         );
-        let table = column()
-            .h_full()
-            .min_w_full()
-            .w(width)
-            .child(self.header_row(model, headers, cx))
-            .child(list.track_scroll(&self.rows).flex_1().min_h_0());
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .child(
-                div()
-                    .id("table")
-                    .role(Role::Table)
-                    .aria_label(model.title().to_string())
-                    .aria_row_count(model.len())
-                    .size_full()
-                    .overflow_x_scroll()
-                    .restrict_scroll_to_axis()
-                    .track_scroll(&self.across)
-                    .child(table),
-            )
-            .children(empty.map(|text| {
-                let below = div().absolute().left_0().right_0().top(HEADER_HEIGHT);
-                below.child(text)
-            }))
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .top(HEADER_HEIGHT)
-                    .child(Scrollbar::vertical(&self.rows)),
-            )
-            .child(Scrollbar::horizontal(&self.across))
+        let header = self.header_row(model, headers, cx);
+        let title = model.title().to_string();
+        self.rows
+            .draw(title, width, header, model.len(), list, empty)
     }
 
     fn header_row(
@@ -335,19 +272,8 @@ impl ResourceList {
         headers: Vec<Header>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let p = colors(cx);
         let headers = headers.into_iter().map(|header| self.header(header, cx));
-        row()
-            .id("header")
-            .role(Role::Row)
-            .flex_none()
-            .h(HEADER_HEIGHT)
-            .bg(rgba(p.bg_primary))
-            .border_b_1()
-            .border_color(rgba(p.border))
-            .text_size(px(11.5))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(rgba(p.text_secondary))
+        table::head(cx)
             .child(check_cell(
                 Checkbox::new("check-all")
                     .accessibility_label("Select all visible resources")
@@ -462,6 +388,24 @@ impl ResourceList {
         Some(overlay)
     }
 
+    /// Goes to another row with the keys.
+    fn walk(
+        &mut self,
+        place: usize,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let model = self.table.read(cx).model();
+        let next = self.rows.next(event, place, model.len());
+        if let Some((next, row)) = next.and_then(|next| Some((next, model.row(next)?))) {
+            let id = row_id(row);
+            self.rows.go_to(next, id, window, cx);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
     fn visible_rows(&self, places: Range<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
         let model = self.table.read(cx).model();
         let widths: Vec<Pixels> = model
@@ -483,12 +427,6 @@ impl ResourceList {
         cx: &Context<Self>,
     ) -> AnyElement {
         let p = colors(cx);
-        let selected = model.is_selected(object);
-        let background = match (selected, place % 2) {
-            (true, _) => Some(p.selected),
-            (false, 1) => Some(p.stripe),
-            _ => None,
-        };
         let key: Key = (object.namespace.clone(), object.name.clone());
         let (clicked, checked) = (key.clone(), key.clone());
         let namespace = model.namespaced().then(|| {
@@ -496,31 +434,25 @@ impl ResourceList {
             namespace.child(object.namespace.clone())
         });
         let name = div().child(object.name.clone());
-        let cells = model.cells(object).map(|cell| self::cell(cell, cx));
-        let cells = namespace.into_iter().chain([name]).chain(cells);
-        let cells = cells.zip(widths).map(|(cell, width)| {
+        let names = namespace.into_iter().chain([name]);
+        let cells = model
+            .cells(object)
+            .map(|cell| (used_cell(&cell, cx), cell.used_text()));
+        let cells = names.map(|name| (name, None)).chain(cells);
+        let cells = cells.zip(widths).enumerate();
+        let cells = cells.map(|(place, ((cell, tip), width))| {
             let cell = cell.truncate().w(*width).flex_none().px(px(12.0));
-            cell.id("cell").role(Role::Cell)
+            cell.id(("cell", place))
+                .role(Role::Cell)
+                .when_some(tip, |this, tip| this.tooltip(hint(tip)))
         });
-        let line = row()
-            .id(SharedString::from(format!("{}/{}", key.0, key.1)))
-            .test_support()
-            .role(Role::Row)
-            .aria_label(object.name.clone())
-            .aria_row_index(place)
-            .aria_selected(selected)
-            .w_full()
-            .h(ROW_HEIGHT)
-            .border_b_1()
-            .border_color(rgba(p.row_border))
-            .text_size(px(13.0))
-            .when(selected, |this| this.text_color(rgba(p.text_accent)))
-            .when_some(background, |this, color| this.bg(rgba(color)))
-            .when(!selected, |this| {
-                this.hover(|style| style.bg(rgba(p.hover)))
-            })
-            .tab_index(0)
-            .focus_visible(|style| style.shadow(focus_line(p)))
+        let (id, name) = (row_id(object), object.name.clone());
+        let line = self
+            .rows
+            .line(id, name, place, model.is_selected(object), cx)
+            .on_key_down(cx.listener(move |this, event, window, cx| {
+                this.walk(place, event, window, cx);
+            }))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 let found = this.table.read(cx).model().find(&clicked).cloned();
@@ -540,14 +472,16 @@ impl ResourceList {
             return line.into_any_element();
         }
         let table = self.table.clone();
-        line.context_menu(move |menu, window, cx| {
-            let found = table.read(cx).model().find(&key).cloned();
-            match found {
-                Some(row) => Target::new(&table, row, cx).fill(menu, window, cx),
-                None => menu,
-            }
-        })
-        .into_any_element()
+        self.rows
+            .with_menu(line, place, move |menu, window, cx| {
+                let found = table.read(cx).model().find(&key).cloned();
+                match found {
+                    Some(row) => Target::new(&Owner::Resources(table.clone()), row, cx)
+                        .fill(menu, window, cx),
+                    None => menu,
+                }
+            })
+            .into_any_element()
     }
 }
 
@@ -563,48 +497,27 @@ fn check_cell(check: Checkbox) -> impl IntoElement {
         .child(check.small())
 }
 
-fn cell(cell: TableCell, cx: &App) -> Div {
+/// A cell, with a bar for how much of a node is used.
+fn used_cell(cell: &TableCell, cx: &App) -> Div {
     let p = colors(cx);
-    let view = &cell.cell;
-    let text = div()
-        .truncate()
-        .when_some(class_color(view.class, p), |this, color| {
-            this.text_color(color)
-        })
-        .when(view.class == "mono", |this| {
-            let mono = cx.theme().mono_font_family.clone();
-            this.font_family(mono).text_size(px(12.0))
-        })
-        .child(view.text.clone());
-    if let Some(percent) = cell.used {
-        let color = if cell.is_cpu { p.accent } else { 0xc93dceff };
-        let fill = div()
-            .h_full()
-            .min_w(px(1.0))
-            .rounded(px(2.0))
-            .bg(rgba(color));
-        let track = div().flex_none().w(px(55.0)).h(px(4.0)).rounded(px(2.0));
-        let track = track.bg(rgba(p.border_faint));
-        let fill = fill.w(relative(percent.clamp(0.0, 100.0) as f32 / 100.0));
-        return row().gap(px(7.0)).child(track.child(fill)).child(text);
-    }
-    match view.dot {
-        Some(class) => row().gap(px(8.0)).child(dot(class, p)).child(text),
-        None => text,
-    }
+    let text = table::cell(&cell.cell, cx);
+    let Some(percent) = cell.used else {
+        return text;
+    };
+    let color = if cell.is_cpu { p.accent } else { 0xc93dceff };
+    let fill = div()
+        .h_full()
+        .min_w(px(1.0))
+        .rounded(px(2.0))
+        .bg(rgba(color));
+    let track = div().flex_none().w(px(55.0)).h(px(4.0)).rounded(px(2.0));
+    let track = track.bg(rgba(p.border_faint));
+    let fill = fill.w(relative(percent.clamp(0.0, 100.0) as f32 / 100.0));
+    row().gap(px(7.0)).child(track.child(fill)).child(text)
 }
 
-fn nothing(text: String, cx: &App) -> impl IntoElement {
-    let p = colors(cx);
-    column()
-        .id("empty")
-        .role(Role::Status)
-        .aria_label(text.clone())
-        .items_center()
-        .p(px(40.0))
-        .text_color(rgba(p.text_dimmed))
-        .child(div().text_size(px(34.0)).mb(px(12.0)).child("▤"))
-        .child(text)
+fn row_id(row: &RowView) -> SharedString {
+    format!("{}/{}", row.namespace, row.name).into()
 }
 
 /// What went wrong or was done, above the table.
@@ -624,9 +537,7 @@ fn bands(model: &ResourceTable, cx: &App) -> Option<impl IntoElement> {
     });
     let status = model.panel.status.clone();
     let status = status.map(|(ok, text)| outcome("status", ok, text, cx));
-    let bands: Vec<_> = [error, metrics, status].into_iter().flatten().collect();
-    let place = column().flex_none().gap(px(12.0)).px(px(16.0)).py(px(12.0));
-    (!bands.is_empty()).then(|| place.children(bands))
+    table::bands([error, metrics, status].into_iter().flatten().collect())
 }
 
 /// The strip above the Deployments that sums up those in view.
@@ -685,9 +596,9 @@ impl Render for ResourceList {
             .children(model.insights().map(|insights| insights_bar(insights, cx)))
             .child(self.rows_table(model, cx));
         let details = selected.map(|id| {
-            let (conn, table) = (self.conn.clone(), self.table.clone());
+            let (conn, owner) = (self.conn.clone(), Owner::Resources(self.table.clone()));
             window.use_keyed_state(id, cx, |window, cx| {
-                ObjectDetails::new(conn, table, window, cx)
+                ObjectDetails::new(conn, owner, window, cx)
             })
         });
         page.children(details)

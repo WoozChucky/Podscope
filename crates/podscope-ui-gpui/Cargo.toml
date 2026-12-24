@@ -10,6 +10,7 @@ publish = false
 podscope-core = { path = "../podscope-core" }
 podscope-settings = { path = "../podscope-settings" }
 podscope-kube = { path = "../podscope-kube" }
+podscope-integrations = { path = "../podscope-integrations" }
 # Pins GPUI itself, which changes its API between versions.
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 futures = "0.3"

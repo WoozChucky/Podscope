@@ -28,9 +28,9 @@ pub struct Listed {
     /// `None` when it is unknown what there is, so that earlier rows can stay.
     pub rows: Option<Vec<RowView>>,
     pub not_installed: bool,
-    problem: Option<String>,
+    pub problem: Option<String>,
     /// Whether the problem is only with some of the kinds of the page.
-    partial: bool,
+    pub partial: bool,
 }
 
 impl Source {
@@ -197,6 +197,11 @@ impl IntegrationTable {
     /// a name.
     pub fn key(row: &RowView) -> String {
         eso_view::row_key(row)
+    }
+
+    /// The row with this [`IntegrationTable::key`], if it is still there.
+    pub fn find(&self, key: &str) -> Option<&RowView> {
+        self.rows.iter().find(|row| Self::key(row) == key)
     }
 
     pub fn is_selected(&self, row: &RowView) -> bool {

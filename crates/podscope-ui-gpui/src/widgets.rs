@@ -1,5 +1,6 @@
 //! Small pieces that several parts of the window are drawn from.
 
+use gpui_kit::base::TestSupportExt;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
@@ -23,7 +24,12 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Butto
 }
 
 /// The colour that a class of the style sheet stands for, of a dot or a text.
+/// It can be one of several classes.
 pub fn class_color(class: &str, p: &Palette) -> Option<Rgba> {
+    class.split(' ').find_map(|class| one_class_color(class, p))
+}
+
+fn one_class_color(class: &str, p: &Palette) -> Option<Rgba> {
     Some(rgba(match class {
         "ok" | "phase-running" | "phase-succeeded" => p.ok,
         "warning" | "phase-pending" => p.warning,
@@ -70,10 +76,25 @@ pub fn outcome(
         true => (p.bg_ok_tint, p.ok, p.ok),
         false => (p.bg_err_tint, p.error, p.error_text),
     };
-    let text = text.into();
+    let band = band(id, [tint, border, color], text.into(), cx);
+    band.role(if ok { Role::Status } else { Role::Alert })
+}
+
+/// Like [`outcome`], for what is only half good.
+pub fn warning(id: &'static str, text: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+    let p = colors(cx);
+    let band = band(id, [p.bg_warn_tint, p.warning, p.warning], text.into(), cx);
+    band.role(Role::Status)
+}
+
+fn band(
+    id: &'static str,
+    [tint, border, color]: [u32; 3],
+    text: SharedString,
+    cx: &App,
+) -> Stateful<Div> {
     div()
         .id(id)
-        .role(if ok { Role::Status } else { Role::Alert })
         .aria_label(text.clone())
         .flex_none()
         .px(px(14.0))
@@ -113,4 +134,43 @@ pub fn loading(text: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
 pub fn hint(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text = text.into();
     move |window, cx| Tooltip::new(text.clone()).build(window, cx)
+}
+
+/// The bar above a page, with its title first.
+pub fn toolbar(cx: &App) -> Stateful<Div> {
+    let p = colors(cx);
+    row()
+        .id("toolbar")
+        .role(Role::Toolbar)
+        .flex_none()
+        .flex_wrap()
+        .gap(px(12.0))
+        .px(px(16.0))
+        .py(px(10.0))
+        .bg(rgba(p.bg_primary))
+        .border_b_1()
+        .border_color(rgba(p.border))
+}
+
+pub fn title(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
+    let text = text.into();
+    div()
+        .id("title")
+        .test_support()
+        .role(Role::Heading)
+        .aria_label(text.clone())
+        .text_size(px(16.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgba(colors(cx).text_accent))
+        .child(text)
+}
+
+/// A remark beside the title.
+pub fn meta(text: impl Into<SharedString>, cx: &App) -> Div {
+    let text: SharedString = text.into();
+    div()
+        .text_size(px(12.5))
+        .text_color(rgba(colors(cx).text_dimmed))
+        .whitespace_nowrap()
+        .child(text)
 }

@@ -11,73 +11,62 @@ use gpui_kit::*;
 use podscope_core::actions::{also_deleted, with_replicas, Action};
 use podscope_core::clipboard::copy;
 use podscope_core::object_menu::{kind_of, ValueEntry};
-use podscope_core::object_panel::{PanelMessage, Values};
+use podscope_core::object_panel::{ObjectPanel, PanelMessage, Values};
 use podscope_core::port_forward_view::forward_request;
 use podscope_core::resource_table::{ResourceTable, TableMessage as M};
 use podscope_core::rows::RowView;
 use podscope_kube::portforward::ForwardRequest;
 
-use crate::object_menu::Table;
+use crate::object_menu::{Owner, Table};
 use crate::theme::colors;
 use crate::widgets::{button, column, row, selectable};
 use crate::yaml;
 
-/// Sends a message to the table when something is clicked.
-fn sends(table: &Table, message: impl Fn(&App) -> Option<M> + 'static) -> impl Fn(&mut App) {
-    let table = table.clone();
-    move |cx| {
-        if let Some(message) = message(cx) {
-            table.update(cx, |table, cx| table.send(message, cx));
+type Cancel = Rc<dyn Fn(&mut App)>;
+type Apply = Rc<dyn Fn(String, &mut App)>;
+
+/// What had the focus before a dialog took it, to give it back.
+#[derive(Default)]
+pub struct FocusBefore(Option<Option<FocusHandle>>);
+
+impl FocusBefore {
+    /// Call this when a dialog may have opened or closed.
+    pub fn follow(&mut self, has_dialog: bool, window: &mut Window, cx: &mut App) {
+        if has_dialog && self.0.is_none() {
+            self.0 = Some(window.focused(cx));
+        } else if !has_dialog {
+            if let Some(focus) = self.0.take().flatten() {
+                focus.focus(window, cx);
+            }
         }
     }
 }
 
 /// Whether the table has a dialog open.
 pub fn is_open(table: &ResourceTable) -> bool {
-    let panel = &table.panel;
+    is_panel_open(&table.panel) || table.creating.is_some() || table.asking_to_delete
+}
+
+/// Whether one of the dialogs for an object is open.
+pub fn is_panel_open(panel: &ObjectPanel) -> bool {
     panel.confirming.is_some()
         || panel.editing.is_some()
         || panel.forwarding.is_some()
         || panel.values.is_some()
-        || table.creating.is_some()
-        || table.asking_to_delete
 }
 
 /// The dialogs that are open.
 pub fn draw(table: &Table, window: &mut Window, cx: &mut App) -> Vec<AnyElement> {
+    let mut open = draw_panel(&Owner::Resources(table.clone()), window, cx);
     let model = table.read(cx).model();
-    let panel = &model.panel;
-    let confirming = panel.confirming.clone();
-    let editing = panel.editing.clone();
-    let forwarding = panel.forwarding.clone();
-    let values = panel.values.clone();
     let creating = model.creating.clone();
     let deleting = model.asking_to_delete.then(|| delete_list(model));
-
-    let mut open = Vec::new();
-    if let Some((row, action)) = confirming {
-        open.push(confirm(table, &row, action, window, cx));
-    }
-    if let Some(editing) = editing {
-        let form = YamlForm {
-            id: "edit-yaml",
-            title: editing.title(),
-            initial: editing.initial,
-            error: editing.error,
-            busy: editing.busy,
-            apply_label: "Apply",
-            apply: |yaml| M::Panel(PanelMessage::ApplyEdit(yaml)),
-            cancel: || M::Panel(PanelMessage::CancelEdit),
-        };
-        open.push(form.draw(table, window, cx));
-    }
-    if let Some(forward) = forwarding {
-        open.push(port_forward(table, forward, window, cx));
-    }
-    if let Some(values) = values {
-        open.push(values_list(table, values, window, cx));
-    }
+    let sends = |message: fn() -> M| -> Cancel {
+        let table = table.clone();
+        Rc::new(move |cx| table.update(cx, |table, cx| table.send(message(), cx)))
+    };
     if let Some(creating) = creating {
+        let table = table.clone();
         let form = YamlForm {
             id: "create-yaml",
             title: "Create resource from YAML".into(),
@@ -85,13 +74,66 @@ pub fn draw(table: &Table, window: &mut Window, cx: &mut App) -> Vec<AnyElement>
             apply_label: creating.apply_label(),
             error: creating.error,
             busy: creating.busy,
-            apply: M::Create,
-            cancel: || M::CancelCreate,
+            apply: Rc::new(move |yaml, cx| {
+                table.update(cx, |table, cx| table.send(M::Create(yaml), cx));
+            }),
+            cancel: sends(|| M::CancelCreate),
         };
-        open.push(form.draw(table, window, cx));
+        open.push(form.draw(window, cx));
     }
     if let Some((title, list)) = deleting {
-        open.push(delete(table, title, list, window, cx));
+        let (go, cancel) = (sends(|| M::DeleteChecked), sends(|| M::CancelDelete));
+        open.push(delete(go, cancel, title, list, window, cx));
+    }
+    open
+}
+
+/// The dialogs for an object that are open.
+pub fn draw_panel(owner: &Owner, window: &mut Window, cx: &mut App) -> Vec<AnyElement> {
+    let panel = owner.panel(cx);
+    let confirming = panel.confirming.clone();
+    let editing = panel.editing.clone();
+    let forwarding = panel.forwarding.clone();
+    let values = panel.values.clone();
+    let sends = |message: fn() -> PanelMessage| -> Cancel {
+        let owner = owner.clone();
+        Rc::new(move |cx| owner.send(message(), cx))
+    };
+
+    let mut open = Vec::new();
+    if let Some((row, action)) = confirming {
+        let cancel = sends(|| PanelMessage::CancelConfirm);
+        open.push(confirm(owner, cancel, &row, action, window, cx));
+    }
+    if let Some(editing) = editing {
+        let owner = owner.clone();
+        let form = YamlForm {
+            id: "edit-yaml",
+            title: editing.title(),
+            initial: editing.initial,
+            error: editing.error,
+            busy: editing.busy,
+            apply_label: "Apply",
+            apply: Rc::new(move |yaml, cx| owner.send(PanelMessage::ApplyEdit(yaml), cx)),
+            cancel: sends(|| PanelMessage::CancelEdit),
+        };
+        open.push(form.draw(window, cx));
+    }
+    if let Some(forward) = forwarding {
+        let initial = ForwardFields {
+            namespace: forward.namespace,
+            pod: forward.pod,
+            local_port: forward.local_port.to_string(),
+            pod_port: forward.pod_port.to_string(),
+        };
+        let owner = owner.clone();
+        let go = move |request, cx: &mut App| owner.send(PanelMessage::StartForward(request), cx);
+        let cancel = sends(|| PanelMessage::CancelForward);
+        open.push(port_forward(initial, go, cancel, window, cx));
+    }
+    if let Some(values) = values {
+        let close = sends(|| PanelMessage::CloseValues);
+        open.push(values_list(close, values, window, cx));
     }
     open
 }
@@ -101,7 +143,7 @@ struct Modal {
     id: &'static str,
     title: SharedString,
     width: f32,
-    cancel: Rc<dyn Fn(&mut App)>,
+    cancel: Cancel,
     /// What has the focus when the dialog opens, if not the dialog itself.
     focus: Option<FocusHandle>,
 }
@@ -164,7 +206,7 @@ impl Modal {
     }
 }
 
-fn cancel_button(cancel: &Rc<dyn Fn(&mut App)>) -> AnyElement {
+fn cancel_button(cancel: &Cancel) -> AnyElement {
     let cancel = cancel.clone();
     button("cancel", "Cancel")
         .secondary()
@@ -232,7 +274,8 @@ fn labelled(label: &'static str, input: &Entity<InputState>, cx: &App) -> Div {
 /// Says what an action does and asks whether to go on. For scaling it also
 /// asks for the number.
 fn confirm(
-    table: &Table,
+    owner: &Owner,
+    cancel: Cancel,
     row: &RowView,
     action: Action,
     window: &mut Window,
@@ -245,12 +288,12 @@ fn confirm(
     let replicas = field("Replicas", "", initial, window, cx);
     let is_scale = matches!(action, Action::Scale(_));
     let chosen = with_replicas(action, &replicas.read(cx).value());
-    let cancel: Rc<dyn Fn(&mut App)> = Rc::new(sends(table, |_| {
-        Some(M::Panel(PanelMessage::CancelConfirm))
-    }));
-    let go = sends(table, move |_| {
-        Some(M::Panel(PanelMessage::Confirm(chosen?)))
-    });
+    let owner = owner.clone();
+    let go = move |cx: &mut App| {
+        if let Some(action) = chosen {
+            owner.send(PanelMessage::Confirm(action), cx);
+        }
+    };
     let go_button = button("confirm", action.verb())
         .disabled(chosen.is_none())
         .on_click(move |_, _, cx| go(cx));
@@ -284,15 +327,14 @@ fn delete_list(model: &ResourceTable) -> (String, Vec<(String, String, Option<St
 }
 
 fn delete(
-    table: &Table,
+    go: Cancel,
+    cancel: Cancel,
     title: String,
     list: Vec<(String, String, Option<String>)>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let p = colors(cx);
-    let cancel: Rc<dyn Fn(&mut App)> = Rc::new(sends(table, |_| Some(M::CancelDelete)));
-    let go = sends(table, |_| Some(M::DeleteChecked));
     let lines = list.into_iter().map(|(namespace, name, more)| {
         let place = (!namespace.is_empty()).then(|| {
             let place = div().text_color(rgba(p.text_dimmed));
@@ -343,12 +385,12 @@ struct YamlForm {
     error: Option<String>,
     busy: bool,
     apply_label: &'static str,
-    apply: fn(String) -> M,
-    cancel: fn() -> M,
+    apply: Apply,
+    cancel: Cancel,
 }
 
 impl YamlForm {
-    fn draw(self, table: &Table, window: &mut Window, cx: &mut App) -> AnyElement {
+    fn draw(self, window: &mut Window, cx: &mut App) -> AnyElement {
         let p = colors(cx);
         let initial = self.initial;
         let editor =
@@ -356,12 +398,12 @@ impl YamlForm {
                 yaml::editor(initial, false, window, cx)
             });
         let editor = editor.read(cx).clone();
-        let make_cancel = self.cancel;
-        let cancel: Rc<dyn Fn(&mut App)> = Rc::new(sends(table, move |_| Some(make_cancel())));
-        let (make, typed) = (self.apply, editor.clone());
-        let go = sends(table, move |cx| {
-            Some(make(typed.read(cx).value().to_string()))
-        });
+        let cancel = self.cancel;
+        let (apply, typed) = (self.apply, editor.clone());
+        let go = move |cx: &mut App| {
+            let yaml = typed.read(cx).value().to_string();
+            apply(yaml, cx);
+        };
         let label = if self.busy {
             "Applying…"
         } else {
@@ -395,38 +437,34 @@ impl YamlForm {
     }
 }
 
-fn port_forward(
-    table: &Table,
-    forward: ForwardRequest,
+/// What the fields of the port forward form start with.
+#[derive(Default)]
+pub struct ForwardFields {
+    pub namespace: String,
+    pub pod: String,
+    pub local_port: String,
+    pub pod_port: String,
+}
+
+/// The form for a port forward. `start` only gets what is complete.
+pub fn port_forward(
+    initial: ForwardFields,
+    start: impl Fn(ForwardRequest, &mut App) + 'static,
+    cancel: Cancel,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     let namespace = field(
         "Namespace",
         "e.g. kube-system",
-        forward.namespace,
+        initial.namespace,
         window,
         cx,
     );
-    let pod = field("Pod", "Pod name", forward.pod, window, cx);
-    let local = field(
-        "Local port",
-        "e.g. 8080",
-        forward.local_port.to_string(),
-        window,
-        cx,
-    );
-    let remote = field(
-        "Pod port",
-        "Port on the pod",
-        forward.pod_port.to_string(),
-        window,
-        cx,
-    );
+    let pod = field("Pod", "Pod name", initial.pod, window, cx);
+    let local = field("Local port", "e.g. 8080", initial.local_port, window, cx);
+    let remote = field("Pod port", "Port on the pod", initial.pod_port, window, cx);
     let problem = window.use_keyed_state("problem", cx, |_, _| None::<&'static str>);
-    let cancel: Rc<dyn Fn(&mut App)> = Rc::new(sends(table, |_| {
-        Some(M::Panel(PanelMessage::CancelForward))
-    }));
     let body = column()
         .pt(px(12.0))
         .gap(px(10.0))
@@ -436,15 +474,11 @@ fn port_forward(
         .child(labelled("Pod port", &remote, cx))
         .children(problem.read(cx).map(|text| error(text.into(), cx)));
     let focus = Some(namespace.focus_handle(cx));
-    let table = table.clone();
     let go = move |cx: &mut App| {
         let typed = [&namespace, &pod, &local, &remote].map(|field| field.read(cx).value());
         let [namespace, pod, local, remote] = &typed;
         match forward_request(namespace, pod, local, remote) {
-            Ok(request) => {
-                let message = M::Panel(PanelMessage::StartForward(request));
-                table.update(cx, |table, cx| table.send(message, cx));
-            }
+            Ok(request) => start(request, cx),
             Err(text) => problem.update(cx, |problem, cx| {
                 *problem = Some(text);
                 cx.notify();
@@ -468,12 +502,10 @@ fn port_forward(
     modal.draw(body, buttons, window, cx)
 }
 
-fn values_list(table: &Table, values: Values, window: &mut Window, cx: &mut App) -> AnyElement {
+fn values_list(cancel: Cancel, values: Values, window: &mut Window, cx: &mut App) -> AnyElement {
     let p = colors(cx);
     let secret = values.secret;
     let kind = if secret { "Secret" } else { "ConfigMap" };
-    let cancel: Rc<dyn Fn(&mut App)> =
-        Rc::new(sends(table, |_| Some(M::Panel(PanelMessage::CloseValues))));
     let dim = |text: String| div().text_color(rgba(p.text_dimmed)).child(text);
     let list = column()
         .id("values")

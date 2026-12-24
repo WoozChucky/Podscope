@@ -9,8 +9,10 @@ use gpui_kit::component::{IconName, Sizable, TitleBar, WindowExt};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use podscope_core::clipboard::copy;
+use podscope_core::integration_table::{IntegrationMessage, IntegrationTable, Source};
 use podscope_core::k8s::ClusterConn;
 use podscope_core::main_window::{MainWindow, WindowMessage as W, WindowRequest};
+use podscope_core::model::Model;
 use podscope_core::navigation::{
     connection_hint, connection_label, namespace_scope_label, toggle_namespace, window_title,
     TabView,
@@ -19,12 +21,18 @@ use podscope_core::notice;
 use podscope_core::object_menu::{Jump, JumpTo};
 use podscope_core::object_panel::{PanelMessage, PanelRequest};
 use podscope_core::page::Page;
+use podscope_core::port_forward_view::ForwardsMessage;
 use podscope_core::resource_table::{ResourceTable, TableMessage as M};
 use podscope_core::restart::restart_into;
 use podscope_core::workspace::{ConnState, Tab, ViewCloseAction};
+use podscope_integrations::eso::EsoView;
+use podscope_integrations::flux::FluxView;
 use podscope_settings::Theme;
 
+use crate::dashboards::{self, DashboardPage};
+use crate::integration_list::IntegrationList;
 use crate::part::Part;
+use crate::port_forwards::{self, ForwardsPage};
 use crate::resource_list::ResourceList;
 use crate::sidebar::Sidebar;
 use crate::theme::{self, colors};
@@ -36,36 +44,6 @@ pub type Main = Entity<Part<MainWindow>>;
 /// Says that this front end lacks something that the other one has.
 pub fn not_yet(what: &str) -> String {
     format!("{what}: not in the native interface yet")
-}
-
-/// Whether the page is a table of resources.
-fn is_table(page: &Page) -> bool {
-    match page {
-        Page::Overview
-        | Page::Metrics
-        | Page::CostMonitoring
-        | Page::HelmReleases
-        | Page::PortForwards
-        | Page::Flux(_)
-        | Page::ExternalSecrets(_) => false,
-        Page::Pods
-        | Page::Deployments
-        | Page::StatefulSets
-        | Page::DaemonSets
-        | Page::ReplicaSets
-        | Page::Jobs
-        | Page::CronJobs
-        | Page::HPAs
-        | Page::ConfigMaps
-        | Page::Secrets
-        | Page::Services
-        | Page::Ingresses
-        | Page::PersistentVolumes
-        | Page::PersistentVolumeClaims
-        | Page::Nodes
-        | Page::Events
-        | Page::Generic(_) => true,
-    }
 }
 
 /// The page that is open. Another cluster, connection or page is another one,
@@ -81,6 +59,9 @@ struct Open {
 /// What draws a page.
 enum PageView {
     Table(Entity<ResourceList>),
+    Integration(Entity<IntegrationList>),
+    Dashboard(Entity<DashboardPage>),
+    PortForwards(Entity<ForwardsPage>),
     /// Only the web interface has it so far.
     Missing,
 }
@@ -176,7 +157,16 @@ impl Frame {
                         PageView::Table(list) => {
                             list.update(cx, |list, cx| list.send(M::Namespaces(namespaces), cx));
                         }
-                        PageView::Missing => {}
+                        PageView::Integration(list) => {
+                            let message = IntegrationMessage::Namespaces(namespaces);
+                            list.update(cx, |list, cx| list.send(message, cx));
+                        }
+                        PageView::PortForwards(page) => {
+                            let message = ForwardsMessage::Namespaces(namespaces);
+                            page.update(cx, |page, cx| page.send(message, cx));
+                        }
+                        // These show the whole cluster.
+                        PageView::Dashboard(_) | PageView::Missing => {}
                     }
                 }
             }
@@ -194,8 +184,17 @@ impl Frame {
         }
         // Also when the page to show something on is open already.
         if let Some(to) = self.arrive.take() {
-            if let Some(PageView::Table(list)) = self.open.as_ref().map(|open| &open.view) {
-                list.update(cx, |list, cx| list.send(M::Arrive(to), cx));
+            match self.open.as_ref().map(|open| &open.view) {
+                Some(PageView::Table(list)) => {
+                    list.update(cx, |list, cx| list.send(M::Arrive(to), cx));
+                }
+                Some(PageView::Integration(list)) => {
+                    let message = IntegrationMessage::Arrive(to);
+                    list.update(cx, |list, cx| list.send(message, cx));
+                }
+                // Nothing on these can be arrived at.
+                Some(PageView::Dashboard(_) | PageView::PortForwards(_) | PageView::Missing)
+                | None => {}
             }
         }
         cx.notify();
@@ -209,11 +208,65 @@ impl Frame {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PageView {
-        if !is_table(page) {
-            return PageView::Missing;
+        let (conn, namespaces) = (conn.clone(), namespaces.to_vec());
+        match page {
+            Page::PortForwards => {
+                let forwards = port_forwards::open(conn, namespaces, cx);
+                PageView::PortForwards(cx.new(|cx| ForwardsPage::new(forwards, window, cx)))
+            }
+            Page::Flux(FluxView::Dashboard) => self.open_dashboard(dashboards::flux(conn, cx), cx),
+            Page::ExternalSecrets(EsoView::Dashboard) => {
+                self.open_dashboard(dashboards::external_secrets(conn, cx), cx)
+            }
+            Page::Flux(view) => {
+                self.open_integration(conn, Source::Flux(*view), namespaces, window, cx)
+            }
+            Page::ExternalSecrets(view) => {
+                let source = Source::ExternalSecrets(*view);
+                self.open_integration(conn, source, namespaces, window, cx)
+            }
+            Page::Pods
+            | Page::Deployments
+            | Page::StatefulSets
+            | Page::DaemonSets
+            | Page::ReplicaSets
+            | Page::Jobs
+            | Page::CronJobs
+            | Page::HPAs
+            | Page::ConfigMaps
+            | Page::Secrets
+            | Page::Services
+            | Page::Ingresses
+            | Page::PersistentVolumes
+            | Page::PersistentVolumeClaims
+            | Page::Nodes
+            | Page::Events
+            | Page::Generic(_) => {
+                PageView::Table(self.open_table(conn, page.clone(), namespaces, window, cx))
+            }
+            Page::Overview | Page::Metrics | Page::CostMonitoring | Page::HelmReleases => {
+                PageView::Missing
+            }
         }
-        let (conn, page) = (conn.clone(), page.clone());
-        PageView::Table(self.open_table(conn, page, namespaces.to_vec(), window, cx))
+    }
+
+    fn open_dashboard(&self, model: dashboards::Model, cx: &mut Context<Self>) -> PageView {
+        let main = self.main.clone();
+        PageView::Dashboard(cx.new(|cx| DashboardPage::new(main, model, cx)))
+    }
+
+    fn open_integration(
+        &self,
+        conn: ClusterConn,
+        source: Source,
+        namespaces: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PageView {
+        let model = IntegrationTable::new(conn.clone(), source, namespaces, true);
+        let on_request = does(cx.weak_entity(), IntegrationMessage::Panel);
+        let table = cx.new(|cx| Part::new(model, on_request, cx));
+        PageView::Integration(cx.new(|cx| IntegrationList::new(conn, table, window, cx)))
     }
 
     fn open_table(
@@ -225,12 +278,7 @@ impl Frame {
         cx: &mut Context<Self>,
     ) -> Entity<ResourceList> {
         let model = ResourceTable::new(conn.clone(), page, namespaces, true);
-        let frame = cx.weak_entity();
-        let on_request = move |table: &mut Part<ResourceTable>, request, cx: &mut Context<_>| {
-            if let Err(text) = run(&frame, request, cx) {
-                table.send(M::Panel(PanelMessage::Status(Some((false, text)))), cx);
-            }
-        };
+        let on_request = does(cx.weak_entity(), M::Panel);
         let table = cx.new(|cx| Part::new(model, on_request, cx));
         cx.new(|cx| ResourceList::new(conn, table, window, cx))
     }
@@ -586,6 +634,9 @@ impl Frame {
         match (&self.open, tab) {
             (Some(open), _) => match &open.view {
                 PageView::Table(list) => list.clone().into_any_element(),
+                PageView::Integration(list) => list.clone().into_any_element(),
+                PageView::Dashboard(page) => page.clone().into_any_element(),
+                PageView::PortForwards(page) => page.clone().into_any_element(),
                 PageView::Missing => self.missing(&open.page, cx),
             },
             (None, Some(tab)) if tab.connection().is_some() => {
@@ -623,6 +674,18 @@ fn later(
     let frame = frame.clone();
     // The window can be gone by then.
     cx.defer(move |cx| drop(frame.update(cx, work)));
+}
+
+/// Does what the tables ask for, and tells them what went wrong.
+fn does<T: Model<Request = PanelRequest>>(
+    frame: WeakEntity<Frame>,
+    message: fn(PanelMessage) -> T::Message,
+) -> impl Fn(&mut Part<T>, PanelRequest, &mut Context<Part<T>>) {
+    move |table, request, cx| {
+        if let Err(text) = run(&frame, request, cx) {
+            table.send(message(PanelMessage::Status(Some((false, text)))), cx);
+        }
+    }
 }
 
 /// Does what the table asks for. An error is for its status.

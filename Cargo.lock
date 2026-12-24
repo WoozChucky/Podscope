@@ -8118,6 +8118,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "podscope-core",
+ "podscope-integrations",
  "podscope-kube",
  "podscope-settings",
  "serde_json",
