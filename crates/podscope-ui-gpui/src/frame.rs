@@ -12,7 +12,7 @@ use podscope_core::interface::Interface;
 use podscope_core::k8s::ClusterConn;
 use podscope_core::main_window::{Feature, MainWindow, WindowMessage as W, WindowRequest};
 use podscope_core::model::Model;
-use podscope_core::navigation::{connection_hint, window_title, NO_CLUSTER, NO_PAGE};
+use podscope_core::navigation::{connection_hint, NO_CLUSTER, NO_PAGE};
 use podscope_core::notice;
 use podscope_core::object_menu::{Jump, JumpTo};
 use podscope_core::object_panel::{PanelMessage, PanelRequest};
@@ -39,7 +39,7 @@ use crate::status_bar::StatusBar;
 use crate::theme::{self, colors};
 use crate::title_bar::TopBar;
 use crate::widgets::{button, column, loading, outcome, sends};
-use crate::{about, missing, split};
+use crate::{about, missing, separate, split};
 
 /// What the window shows and what can be done in it.
 pub type Main = Entity<Part<MainWindow>>;
@@ -121,14 +121,22 @@ enum PageView {
     Missing,
 }
 
-pub struct Frame {
-    main: Main,
+/// What only the main window has around its pages.
+struct Around {
     title_bar: Entity<TopBar>,
     sidebar: Entity<Sidebar>,
     dock: Entity<DockPanel>,
     status_bar: Entity<StatusBar>,
     overlays: Entity<Overlays>,
     updates: about::Update,
+}
+
+pub struct Frame {
+    main: Main,
+    /// A window with pages of the main one does without.
+    around: Option<Around>,
+    /// The main window, if this is not the one.
+    owner: Option<separate::Owner>,
     /// The pages on the left and on the right. Without a split there is only
     /// the right one.
     open: [Option<Open>; 2],
@@ -149,6 +157,44 @@ impl Frame {
     ) -> Self {
         theme::apply(model.theme, cx);
         model.missing = missing::FEATURES;
+        let mut frame = Self::with_pages(model, window, cx);
+        let main = &frame.main;
+        let updates = about::updates(updates, main, cx);
+        window.on_window_should_close(cx, may_close);
+        frame.around = Some(Around {
+            title_bar: cx.new(|cx| TopBar::new(main.clone(), cx)),
+            sidebar: cx.new(|cx| Sidebar::new(main.clone(), cx)),
+            dock: cx.new(|cx| DockPanel::new(main.clone(), window, cx)),
+            status_bar: cx.new(|cx| StatusBar::new(main.clone(), updates.clone(), cx)),
+            overlays: cx.new(|cx| Overlays::new(main.clone(), updates.clone(), window, cx)),
+            updates,
+        });
+        frame
+    }
+
+    /// A window with only the pages of `model`, which come from `owner`.
+    pub fn separate(
+        model: MainWindow,
+        owner: &Main,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut frame = Self::with_pages(model, window, cx);
+        let follow = |this: &mut Self, owner: Main, cx: &mut Context<Self>| {
+            let prefs = &owner.read(cx).model().prefs;
+            if *prefs != this.main.read(cx).model().prefs {
+                let prefs = prefs.clone();
+                this.send(W::Prefs(prefs), cx);
+            }
+        };
+        cx.observe(owner, follow).detach();
+        cx.observe_release(owner, |_, _, cx| cx.notify()).detach();
+        frame.owner = Some(owner.downgrade());
+        frame.main_changed(frame.main.clone(), window, cx);
+        frame
+    }
+
+    fn with_pages(model: MainWindow, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let own = window.window_handle();
         let frame = cx.weak_entity();
         let on_request = move |_: &mut Part<MainWindow>, request, cx: &mut Context<_>| {
@@ -168,24 +214,28 @@ impl Frame {
                 }
                 WindowRequest::ChooseInterface(interface) => {
                     later(&frame, cx, move |frame, cx| {
-                        frame.updates.update(cx, |updates, cx| {
+                        let Some(around) = &frame.around else {
+                            return;
+                        };
+                        around.updates.update(cx, |updates, cx| {
                             updates.send(UpdateMessage::ChooseInterface(interface), cx);
                             updates.send(UpdateMessage::About(true), cx);
                         });
                     });
                 }
-                // The core says that these are missing.
-                WindowRequest::OpenWindow(_) => {}
+                WindowRequest::OpenWindow(apart) => {
+                    let main = cx.entity();
+                    cx.defer(move |cx| {
+                        let open = |_, window: &mut Window, cx: &mut App| {
+                            separate::open(&main, *apart, window, cx);
+                        };
+                        // The window can be gone by then.
+                        let _ = own.update(cx, open);
+                    });
+                }
             }
         };
         let main = cx.new(|cx| Part::new(model, on_request, cx));
-        let updates = about::updates(updates, &main, cx);
-        window.on_window_should_close(cx, may_close);
-        let title_bar = cx.new(|cx| TopBar::new(main.clone(), cx));
-        let sidebar = cx.new(|cx| Sidebar::new(main.clone(), cx));
-        let dock = cx.new(|cx| DockPanel::new(main.clone(), window, cx));
-        let status_bar = cx.new(|cx| StatusBar::new(main.clone(), updates.clone(), cx));
-        let overlays = cx.new(|cx| Overlays::new(main.clone(), updates.clone(), window, cx));
         let mut notices = notice::subscribe();
         let _notices = cx.spawn_in(window, async move |this, cx| {
             while let Some(notice) = notices.next().await {
@@ -205,12 +255,8 @@ impl Frame {
         Self {
             _main: cx.observe_in(&main, window, Self::main_changed),
             main,
-            title_bar,
-            sidebar,
-            dock,
-            status_bar,
-            overlays,
-            updates,
+            around: None,
+            owner: None,
             open: [None, None],
             arrive: None,
             problem: None,
@@ -234,7 +280,7 @@ impl Frame {
 
     #[cfg(test)]
     pub fn dock(&self) -> Entity<DockPanel> {
-        self.dock.clone()
+        self.around.as_ref().unwrap().dock.clone()
     }
 
     #[cfg(test)]
@@ -251,15 +297,19 @@ impl Frame {
         about::Update,
         Entity<Part<podscope_core::processes::Processes>>,
     ) {
-        self.status_bar.read(cx).parts()
+        self.around.as_ref().unwrap().status_bar.read(cx).parts()
     }
 
     /// Opens the pages that are to be seen now.
     fn main_changed(&mut self, main: Main, window: &mut Window, cx: &mut Context<Self>) {
         let model = main.read(cx).model();
-        let context = model.tab().map(|tab| model.cluster_name(&tab.context));
-        window.set_window_title(&window_title(context, model.page().map(Page::title)));
-        if model.theme != theme::current(cx) {
+        if model.is_done() {
+            window.remove_window();
+            return;
+        }
+        window.set_window_title(&model.title());
+        // The theme is that of all windows.
+        if self.is_main() && model.theme != theme::current(cx) {
             let theme = model.theme;
             theme::apply(theme, cx);
             cx.refresh_windows();
@@ -319,6 +369,10 @@ impl Frame {
             }
         }
         cx.notify();
+    }
+
+    fn is_main(&self) -> bool {
+        self.around.is_some()
     }
 
     /// Takes the pages that stay open out of the window, with their state. One
@@ -396,7 +450,7 @@ impl Frame {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PageView {
-        let model = IntegrationTable::new(conn.clone(), source, namespaces, true);
+        let model = IntegrationTable::new(conn.clone(), source, namespaces, self.is_main());
         let on_request = does(cx.weak_entity(), IntegrationMessage::Panel);
         let table = cx.new(|cx| Part::new(model, on_request, cx));
         PageView::Integration(cx.new(|cx| IntegrationList::new(conn, table, window, cx)))
@@ -427,7 +481,7 @@ impl Frame {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<ResourceList> {
-        let model = ResourceTable::new(conn.clone(), page, namespaces, true);
+        let model = ResourceTable::new(conn.clone(), page, namespaces, self.is_main());
         let on_request = does(cx.weak_entity(), M::Panel);
         let table = cx.new(|cx| Part::new(model, on_request, cx));
         cx.new(|cx| ResourceList::new(conn, table, window, cx))
@@ -642,28 +696,35 @@ impl Render for Frame {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = colors(cx);
         let pages = self.pages(window, cx);
-        column()
+        let window = column()
             .relative()
             .size_full()
             .line_height(relative(1.4))
             .bg(rgba(p.bg_primary))
-            .text_color(rgba(p.text_primary))
-            .child(self.title_bar.clone())
+            .text_color(rgba(p.text_primary));
+        let pages = div().flex_1().min_h_0().child(pages);
+        let Some(around) = &self.around else {
+            let header = self.owner.as_ref();
+            let header = header.map(|owner| separate::header(&self.main, owner, cx));
+            return window.children(header).child(pages);
+        };
+        window
+            .child(around.title_bar.clone())
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.sidebar.clone())
+                    .child(around.sidebar.clone())
                     .child(
                         column()
                             .flex_1()
                             .min_w_0()
-                            .child(div().flex_1().min_h_0().child(pages))
-                            .child(self.dock.clone()),
+                            .child(pages)
+                            .child(around.dock.clone()),
                     ),
             )
-            .child(self.status_bar.clone())
-            .child(self.overlays.clone())
+            .child(around.status_bar.clone())
+            .child(around.overlays.clone())
     }
 }

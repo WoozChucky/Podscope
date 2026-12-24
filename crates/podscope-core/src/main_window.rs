@@ -61,14 +61,12 @@ pub enum Dialog {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feature {
     AskAi,
-    SeparateWindows,
 }
 
 impl Feature {
     pub fn name(self) -> &'static str {
         match self {
             Self::AskAi => "Ask AI",
-            Self::SeparateWindows => "Separate windows",
         }
     }
 }
@@ -127,6 +125,8 @@ pub struct MainWindow {
     pub missing: &'static [Feature],
     /// Whether this build has more than one interface.
     pub can_choose_interface: bool,
+    /// A window for pages of the main one. It has only their tabs.
+    pub is_separate: bool,
     /// The open groups of the navigator, by context.
     expanded: HashMap<String, Vec<String>>,
     hotbar_bank: usize,
@@ -199,6 +199,8 @@ pub enum WindowMessage {
     /// The window for the pages of this tab is there.
     Separated(u64, DetachedViewState),
     Returned(Vec<SeparateWindow>),
+    /// How clusters look was changed in the main window.
+    Prefs(HashMap<String, ClusterPref>),
 
     // Hotbar, palette and theme
     TogglePin(String),
@@ -280,7 +282,41 @@ impl MainWindow {
         }
     }
 
+    /// The state of the window for pages that are taken out of this one.
+    pub fn separate(&self, window: SeparateWindow) -> Self {
+        let id = window.tab_id;
+        let mut tabs = Vec::new();
+        restore_views(&mut tabs, window);
+        // The tab that the pages come back to.
+        tabs[0].id = id;
+        Self {
+            tabs,
+            prefs: self.prefs.clone(),
+            theme: self.theme,
+            missing: self.missing,
+            is_separate: true,
+            ..Self::default()
+        }
+    }
+
     // ------------------------------------------------------- to draw it ---
+
+    /// The title of the window, which the taskbar shows.
+    pub fn title(&self) -> String {
+        match self.tab().filter(|_| self.is_separate) {
+            Some(tab) => tab.detached_views().window_title(&tab.context),
+            None => {
+                let context = self.tab().map(|tab| self.cluster_name(&tab.context));
+                navigation::window_title(context, self.page().map(Page::title))
+            }
+        }
+    }
+
+    /// Whether the window has no use any more: a separate one has no sidebar to
+    /// open another page with.
+    pub fn is_done(&self) -> bool {
+        self.is_separate && self.tab().is_none_or(|tab| tab.view_tabs.is_empty())
+    }
 
     /// The cluster in front.
     pub fn tab(&self) -> Option<&Tab> {
@@ -895,6 +931,9 @@ impl MainWindow {
 
     /// Remembers the cluster in front for the next start.
     fn remember_cluster(&mut self, cx: &mut Cx) {
+        if self.is_separate {
+            return;
+        }
         let front = self.tab().map(|tab| tab.context.clone());
         if front.is_some() && front != self.saved_cluster {
             self.saved_cluster = front.clone();
@@ -908,6 +947,9 @@ impl Model for MainWindow {
     type Request = WindowRequest;
 
     fn start(&mut self, cx: &mut Cx) {
+        if self.is_separate {
+            return;
+        }
         self.read_contexts(cx);
         cx.start("returned windows", |out| async move {
             while out.send(M::Returned(returned_windows().await)) {}
@@ -1067,9 +1109,6 @@ impl Model for MainWindow {
                 }
             }
             M::OpenSeparateWindow => {
-                if self.lacks(Feature::SeparateWindows, cx) {
-                    return;
-                }
                 if let Some(window) = self.tab().and_then(Tab::separate_window) {
                     cx.request(WindowRequest::OpenWindow(Box::new(window)));
                 }
@@ -1085,6 +1124,7 @@ impl Model for MainWindow {
                     self.active = restore_views(&mut self.tabs, window);
                 }
             }
+            M::Prefs(prefs) => self.prefs = prefs,
 
             M::TogglePin(key) => self.toggle_pin(key, cx),
             M::PlaceInHotbar(place, page) => {
@@ -1637,6 +1677,33 @@ mod tests {
     }
 
     #[test]
+    fn a_separate_window_has_only_its_pages_until_they_are_closed() {
+        let mut main = connected(&["a"]);
+        send(&mut main, M::Rename("a".into(), "Alpha".into()));
+        send(&mut main, M::ShowPage(Page::Pods));
+        let taken = main.tabs[0].separate_window().unwrap();
+        let mut apart = main.separate(taken.clone());
+        assert_eq!(apart.title(), "Podscope — a — Pods");
+        assert_eq!(apart.cluster_name("a"), "Alpha");
+        // It can be given back as it is.
+        assert!(apart.tabs[0].separate_window() == Some(taken));
+
+        let mut cx = Cx::default();
+        apart.start(&mut cx);
+        assert!(cx.started().is_empty(), "the main window does that");
+
+        send(&mut apart, M::ToggleSplit);
+        assert_eq!(apart.title(), "Podscope — a — Split view");
+        send(&mut apart, M::CloseViewTab(true, Page::Pods));
+        assert!(!apart.is_done());
+        assert_eq!(apart.title(), "Podscope — a — Overview");
+        send(&mut apart, M::CloseViewTab(true, Page::Overview));
+        assert!(apart.is_done());
+        assert_eq!(main.title(), "Podscope — Alpha — Pods");
+        assert!(!main.is_done());
+    }
+
+    #[test]
     fn the_palette_runs_what_is_selected() {
         let mut window = window(&["a"]);
         assert!(window.palette_rows().is_empty());
@@ -1713,7 +1780,7 @@ mod tests {
     #[test]
     fn a_front_end_says_what_it_lacks_and_does_nothing_else() {
         let mut window = connected(&["a"]);
-        window.missing = &[Feature::AskAi, Feature::SeparateWindows];
+        window.missing = &[Feature::AskAi];
         let seed = AskSeed {
             message: "why".into(),
             instruction: None,
@@ -1726,7 +1793,6 @@ mod tests {
             (M::RunPrompt("check".into()), Feature::AskAi),
             (M::Run(ItemKind::AskAi), Feature::AskAi),
             (M::Run(ItemKind::RunPromptInBackground), Feature::AskAi),
-            (M::OpenSeparateWindow, Feature::SeparateWindows),
         ] {
             let mut cx = send(&mut window, message);
             assert!(cx.started().is_empty());

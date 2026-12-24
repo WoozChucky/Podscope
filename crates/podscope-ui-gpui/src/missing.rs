@@ -12,7 +12,7 @@ use crate::frame::{not_yet, Main};
 use crate::widgets::button;
 
 /// The core tells the window when the user asks for one of these.
-pub const FEATURES: &[Feature] = &[Feature::AskAi, Feature::SeparateWindows];
+pub const FEATURES: &[Feature] = &[Feature::AskAi];
 
 pub const USE_WEB: &str = "Restart into the web interface";
 

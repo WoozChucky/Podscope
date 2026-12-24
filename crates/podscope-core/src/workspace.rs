@@ -129,6 +129,10 @@ pub const SPLITTER_STEP: f64 = 0.05;
 pub const RESTORE: &str = "Restore to Main Window";
 pub const RESTORE_TIP: &str = "Move these tabs back to the main window";
 
+pub fn window_problem(error: impl std::fmt::Display) -> String {
+    format!("The window did not open: {error}")
+}
+
 /// Apply a bulk action to the right-clicked tab's group. An empty group is
 /// allowed; navigating to a page opens a new tab in it.
 pub fn close_view_tabs(

@@ -31,6 +31,9 @@ mod pod_logs;
 mod pod_terminal;
 mod port_forwards;
 mod resource_list;
+mod separate;
+#[cfg(test)]
+mod separate_tests;
 mod sidebar;
 mod split;
 #[cfg(test)]
