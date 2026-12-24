@@ -4430,6 +4430,7 @@ dependencies = [
  "podscope-observability",
  "podscope-settings",
  "podscope-tools",
+ "podscope-ui-dioxus",
  "regex",
  "rfd 0.18.0",
  "rustls",
@@ -4451,6 +4452,29 @@ dependencies = [
  "reqwest 0.13.5",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "podscope-core"
+version = "0.1.2"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "cargo-packager-updater",
+ "futures",
+ "k8s-openapi",
+ "keyboard-types",
+ "kube",
+ "podscope-integrations",
+ "podscope-kube",
+ "podscope-observability",
+ "podscope-settings",
+ "regex",
+ "rustls",
+ "serde_json",
+ "serde_yaml_ng",
+ "tokio",
+ "vte",
 ]
 
 [[package]]
@@ -4593,6 +4617,35 @@ dependencies = [
  "rustls",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "podscope-ui-dioxus"
+version = "0.1.2"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "cargo-packager-updater",
+ "dioxus",
+ "futures",
+ "k8s-openapi",
+ "keyboard-types",
+ "kube",
+ "podscope-ai",
+ "podscope-core",
+ "podscope-integrations",
+ "podscope-kube",
+ "podscope-observability",
+ "podscope-settings",
+ "podscope-tools",
+ "regex",
+ "rfd 0.18.0",
+ "rustls",
+ "serde_json",
+ "serde_yaml_ng",
+ "tokio",
+ "vte",
+ "webbrowser",
 ]
 
 [[package]]

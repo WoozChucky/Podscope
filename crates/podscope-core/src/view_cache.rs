@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use podscope_observability::cluster_history::History;
 
-use crate::app::Page;
+use crate::overview::Snapshot;
+use crate::page::Page;
 use crate::rows::RowView;
-use crate::ui::overview::Snapshot;
 use crate::watch::{self, RowDelta};
 
 const MAX_TABLES: usize = 8;

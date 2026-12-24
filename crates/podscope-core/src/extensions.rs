@@ -3,10 +3,10 @@
 //! The desktop owns navigation targets; future external contributions must
 //! pass through the separately versioned and permission-checked plugin host.
 
-use crate::app::Page;
+use crate::page::Page;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct NavigationContribution {
+pub struct NavigationContribution {
     pub id: String,
     pub owner: String,
     pub label: String,
@@ -15,7 +15,7 @@ pub(crate) struct NavigationContribution {
 }
 
 #[derive(Default)]
-pub(crate) struct ContributionRegistry {
+pub struct ContributionRegistry {
     navigation: Vec<NavigationContribution>,
 }
 
@@ -50,7 +50,7 @@ impl ContributionRegistry {
 
 /// Initially exercise the registry with two existing native destinations.
 /// Preserve their existing order, names, icons and navigation targets.
-pub(crate) fn builtin_registry() -> ContributionRegistry {
+pub fn builtin_registry() -> ContributionRegistry {
     let mut registry = ContributionRegistry::default();
     for (id, label, icon, page) in [
         ("builtin.metrics", "Metrics", "∿", Page::Metrics),

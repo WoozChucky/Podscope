@@ -3,7 +3,7 @@
 use anyhow::Result;
 use kube::Client;
 
-use crate::app::Page;
+use crate::page::Page;
 use crate::rows::RowView;
 
 pub use podscope_kube::watch::{RowDelta, WatchDenied};

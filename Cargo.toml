@@ -1,17 +1,21 @@
 [workspace]
-members = [".", "crates/podscope-settings", "crates/podscope-observability", "crates/podscope-kube", "crates/podscope-ai", "crates/podscope-integrations", "crates/podscope-tools", "crates/podscope-plugin-api", "crates/podscope-plugin-host", "crates/podscope-plugin-worker", "crates/podscope-plugin-sdk", "crates/podscope-marketplace", "examples/plugins/hello"]
+members = [".", "crates/podscope-core", "crates/podscope-ui-dioxus", "crates/podscope-settings", "crates/podscope-observability", "crates/podscope-kube", "crates/podscope-ai", "crates/podscope-integrations", "crates/podscope-tools", "crates/podscope-plugin-api", "crates/podscope-plugin-host", "crates/podscope-plugin-worker", "crates/podscope-plugin-sdk", "crates/podscope-marketplace", "examples/plugins/hello"]
 default-members = ["."]
 resolver = "2"
 
+[workspace.package]
+version = "0.1.2"
+
 [package]
 name = "podscope"
-version = "0.1.2"
+version.workspace = true
 edition = "2021"
 description = "Podscope desktop application and composition of Kubernetes IDE services"
 license = "MIT"
 publish = false
 
 [dependencies]
+podscope-ui-dioxus = { path = "crates/podscope-ui-dioxus" }
 podscope-settings = { path = "crates/podscope-settings" }
 podscope-observability = { path = "crates/podscope-observability" }
 podscope-kube = { path = "crates/podscope-kube" }

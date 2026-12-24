@@ -26,7 +26,7 @@ mod tests {
     /// GitHub ignores a form or a field it does not know, without a word.
     #[test]
     fn the_forms_exist() {
-        let forms = concat!(env!("CARGO_MANIFEST_DIR"), "/.github/ISSUE_TEMPLATE/");
+        let forms = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.github/ISSUE_TEMPLATE/");
         for url in [REPORT_PROBLEM, SUGGEST_FEATURE] {
             let mut query = url.split_once('?').unwrap().1.split('&');
             let form = query.next().unwrap().strip_prefix("template=").unwrap();

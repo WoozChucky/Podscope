@@ -5,7 +5,7 @@ use kube::core::GroupVersionKind;
 use kube::Client;
 use serde_json::Value;
 
-use crate::app::Page;
+use crate::page::Page;
 
 pub use podscope_kube::actions::{also_deleted, more_actions, Action};
 

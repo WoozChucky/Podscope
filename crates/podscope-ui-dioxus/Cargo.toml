@@ -1,0 +1,51 @@
+[package]
+name = "podscope-ui-dioxus"
+version.workspace = true
+edition = "2021"
+description = "Podscope front end in a web view, drawn with Dioxus"
+license = "MIT"
+publish = false
+
+[dependencies]
+podscope-core = { path = "../podscope-core" }
+podscope-settings = { path = "../podscope-settings" }
+podscope-observability = { path = "../podscope-observability" }
+podscope-kube = { path = "../podscope-kube" }
+podscope-ai = { path = "../podscope-ai" }
+podscope-integrations = { path = "../podscope-integrations" }
+podscope-tools = { path = "../podscope-tools" }
+dioxus = { version = "0.7", features = ["desktop"] }
+kube = { version = "5.3", default-features = false, features = [
+    "client",
+    "config",
+    "derive",
+    "rustls-tls",
+    "ws",
+    "runtime",
+    "jsonpatch",
+] }
+# rustls needs an explicit crypto backend; kube's rustls-tls feature does not
+# enable one. Default features pull in aws-lc-rs, which would make provider
+# auto-detection ambiguous, so disable defaults and pin `ring`.
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+    "logging",
+] }
+k8s-openapi = { version = "0.29", features = ["v1_37"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "sync", "net", "io-util", "process"] }
+futures = "0.3"
+serde_json = "1"
+# maintained fork of the deprecated serde_yaml, for the resource YAML view
+serde_yaml_ng = "0.10"
+anyhow = "1"
+vte = "0.15"
+# keyboard_types::Key is used in the terminal key encoder's public signature;
+# same version dioxus-html re-exports through its keyboard events.
+keyboard-types = "0.7"
+arboard = { version = "3.7.0", default-features = false }
+webbrowser = "1.2"
+rfd = "0.18.0"
+regex = "1.13.2"
+cargo-packager-updater = { version = "0.2.3", default-features = false, features = ["rustls-tls"] }

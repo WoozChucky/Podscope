@@ -46,10 +46,31 @@ fn workspace_packages_explain_their_responsibilities() {
     }
 }
 
+/// The packages that `name` needs to build and run, itself included, also
+/// through others. Dependencies of tests are left out.
+fn all_dependencies(name: &str) -> HashSet<String> {
+    let output = Command::new(env!("CARGO"))
+        .args(["tree", "--locked", "--prefix", "none", "--format", "{p}"])
+        .args(["--edges", "normal,build", "--package", name])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("run cargo tree");
+    assert!(output.status.success(), "cargo tree failed for {name}");
+    let tree = String::from_utf8(output.stdout).expect("package names are UTF-8");
+    let names = tree.lines().filter_map(|line| line.split(' ').next());
+    names.map(String::from).collect()
+}
+
+fn is_ui_toolkit(package: &str) -> bool {
+    ["dioxus", "gpui", "wry", "tao"]
+        .iter()
+        .any(|toolkit| package.starts_with(toolkit))
+}
+
 #[test]
-fn backend_and_plugin_contracts_do_not_depend_on_desktop_ui() {
-    let packages = workspace_packages();
+fn only_the_front_ends_depend_on_a_ui_toolkit() {
     for name in [
+        "podscope-core",
         "podscope-settings",
         "podscope-kube",
         "podscope-integrations",
@@ -59,12 +80,22 @@ fn backend_and_plugin_contracts_do_not_depend_on_desktop_ui() {
         "podscope-plugin-api",
         "podscope-plugin-host",
     ] {
-        let package = packages.get(name).expect("expected workspace package");
-        assert!(
-            !dependency_names(package).contains(&"dioxus"),
-            "{name} must not directly depend on desktop UI"
-        );
+        let toolkit = all_dependencies(name)
+            .into_iter()
+            .find(|p| is_ui_toolkit(p));
+        assert_eq!(toolkit, None, "{name} must not depend on a UI toolkit");
     }
+    let web = all_dependencies("podscope-ui-dioxus");
+    assert!(
+        web.contains("dioxus"),
+        "the check must see indirect packages"
+    );
+    assert!(!web.iter().any(|package| package.starts_with("gpui")));
+}
+
+#[test]
+fn backend_and_plugin_contracts_keep_their_boundaries() {
+    let packages = workspace_packages();
     let tools = dependency_names(packages.get("podscope-tools").unwrap());
     assert!(
         !tools.contains(&"podscope-ai"),
