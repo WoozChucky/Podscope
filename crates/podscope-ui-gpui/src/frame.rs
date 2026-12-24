@@ -38,7 +38,7 @@ pub fn not_yet(what: &str) -> String {
     format!("{what}: not in the native interface yet")
 }
 
-/// Whether the page is a table of resources, which is all there is so far.
+/// Whether the page is a table of resources.
 fn is_table(page: &Page) -> bool {
     match page {
         Page::Overview
@@ -75,7 +75,14 @@ struct Open {
     conn: ClusterConn,
     page: Page,
     namespaces: Vec<String>,
-    list: Option<Entity<ResourceList>>,
+    view: PageView,
+}
+
+/// What draws a page.
+enum PageView {
+    Table(Entity<ResourceList>),
+    /// Only the web interface has it so far.
+    Missing,
 }
 
 pub struct Frame {
@@ -165,33 +172,48 @@ impl Frame {
             Some(open) => {
                 if open.namespaces != namespaces {
                     open.namespaces = namespaces.clone();
-                    if let Some(list) = &open.list {
-                        list.update(cx, |list, cx| list.send(M::Namespaces(namespaces), cx));
+                    match &open.view {
+                        PageView::Table(list) => {
+                            list.update(cx, |list, cx| list.send(M::Namespaces(namespaces), cx));
+                        }
+                        PageView::Missing => {}
                     }
                 }
             }
             None => {
                 self.problem = None;
-                let list = is_table(&page).then(|| {
-                    self.open_table(conn.clone(), page.clone(), namespaces.clone(), window, cx)
-                });
+                let view = self.open_page(&conn, &page, &namespaces, window, cx);
                 self.open = Some(Open {
                     tab,
                     conn,
                     page,
                     namespaces,
-                    list,
+                    view,
                 });
             }
         }
         // Also when the page to show something on is open already.
         if let Some(to) = self.arrive.take() {
-            let list = self.open.as_ref().and_then(|open| open.list.as_ref());
-            if let Some(list) = list {
+            if let Some(PageView::Table(list)) = self.open.as_ref().map(|open| &open.view) {
                 list.update(cx, |list, cx| list.send(M::Arrive(to), cx));
             }
         }
         cx.notify();
+    }
+
+    fn open_page(
+        &self,
+        conn: &ClusterConn,
+        page: &Page,
+        namespaces: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PageView {
+        if !is_table(page) {
+            return PageView::Missing;
+        }
+        let (conn, page) = (conn.clone(), page.clone());
+        PageView::Table(self.open_table(conn, page, namespaces.to_vec(), window, cx))
     }
 
     fn open_table(
@@ -562,9 +584,9 @@ impl Frame {
     fn content(&self, cx: &Context<Self>) -> AnyElement {
         let tab = self.main.read(cx).model().tab();
         match (&self.open, tab) {
-            (Some(open), _) => match &open.list {
-                Some(list) => list.clone().into_any_element(),
-                None => self.missing(&open.page, cx),
+            (Some(open), _) => match &open.view {
+                PageView::Table(list) => list.clone().into_any_element(),
+                PageView::Missing => self.missing(&open.page, cx),
             },
             (None, Some(tab)) if tab.connection().is_some() => {
                 note("No page open", "Choose one on the left.", cx).into_any_element()
