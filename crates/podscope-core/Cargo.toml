@@ -6,6 +6,10 @@ description = "Podscope pages, sessions, commands and view state, independent of
 license = "MIT"
 publish = false
 
+[features]
+# Lets the tests of the front ends use `test_support`.
+test-support = []
+
 [dependencies]
 podscope-settings = { path = "../podscope-settings" }
 podscope-observability = { path = "../podscope-observability" }
