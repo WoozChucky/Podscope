@@ -6,8 +6,8 @@ use dioxus::prelude::*;
 use podscope_core::clusters::display_name;
 use podscope_core::navigation::{
     can_fill_empty_slot, connection_label, empty_slot_label, is_expanded, namespace_scope_label,
-    nav_sections, shows_empty_slot, toggle_group, toggle_namespace, window_title, NavEntry,
-    NavFolder, NavLink, NavSection, ProcessRow,
+    nav_sections, shows_empty_slot, toggle_namespace, window_title, NavEntry, NavFolder, NavLink,
+    NavSection, ProcessRow,
 };
 pub use podscope_core::navigation::{HotbarCommand, TabView};
 use podscope_core::palette::toggle_theme_label;
@@ -528,6 +528,9 @@ pub fn Sidebar(
     discovering: bool,
     on_select_context: EventHandler<String>,
     on_select_page: EventHandler<Page>,
+    /// The open groups of the navigator.
+    expanded: Vec<String>,
+    on_toggle_group: EventHandler<String>,
     hotbar_dragged: Signal<Option<Page>>,
     /// Cluster menu actions (row right-click), keyed by context name.
     on_cluster_settings: EventHandler<String>,
@@ -541,22 +544,10 @@ pub fn Sidebar(
     on_forget_file: EventHandler<std::path::PathBuf>,
 ) -> Element {
     let page = page.as_ref();
-    // The signal holds *expanded* groups, so newly discovered categories are
-    // collapsed by default. This component is keyed by cluster in App.
-    let cluster = active_context.clone();
-    let initial_cluster = cluster.clone();
-    let collapsed = use_signal(move || {
-        initial_cluster
-            .as_deref()
-            .map(crate::settings::load_expanded_navigator)
-            .unwrap_or_default()
-    });
-    use_effect(move || {
-        let groups = collapsed();
-        if let Some(context) = cluster.as_deref() {
-            crate::settings::save_expanded_navigator(context, &groups);
-        }
-    });
+    let groups = NavGroups {
+        expanded,
+        on_toggle: on_toggle_group,
+    };
     // Shared context-menu overlay (cluster rows + the add button).
     let menu = use_menu_ctx();
 
@@ -697,7 +688,7 @@ pub fn Sidebar(
                 for section in sections {
                     Fragment {
                         key: "{section.label()}",
-                        {nav_section(&section, page, on_select_page, collapsed, hotbar_dragged)}
+                        {nav_section(&section, page, on_select_page, &groups, hotbar_dragged)}
                     }
                 }
             }
@@ -705,12 +696,18 @@ pub fn Sidebar(
     }
 }
 
+/// Which groups of the navigator are open, and what opens and closes them.
+struct NavGroups {
+    expanded: Vec<String>,
+    on_toggle: EventHandler<String>,
+}
+
 /// One row at the top level of the navigator and what is below it.
 fn nav_section(
     section: &NavSection,
     page: Option<&Page>,
     on_select_page: EventHandler<Page>,
-    collapsed: Signal<Vec<String>>,
+    groups: &NavGroups,
     hotbar_dragged: Signal<Option<Page>>,
 ) -> Element {
     match section {
@@ -732,7 +729,7 @@ fn nav_section(
             links,
             page,
             on_select_page,
-            collapsed,
+            groups,
             hotbar_dragged,
         ),
         NavSection::Tree {
@@ -745,7 +742,7 @@ fn nav_section(
             entries,
             page,
             on_select_page,
-            collapsed,
+            groups,
             hotbar_dragged,
         ),
         NavSection::Discovering { label, icon } => rsx! {
@@ -766,7 +763,7 @@ fn nav_section(
             folders,
             page,
             on_select_page,
-            collapsed,
+            groups,
             hotbar_dragged,
         ),
     }
@@ -781,10 +778,11 @@ fn nav_group(
     links: &[NavLink],
     page: Option<&Page>,
     on_select_page: EventHandler<Page>,
-    mut collapsed: Signal<Vec<String>>,
+    groups: &NavGroups,
     hotbar_dragged: Signal<Option<Page>>,
 ) -> Element {
-    let is_collapsed = !is_expanded(&collapsed.read(), label);
+    let on_toggle = groups.on_toggle;
+    let is_collapsed = !is_expanded(&groups.expanded, label);
     let caret = if is_collapsed { "▸" } else { "▾" };
     let group_name = label.to_string();
     let children: Vec<Element> = links
@@ -794,7 +792,7 @@ fn nav_group(
     rsx! {
         div {
             class: "nav-item",
-            onclick: move |_| toggle_group(&mut collapsed.write(), &group_name),
+            onclick: move |_| on_toggle.call(group_name.clone()),
             span { class: "nav-icon", "{icon}" }
             span { class: "nav-label", "{label}" }
             span { class: "nav-caret", "{caret}" }
@@ -843,10 +841,11 @@ fn nav_custom_resources(
     folders: &[NavFolder],
     page: Option<&Page>,
     on_select_page: EventHandler<Page>,
-    mut collapsed: Signal<Vec<String>>,
+    groups: &NavGroups,
     hotbar_dragged: Signal<Option<Page>>,
 ) -> Element {
-    let is_collapsed = !is_expanded(&collapsed.read(), section);
+    let on_toggle = groups.on_toggle;
+    let is_collapsed = !is_expanded(&groups.expanded, section);
     let caret = if is_collapsed { "▸" } else { "▾" };
     let section_name = section.to_string();
 
@@ -859,7 +858,7 @@ fn nav_custom_resources(
         let folder_key = folder.key.clone();
         // Materialized before `folder_key` is moved into the toggle closure.
         let child_key = format!("{folder_key}-children");
-        let folder_collapsed = !is_expanded(&collapsed.read(), &folder_key);
+        let folder_collapsed = !is_expanded(&groups.expanded, &folder_key);
         let folder_caret = if folder_collapsed { "▸" } else { "▾" };
         let items: Vec<Element> = folder
             .links
@@ -870,7 +869,7 @@ fn nav_custom_resources(
             div {
                 key: "{folder_key}",
                 class: "nav-item",
-                onclick: move |_| toggle_group(&mut collapsed.write(), &folder_key),
+                onclick: move |_| on_toggle.call(folder_key.clone()),
                 span { class: "nav-label", "{group}" }
                 span { class: "nav-caret", "{folder_caret}" }
             }
@@ -890,7 +889,7 @@ fn nav_custom_resources(
         div {
             key: "{section}",
             class: "nav-item",
-            onclick: move |_| toggle_group(&mut collapsed.write(), &section_name),
+            onclick: move |_| on_toggle.call(section_name.clone()),
             span { class: "nav-icon", "{icon}" }
             span { class: "nav-label", "{section}" }
             span { class: "nav-caret", "{caret}" }
@@ -932,9 +931,10 @@ fn render_entries(
     entries: &[NavEntry],
     page: Option<&Page>,
     on_select_page: EventHandler<Page>,
-    mut collapsed: Signal<Vec<String>>,
+    groups: &NavGroups,
     hotbar_dragged: Signal<Option<Page>>,
 ) -> Vec<Element> {
+    let on_toggle = groups.on_toggle;
     entries
         .iter()
         .enumerate()
@@ -964,17 +964,17 @@ fn render_entries(
             NavEntry::Group(label, icon, children) => {
                 let label = *label;
                 let icon = *icon;
-                let is_collapsed = !is_expanded(&collapsed.read(), label);
+                let is_collapsed = !is_expanded(&groups.expanded, label);
                 let caret = if is_collapsed { "▸" } else { "▾" };
                 let group_name = label.to_string();
                 let children =
-                    render_entries(children, page, on_select_page, collapsed, hotbar_dragged);
+                    render_entries(children, page, on_select_page, groups, hotbar_dragged);
                 rsx! {
                     div {
                         key: "{i}-{label}",
                         div {
                             class: "nav-item",
-                            onclick: move |_| toggle_group(&mut collapsed.write(), &group_name),
+                            onclick: move |_| on_toggle.call(group_name.clone()),
                             span { class: "nav-icon", "{icon}" }
                             span { class: "nav-label", "{label}" }
                             span { class: "nav-caret", "{caret}" }
@@ -997,18 +997,19 @@ fn nav_tree_group(
     entries: &[NavEntry],
     page: Option<&Page>,
     on_select_page: EventHandler<Page>,
-    mut collapsed: Signal<Vec<String>>,
+    groups: &NavGroups,
     hotbar_dragged: Signal<Option<Page>>,
 ) -> Element {
-    let is_collapsed = !is_expanded(&collapsed.read(), label);
+    let on_toggle = groups.on_toggle;
+    let is_collapsed = !is_expanded(&groups.expanded, label);
     let caret = if is_collapsed { "▸" } else { "▾" };
     let group_name = label.to_string();
     let children: Vec<Element> =
-        render_entries(entries, page, on_select_page, collapsed, hotbar_dragged);
+        render_entries(entries, page, on_select_page, groups, hotbar_dragged);
     rsx! {
         div {
             class: "nav-item",
-            onclick: move |_| toggle_group(&mut collapsed.write(), &group_name),
+            onclick: move |_| on_toggle.call(group_name.clone()),
             span { class: "nav-icon", "{icon}" }
             span { class: "nav-label", "{label}" }
             span { class: "nav-caret", "{caret}" }

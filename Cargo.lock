@@ -8115,6 +8115,7 @@ dependencies = [
 name = "podscope-ui-gpui"
 version = "0.1.2"
 dependencies = [
+ "futures",
  "gpui-kit",
  "podscope-core",
  "podscope-kube",

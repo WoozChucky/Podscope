@@ -367,7 +367,7 @@ impl ResourceList {
             sort,
             key,
             width,
-            ..
+            hint: no_values,
         } = header;
         let resize = format!("Resize {label} column");
         let dragged = key.clone();
@@ -387,6 +387,7 @@ impl ResourceList {
             .focus_visible(|style| style.shadow(focus_line(p)))
             .cursor_pointer()
             .on_click(self.sends(move |_| M::Sort(sort)))
+            .when_some(no_values, |this, text| this.tooltip(hint(text)))
             .child(div().truncate().child(text.to_uppercase()))
             .child(
                 div()

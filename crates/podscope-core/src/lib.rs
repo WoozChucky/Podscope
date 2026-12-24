@@ -36,6 +36,7 @@ pub mod page;
 pub mod palette;
 pub mod port_forward_view;
 pub mod resource_table;
+pub mod restart;
 pub mod rows;
 pub mod terminal;
 pub mod terminal_session;

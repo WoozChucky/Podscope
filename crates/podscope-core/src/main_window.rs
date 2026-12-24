@@ -14,7 +14,7 @@ use crate::dock::{Dock, DockMenuAction, DockRequest};
 use crate::k8s::{self, ClusterConn, ContextInfo, Contexts, Problem};
 use crate::links;
 use crate::model::{Context, Model};
-use crate::navigation::{HotbarCommand, TabView};
+use crate::navigation::{self, HotbarCommand, TabView};
 use crate::page::Page;
 use crate::palette::{self, BuiltInShortcut, Item, ItemKind};
 use crate::rows;
@@ -97,10 +97,12 @@ pub struct MainWindow {
     pub is_palette_open: bool,
     pub dialog: Option<Dialog>,
     pub ask: Ask,
+    /// The open groups of the navigator, by context.
+    expanded: HashMap<String, Vec<String>>,
     hotbar_bank: usize,
     ai_runs: usize,
     /// What the first cluster shows instead of the Overview.
-    pub first_page: Option<Page>,
+    first_page: Option<Page>,
     /// The cluster to open again at the next start.
     saved_cluster: Option<String>,
     has_read_contexts: bool,
@@ -142,6 +144,8 @@ pub enum WindowMessage {
     // Pages of the cluster in front. `true` is the right side, which is the
     // only one without a split.
     ShowPage(Page),
+    /// Opens or closes a group of the navigator.
+    ToggleGroup(String),
     ShowViewTab(bool, Page),
     CloseViewTab(bool, Page),
     CloseViewTabs(bool, Page, ViewCloseAction),
@@ -209,8 +213,9 @@ use WindowMessage as M;
 
 impl MainWindow {
     /// The window as it was left the last time.
-    pub fn from_settings() -> Self {
+    pub fn from_settings(first_page: Option<Page>) -> Self {
         Self {
+            first_page,
             prefs: settings::load_cluster_prefs(),
             theme: settings::load_theme(),
             hotbar: settings::load_hotbar_slots(),
@@ -275,6 +280,13 @@ impl MainWindow {
             let is_off = matches!(tab.conn, ConnState::Disconnected | ConnState::Failed(_));
             !tab.discovery_done && !is_off
         })
+    }
+
+    /// The groups of the navigator that are open.
+    pub fn expanded(&self) -> &[String] {
+        let context = self.tab().map(|tab| &tab.context);
+        let expanded = context.and_then(|context| self.expanded.get(context));
+        expanded.map_or(&[], Vec::as_slice)
     }
 
     pub fn discovery(&self) -> &[NavEntry] {
@@ -435,6 +447,8 @@ impl MainWindow {
             }
             return;
         }
+        let expanded = self.expanded.entry(name.clone());
+        expanded.or_insert_with(|| settings::load_expanded_navigator(&name));
         self.tabs.push(Tab::new(name));
         self.active = self.tabs.len() - 1;
         self.connect(self.active, cx);
@@ -727,6 +741,15 @@ impl Model for MainWindow {
         match message {
             M::Contexts(found) => self.set_contexts(found, cx),
             M::OpenCluster(name) => self.open_cluster(name, cx),
+            M::ToggleGroup(name) => {
+                let Some(context) = self.tab().map(|tab| tab.context.clone()) else {
+                    return;
+                };
+                let expanded = self.expanded.entry(context.clone()).or_default();
+                navigation::toggle_group(expanded, &name);
+                let expanded = expanded.clone();
+                cx.save(move || settings::save_expanded_navigator(&context, &expanded));
+            }
             M::SelectCluster(id) => {
                 let place = self.tabs.iter().position(|tab| tab.id == id);
                 self.active = place.unwrap_or(self.active);

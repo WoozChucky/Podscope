@@ -2,22 +2,109 @@
 
 use gpui_kit::component::Root;
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{px, size, AppContext, Entity, Role, TestAppContext, WindowHandle};
+use gpui_kit::{px, size, App, AppContext, Entity, Role, TestAppContext, WindowHandle};
+use podscope_core::extensions::builtin_registry;
+use podscope_core::main_window::{MainWindow, WindowMessage};
+use podscope_core::navigation::{nav_rows, nav_sections};
 use podscope_core::page::Page;
 use podscope_core::resource_table::{ResourceTable, TableMessage as M};
 use podscope_core::test_support::{conn, row};
 use podscope_core::watch::RowDelta;
+use podscope_core::workspace::{ConnState, Tab};
 
+use crate::frame::{Frame, Main};
 use crate::object_menu::Table;
 use crate::part::Part;
 use crate::resource_list::ResourceList;
 
+/// Gets GPUI ready, without the settings and clusters of whoever runs this.
+fn init(cx: &mut TestAppContext) {
+    let nothing = std::env::temp_dir().join("podscope-ui-gpui-tests");
+    std::env::set_var("KUBECONFIG", nothing.join("no-kubeconfig"));
+    std::env::set_var("APPDATA", nothing);
+    cx.update(gpui_kit::init);
+}
+
+/// The whole window, connected to a cluster with the Pods open.
+fn open_all(cx: &mut TestAppContext) -> (WindowHandle<Root>, Main) {
+    init(cx);
+    let mut tab = Tab::new("test".into());
+    tab.conn = ConnState::Connected { conn: conn() };
+    (tab.page, tab.view_tabs) = (Page::Pods, vec![Page::Pods]);
+    tab.discovery_done = true;
+    let mut model = MainWindow::default();
+    model.tabs = vec![tab];
+    let mut main = None;
+    let window = cx.open_window(size(px(1200.0), px(800.0)), |window, cx| {
+        let frame = cx.new(|cx| Frame::new(model, window, cx));
+        main = Some(frame.read(cx).main());
+        Root::new(frame, window, cx)
+    });
+    (window, main.unwrap())
+}
+
+fn titles(main: &Main, cx: &App) -> Vec<String> {
+    let tab = main.read(cx).model().tab().unwrap();
+    tab.view_tabs.iter().map(Page::title).collect()
+}
+
+#[gpui_kit::test]
+fn the_navigator_opens_groups_and_pages(cx: &mut TestAppContext) {
+    let (window, main) = open_all(cx);
+    let click = |cx: &mut TestAppContext, id: &str| {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id.to_string(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let row_of = |cx: &mut TestAppContext, label: &str| {
+        cx.update(|cx| {
+            let main = main.read(cx).model();
+            let sections = nav_sections(&[], false, builtin_registry().navigation());
+            let rows = nav_rows(&sections, main.expanded());
+            let place = rows.iter().position(|row| row.label == label).unwrap();
+            // The titles of the two parts come first.
+            format!("nav-{}-{label}", place + 2)
+        })
+    };
+    let config = row_of(cx, "Config");
+    click(cx, &config);
+    let secrets = row_of(cx, "Secrets");
+    click(cx, &secrets);
+    assert_eq!(cx.update(|cx| titles(&main, cx)), ["Pods", "Secrets"]);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("page-tab-Secrets").selected(), Some(true));
+        assert_eq!(window.find("page-tab-Pods").selected(), Some(false));
+        window.within("page-tab-Secrets").click("close", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.update(|cx| titles(&main, cx)), ["Pods"]);
+}
+
+#[gpui_kit::test]
+fn a_page_that_is_missing_says_so(cx: &mut TestAppContext) {
+    let (window, main) = open_all(cx);
+    cx.update(|cx| {
+        main.update(cx, |main, cx| {
+            main.send(WindowMessage::ShowPage(Page::Overview), cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("use-web").is_some());
+        assert!(window.try_find("filter").is_none());
+    })
+    .unwrap();
+}
+
 /// The table of Pods with some rows, in a window.
 fn open(cx: &mut TestAppContext) -> (WindowHandle<Root>, Table) {
-    // The settings of whoever runs the tests stay out of it.
-    let settings = std::env::temp_dir().join("podscope-ui-gpui-tests");
-    std::env::set_var("APPDATA", settings);
-    cx.update(gpui_kit::init);
+    init(cx);
     let table: Entity<_> = cx.new(|cx| {
         let model = ResourceTable::new(conn(), Page::Pods, Vec::new(), true);
         let mut table = Part::new(model, |_, _, _| {}, cx);

@@ -814,7 +814,8 @@ pub fn App() -> Element {
     let jumps = use_signal(|| None);
     use_context_provider(move || JumpSlot(jumps));
     let mut hotbar_dragged = use_signal(|| None::<Page>);
-    let window = use_part(MainWindow::from_settings, |window, request| match request {
+    let first_window = || MainWindow::from_settings(consume_context::<crate::FirstPage>().0);
+    let window = use_part(first_window, |window, request| match request {
         WindowRequest::OpenUrl(url) => links::open(url),
         WindowRequest::OpenWindow(apart) => open_page_window(window, *apart),
     });
@@ -908,6 +909,8 @@ pub fn App() -> Element {
                         prefs: main.prefs.clone(),
                         active_context: context.clone(),
                         page: main.page().cloned(),
+                        expanded: main.expanded().to_vec(),
+                        on_toggle_group: move |name| window.send(M::ToggleGroup(name)),
                         discovery: main.discovery().to_vec(),
                         discovering: main.is_discovering(),
                         problems: main.problems.clone(),

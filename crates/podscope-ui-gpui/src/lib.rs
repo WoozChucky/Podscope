@@ -6,6 +6,7 @@ mod object_details;
 mod object_menu;
 mod part;
 mod resource_list;
+mod sidebar;
 #[cfg(test)]
 mod tests;
 mod theme;
@@ -16,13 +17,16 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 use frame::Frame;
+use podscope_core::main_window::MainWindow;
 
-/// Opens the main window and returns when Podscope ends.
-pub fn run() {
+/// Opens the main window and returns when Podscope ends. `first_page` is the
+/// key of a page, like `page:pods`.
+pub fn run(first_page: Option<String>) {
+    let first_page = first_page.and_then(|key| podscope_core::palette::page_from_key(&key));
     // The clients of the core belong to its runtime.
     let _runtime = podscope_core::model::handle().enter();
     let app = gpui_kit::application().with_assets(assets::Assets);
-    app.run(|cx| {
+    app.run(move |cx| {
         gpui_kit::init(cx);
         let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
         let options = WindowOptions {
@@ -31,7 +35,8 @@ pub fn run() {
             ..TitleBar::window_options()
         };
         let window = open_window(options, cx, |window, cx| {
-            cx.new(|cx| Frame::new(window, cx))
+            let model = MainWindow::from_settings(first_page);
+            cx.new(|cx| Frame::new(model, window, cx))
         });
         window.detach_and_log_err(cx);
     });

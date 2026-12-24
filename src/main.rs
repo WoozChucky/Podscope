@@ -24,10 +24,10 @@ fn main() {
         return;
     }
 
-    match interface().as_deref() {
-        None | Some("web") => podscope_ui_dioxus::run(),
+    match argument("--interface").as_deref() {
+        None | Some("web") => podscope_ui_dioxus::run(argument("--page")),
         #[cfg(feature = "gpui")]
-        Some("native") => podscope_ui_gpui::run(),
+        Some("native") => podscope_ui_gpui::run(argument("--page")),
         #[cfg(not(feature = "gpui"))]
         Some("native") => refuse("This build of Podscope has no native interface."),
         Some(other) => refuse(&format!(
@@ -36,10 +36,10 @@ fn main() {
     }
 }
 
-/// The interface asked for with `--interface`.
-fn interface() -> Option<String> {
+/// What follows an option on the command line.
+fn argument(option: &str) -> Option<String> {
     let mut args = std::env::args().skip(1);
-    args.find(|arg| arg == "--interface")?;
+    args.find(|arg| arg == option)?;
     Some(args.next().unwrap_or_default())
 }
 

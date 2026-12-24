@@ -400,6 +400,127 @@ pub fn nav_sections(
     sections
 }
 
+/// What a click on a row of the navigator does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NavAction {
+    Show(Page),
+    /// Opens or closes the group with this name.
+    Toggle {
+        name: String,
+        is_open: bool,
+    },
+    None,
+}
+
+/// One row of the navigator as it is seen, without the closed groups.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavRow {
+    /// How many groups it is in.
+    pub depth: usize,
+    pub icon: Option<String>,
+    pub label: String,
+    pub action: NavAction,
+}
+
+/// The rows to see, from top to bottom.
+pub fn nav_rows(sections: &[NavSection], expanded: &[String]) -> Vec<NavRow> {
+    let mut rows = NavRows {
+        expanded,
+        rows: Vec::new(),
+    };
+    for section in sections {
+        match section {
+            NavSection::Page {
+                label,
+                icon,
+                target,
+            } => rows.page(0, Some(icon), label, target),
+            NavSection::Group { label, icon, links } => {
+                if rows.group(0, Some(icon), label, label) {
+                    rows.links(1, links);
+                }
+            }
+            NavSection::Tree {
+                label,
+                icon,
+                entries,
+            } => {
+                if rows.group(0, Some(icon), label, label) {
+                    rows.entries(1, entries);
+                }
+            }
+            NavSection::Discovering { label, icon } => {
+                rows.add(0, Some(icon), label, NavAction::None);
+            }
+            NavSection::CustomResources {
+                label,
+                icon,
+                definitions,
+                folders,
+            } => {
+                if rows.group(0, Some(icon), label, label) {
+                    rows.links(1, definitions.as_slice());
+                    for folder in folders {
+                        if rows.group(1, None, &folder.group, &folder.key) {
+                            rows.links(2, &folder.links);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rows.rows
+}
+
+struct NavRows<'a> {
+    expanded: &'a [String],
+    rows: Vec<NavRow>,
+}
+
+impl NavRows<'_> {
+    fn add(&mut self, depth: usize, icon: Option<&str>, label: &str, action: NavAction) {
+        self.rows.push(NavRow {
+            depth,
+            icon: icon.map(str::to_string),
+            label: label.to_string(),
+            action,
+        });
+    }
+
+    fn page(&mut self, depth: usize, icon: Option<&str>, label: &str, target: &Page) {
+        self.add(depth, icon, label, NavAction::Show(target.clone()));
+    }
+
+    /// Adds the head of a group and says whether what is in it follows.
+    fn group(&mut self, depth: usize, icon: Option<&str>, label: &str, name: &str) -> bool {
+        let is_open = is_expanded(self.expanded, name);
+        let name = name.to_string();
+        self.add(depth, icon, label, NavAction::Toggle { name, is_open });
+        is_open
+    }
+
+    fn links(&mut self, depth: usize, links: &[NavLink]) {
+        for link in links {
+            self.page(depth, None, &link.label, &link.target);
+        }
+    }
+
+    fn entries(&mut self, depth: usize, entries: &[NavEntry]) {
+        for entry in entries {
+            match entry {
+                NavEntry::Item(label, icon, target) => {
+                    self.page(depth, Some(icon), label, target);
+                }
+                NavEntry::Group(label, icon, entries) => {
+                    if self.group(depth, Some(icon), label, label) {
+                        self.entries(depth + 1, entries);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Whether the group or folder `name` is open. Groups are closed by default,
 /// newly discovered ones too, so the settings keep the open ones.
 pub fn is_expanded(expanded: &[String], name: &str) -> bool {
@@ -599,6 +720,28 @@ pub fn toggle_namespace(selected: &[String], namespace: &str, count: usize) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_groups_hide_their_rows() {
+        let kinds = [kind("example.io", "Widget", true)];
+        let sections = nav_sections(&kinds, false, &[]);
+        let labels = |expanded: &[&str]| {
+            let expanded: Vec<_> = expanded.iter().map(|name| name.to_string()).collect();
+            let rows = nav_rows(&sections, &expanded).into_iter();
+            rows.map(|row| (row.depth, row.label)).collect::<Vec<_>>()
+        };
+        let has = |rows: &[(usize, String)], depth: usize, label: &str| {
+            rows.contains(&(depth, label.to_string()))
+        };
+        let closed = labels(&[]);
+        assert!(has(&closed, 0, "Workloads") && !has(&closed, 1, "Pods"));
+        assert!(!has(&closed, 1, "example.io"));
+
+        let open = labels(&["Workloads", "Custom Resources", "Flux", "Sources"]);
+        assert!(has(&open, 1, "Pods") && has(&open, 1, "example.io"));
+        assert!(has(&open, 1, "Sources") && has(&open, 2, "Buckets"));
+        assert!(!has(&open, 1, "Alerts"));
+    }
 
     fn kind(group: &str, kind: &str, crd: bool) -> DiscoveryEntry {
         DiscoveryEntry {
