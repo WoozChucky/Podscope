@@ -1,21 +1,20 @@
 //! The details of one object, in a panel at the side of its table: what can be
 //! done with it, a summary for its kind, the YAML, and its metrics and events.
 
-use std::collections::VecDeque;
 use std::time::Duration;
 
 use dioxus::prelude::*;
 use podscope_kube::summary::{Card, Condition, Content, Field, State, Tone};
 
-use podscope_core::charts::sample_error_text;
 use podscope_core::object_details::{
-    fetch_events_for, sum_container_quantity, tab_for, tabs, yaml_of, EventRow, SummaryPage,
+    fetch_events_for, tab_for, tabs, yaml_of, EventRow, SummaryPage,
 };
 use podscope_core::object_menu::{DetailTab, Entry};
+use podscope_core::object_metrics::{PodUsage, PodUsageView, UsageTrend};
 use podscope_core::object_panel::{PanelMessage, Status};
 
 use crate::k8s::ClusterConn;
-use crate::metrics;
+use crate::part::use_part;
 use crate::rows::RowView;
 use crate::settings;
 use crate::ui::context_menu::{ctx_menu_event, use_menu_ctx, MenuState};
@@ -102,18 +101,8 @@ pub fn ObjectDetails(
                                 if is_node {
                                     crate::ui::node_metrics::NodeMetrics { conn: conn.clone(), object: row.object.clone() }
                                 } else {
-                                    DrawerMetrics {
-                                        conn: conn.clone(),
-                                        namespace: row.namespace.clone(),
-                                        name: row.name.clone(),
-                                        req_cpu: sum_container_quantity(&row, "requests", "cpu", metrics::parse_cpu),
-                                        req_mem: sum_container_quantity(&row, "requests", "memory", metrics::parse_bytes),
-                                        lim_cpu: sum_container_quantity(&row, "limits", "cpu", metrics::parse_cpu),
-                                        lim_mem: sum_container_quantity(&row, "limits", "memory", metrics::parse_bytes),
-                                    }
-                                    crate::ui::pod_metrics_history::PodMetricsHistory {
-                                        conn: conn.clone(), namespace: row.namespace.clone(), name: row.name.clone(),
-                                    }
+                                    DrawerMetrics { conn: conn.clone(), row: row.clone() }
+                                    crate::ui::pod_metrics_history::PodMetricsHistory { conn: conn.clone(), row: row.clone() }
                                 }
                             }
                         }
@@ -518,106 +507,44 @@ pub fn ObjectEvents(
     }
 }
 
-/// Samples kept for the Metrics-tab sparklines (15s polls, up to 15 minutes).
-const METRIC_HISTORY: usize = 60;
-
 /// The drawer's Metrics tab (pods only): live CPU/memory usage from
 /// metrics-server with a sparkline history sampled while the tab is open,
 /// plus the pod's summed requests/limits for reference. The pod's total matches the Metrics page's view.
 #[component]
-fn DrawerMetrics(
-    conn: ClusterConn,
-    namespace: String,
-    name: String,
-    req_cpu: Option<f64>,
-    req_mem: Option<f64>,
-    lim_cpu: Option<f64>,
-    lim_mem: Option<f64>,
-) -> Element {
-    let mut usage = use_signal(|| None::<metrics::Usage>);
-    let mut error = use_signal(|| None::<String>);
-    let mut loaded = use_signal(|| false);
-    // (cpu, mem) samples, oldest first.
-    let mut history = use_signal(VecDeque::<(f64, f64)>::new);
-
-    // Hold the client in a signal so the polling closure captures only a
-    // Copy handle (the use_future closure must be FnMut).
-    let client = use_signal(|| conn.client.clone());
-    // The loop re-fetches on every tick, so a failed poll retries itself.
-    use_future(move || {
-        let client = client.read().clone();
-        let namespace = namespace.clone();
-        let name = name.clone();
-        async move {
-            loop {
-                match metrics::fetch_pod(&client, &namespace, &name).await {
-                    Ok(sample) => {
-                        loaded.set(true);
-                        error.set(None);
-                        usage.set(sample);
-                        if let Some(sample) = sample {
-                            let mut h = history.write();
-                            h.push_back((sample.cpu_cores, sample.mem_bytes));
-                            while h.len() > METRIC_HISTORY {
-                                h.pop_front();
-                            }
-                        }
-                    }
-                    Err(e) => error.set(Some(format!("{e:#}"))),
-                }
-                tokio::time::sleep(Duration::from_secs(15)).await;
-            }
-        }
-    });
-
-    let usage_value = usage();
-    let error_value = error.read().clone();
-    let loaded_value = loaded();
-    let hist = history.read().clone();
-    let cpu_series: Vec<f64> = hist.iter().map(|s| s.0).collect();
-    let mem_series: Vec<f64> = hist.iter().map(|s| s.1).collect();
-
-    // "req 100m · lim 500m"-style reference lines ("-" when unset).
-    let fmt_ref = |req: Option<f64>, lim: Option<f64>, fmt: fn(f64) -> String| {
-        let r = req.map(&fmt).unwrap_or_else(|| "-".to_string());
-        let l = lim.map(&fmt).unwrap_or_else(|| "-".to_string());
-        format!("req {r} · lim {l}")
-    };
-    let cpu_ref = fmt_ref(req_cpu, lim_cpu, metrics::fmt_cpu);
-    let mem_ref = fmt_ref(req_mem, lim_mem, metrics::fmt_mem);
-
+fn DrawerMetrics(conn: ClusterConn, row: RowView) -> Element {
+    let usage = use_part(|| PodUsage::new(conn.client.clone(), &row), |_, ()| {});
+    let view = usage.read().view(&row);
     rsx! {
         div { class: "drawer-metrics",
-            div { class: "dim node-resource-hint", "metrics.k8s.io · sampled every 15 seconds while this tab is open; samples can repeat." }
-            if let Some(error) = error_value {
-                NoNumbers { text: sample_error_text(&error, false), error }
-            } else if !loaded_value {
-                LoadingIndicator { message: "Loading metrics…".to_string() }
-            } else {
-                match usage_value {
-                    None => rsx! {
-                        div { class: "drawer-tab-empty", "No metrics reported for this pod yet" }
-                    },
-                    Some(u) => rsx! {
-                        div { class: "metric-block",
-                            div { class: "metric-head",
-                                span { class: "metric-label", "CPU" }
-                                span { class: "metric-value", "{metrics::fmt_cpu(u.cpu_cores)}" }
-                                span { class: "metric-ref", "{cpu_ref}" }
-                            }
-                            {crate::ui::metrics_page::sparkline(&cpu_series, "var(--accent)")}
-                        }
-                        div { class: "metric-block",
-                            div { class: "metric-head",
-                                span { class: "metric-label", "Memory" }
-                                span { class: "metric-value", "{metrics::fmt_mem(u.mem_bytes)}" }
-                                span { class: "metric-ref", "{mem_ref}" }
-                            }
-                            {crate::ui::metrics_page::sparkline(&mem_series, "var(--ok)")}
-                        }
-                    },
-                }
+            div { class: "dim node-resource-hint", "{PodUsage::HINT}" }
+            match view {
+                PodUsageView::Missing(note) => rsx! {
+                    NoNumbers { note }
+                },
+                PodUsageView::Loading(text) => rsx! {
+                    LoadingIndicator { message: text.to_string() }
+                },
+                PodUsageView::Empty(text) => rsx! {
+                    div { class: "drawer-tab-empty", "{text}" }
+                },
+                PodUsageView::Known([cpu, memory]) => rsx! {
+                    {usage_trend(cpu, "var(--accent)")}
+                    {usage_trend(memory, "var(--ok)")}
+                },
             }
+        }
+    }
+}
+
+fn usage_trend(trend: UsageTrend, color: &str) -> Element {
+    rsx! {
+        div { class: "metric-block",
+            div { class: "metric-head",
+                span { class: "metric-label", "{trend.label}" }
+                span { class: "metric-value", "{trend.value}" }
+                span { class: "metric-ref", "{trend.reference}" }
+            }
+            {crate::ui::metrics_page::sparkline(&trend.samples, color)}
         }
     }
 }
