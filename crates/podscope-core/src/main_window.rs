@@ -61,7 +61,6 @@ pub enum Dialog {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Feature {
     AskAi,
-    SplitView,
     SeparateWindows,
 }
 
@@ -69,7 +68,6 @@ impl Feature {
     pub fn name(self) -> &'static str {
         match self {
             Self::AskAi => "Ask AI",
-            Self::SplitView => "Split view",
             Self::SeparateWindows => "Separate windows",
         }
     }
@@ -1054,9 +1052,6 @@ impl Model for MainWindow {
                 }
             }
             M::ToggleSplit => {
-                if self.lacks(Feature::SplitView, cx) {
-                    return;
-                }
                 if let Some(tab) = self.tab_mut() {
                     tab.toggle_split();
                 }
@@ -1718,7 +1713,7 @@ mod tests {
     #[test]
     fn a_front_end_says_what_it_lacks_and_does_nothing_else() {
         let mut window = connected(&["a"]);
-        window.missing = &[Feature::AskAi, Feature::SplitView, Feature::SeparateWindows];
+        window.missing = &[Feature::AskAi, Feature::SeparateWindows];
         let seed = AskSeed {
             message: "why".into(),
             instruction: None,
@@ -1731,7 +1726,6 @@ mod tests {
             (M::RunPrompt("check".into()), Feature::AskAi),
             (M::Run(ItemKind::AskAi), Feature::AskAi),
             (M::Run(ItemKind::RunPromptInBackground), Feature::AskAi),
-            (M::Run(ItemKind::ToggleSplit), Feature::SplitView),
             (M::OpenSeparateWindow, Feature::SeparateWindows),
         ] {
             let mut cx = send(&mut window, message);
@@ -1739,7 +1733,7 @@ mod tests {
             let requests = cx.take_requests();
             assert!(matches!(requests[..], [WindowRequest::NotYet(asked)] if asked == feature));
         }
-        assert!(!window.ask.was_opened && window.tabs[0].split_page.is_none());
+        assert!(!window.ask.was_opened);
     }
 
     #[test]

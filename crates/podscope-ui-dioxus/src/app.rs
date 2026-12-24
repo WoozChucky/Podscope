@@ -287,10 +287,8 @@ fn ViewTabStrip(
                             let anchor = menu_page.clone();
                             MenuItem::action(label, Callback::new(move |()| on_bulk_close.call((pane_right, anchor.clone(), action))))
                         };
-                        let mut items = vec![item("Close All Tabs", ViewCloseAction::All)];
-                        if count > 1 { items.push(item("Close Other Tabs", ViewCloseAction::Others)); }
-                        if index > 0 { items.push(item("Close Tabs to the Left", ViewCloseAction::Left)); }
-                        if index + 1 < count { items.push(item("Close Tabs to the Right", ViewCloseAction::Right)); }
+                        let entries = view_tab_menu(index, count).into_iter();
+                        let items = entries.map(|(label, action)| item(label, action)).collect();
                         ctx_menu_event(ev, menu, items);
                     };
                     rsx! {
@@ -298,7 +296,7 @@ fn ViewTabStrip(
                             key: "{key}",
                             class: if active { "main-view-tab active" } else { "main-view-tab" },
                             draggable: true,
-                            title: "{title} · Right-click for tab actions",
+                            title: view_tab_tip(&title),
                             onclick: move |_| on_select.call((pane_right, tab_page.clone())),
                             oncontextmenu,
                             ondragstart: {
@@ -325,7 +323,7 @@ fn ViewTabStrip(
                             span { class: "main-view-tab-title", "{tab_title}" }
                             button {
                                 class: "main-view-tab-close",
-                                title: "Close view tab",
+                                title: CLOSE_VIEW_TAB,
                                 onclick: move |ev: MouseEvent| {
                                     ev.stop_propagation();
                                     on_close.call((pane_right, close_page.clone()));
@@ -374,23 +372,21 @@ fn DetachedViewPane(
                             let anchor = menu_page.clone();
                             MenuItem::action(label, Callback::new(move |()| on_bulk_close.call((anchor.clone(), action))))
                         };
-                        let mut items = vec![item("Close All Tabs", ViewCloseAction::All)];
-                        if count > 1 { items.push(item("Close Other Tabs", ViewCloseAction::Others)); }
-                        if index > 0 { items.push(item("Close Tabs to the Left", ViewCloseAction::Left)); }
-                        if index + 1 < count { items.push(item("Close Tabs to the Right", ViewCloseAction::Right)); }
+                        let entries = view_tab_menu(index, count).into_iter();
+                        let items = entries.map(|(label, action)| item(label, action)).collect();
                         ctx_menu_event(ev, menu, items);
                     };
                     rsx! {
                         div {
                             key: "{tab_key}",
                             class: "{selected_class}",
-                            title: "{tab_title} · Right-click for tab actions",
+                            title: view_tab_tip(&tab_title),
                             onclick: move |_| on_select.call(tab_page.clone()),
                             oncontextmenu,
                             span { class: "main-view-tab-title", "{tab_title}" }
                             button {
                                 class: "main-view-tab-close",
-                                title: "Close view tab",
+                                title: CLOSE_VIEW_TAB,
                                 onclick: move |ev: MouseEvent| {
                                     ev.stop_propagation();
                                     on_close.call(close_page.clone());
@@ -489,10 +485,10 @@ fn PageWindow(apart: SeparateWindow) -> Element {
                 CaptionSpace {}
                 button {
                     class: "btn",
-                    title: "Move these tabs back to the main window",
+                    title: RESTORE_TIP,
                     onmousedown: move |ev: MouseEvent| ev.stop_propagation(),
                     onclick: restore,
-                    "Restore to Main Window"
+                    {RESTORE}
                 }
             }
             div { class: "content subwindow-content",
@@ -625,15 +621,15 @@ fn Splitter(
         div {
             class: "main-view-splitter",
             role: "separator",
-            aria_label: "Resize split panes",
+            aria_label: SPLITTER,
             aria_orientation: "vertical",
             tabindex: "0",
-            title: "Drag to resize panes; use the arrow keys to adjust",
+            title: SPLITTER_TIP,
             onmousedown: measure,
             onkeydown: move |ev: KeyboardEvent| {
                 let step = match ev.key() {
-                    Key::ArrowLeft => -0.05,
-                    Key::ArrowRight => 0.05,
+                    Key::ArrowLeft => -SPLITTER_STEP,
+                    Key::ArrowRight => SPLITTER_STEP,
                     _ => return,
                 };
                 ev.prevent_default();

@@ -22,7 +22,7 @@ use crate::widgets::{button, focus_line, hint, row, sends};
 struct DraggedPage(Page);
 
 /// What is at the mouse during that.
-struct Preview(SharedString);
+pub struct Preview(pub SharedString);
 
 impl Render for Preview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

@@ -1,12 +1,9 @@
 //! The window: clusters, navigator and page tabs around the page.
 
 use futures::StreamExt;
-use gpui_kit::base::TestSupportExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Sizable, WindowExt};
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use podscope_core::clipboard::copy;
 use podscope_core::clusters::PICK_FILES;
@@ -15,7 +12,7 @@ use podscope_core::interface::Interface;
 use podscope_core::k8s::ClusterConn;
 use podscope_core::main_window::{Feature, MainWindow, WindowMessage as W, WindowRequest};
 use podscope_core::model::Model;
-use podscope_core::navigation::{connection_hint, window_title};
+use podscope_core::navigation::{connection_hint, window_title, NO_CLUSTER, NO_PAGE};
 use podscope_core::notice;
 use podscope_core::object_menu::{Jump, JumpTo};
 use podscope_core::object_panel::{PanelMessage, PanelRequest};
@@ -23,7 +20,7 @@ use podscope_core::page::Page;
 use podscope_core::port_forward_view::ForwardsMessage;
 use podscope_core::resource_table::{ResourceTable, TableMessage as M};
 use podscope_core::update_view::{UpdateMessage, Updates};
-use podscope_core::workspace::{ConnState, Tab, ViewCloseAction};
+use podscope_core::workspace::{ConnState, Tab};
 use podscope_integrations::eso::EsoView;
 use podscope_integrations::flux::FluxView;
 
@@ -41,8 +38,8 @@ use crate::sidebar::Sidebar;
 use crate::status_bar::StatusBar;
 use crate::theme::{self, colors};
 use crate::title_bar::TopBar;
-use crate::widgets::{button, column, focus_line, loading, outcome, row, sends};
-use crate::{about, missing};
+use crate::widgets::{button, column, loading, outcome, sends};
+use crate::{about, missing, split};
 
 /// What the window shows and what can be done in it.
 pub type Main = Entity<Part<MainWindow>>;
@@ -50,6 +47,25 @@ pub type Main = Entity<Part<MainWindow>>;
 /// Says that this front end lacks something that the other one has.
 pub fn not_yet(what: &str) -> String {
     format!("{what}: not in the native interface yet")
+}
+
+/// What a side of the window is to show.
+struct Wanted {
+    tab: u64,
+    conn: ClusterConn,
+    page: Page,
+    namespaces: Vec<String>,
+}
+
+impl Wanted {
+    fn new(tab: &Tab, is_right: bool) -> Option<Self> {
+        Some(Self {
+            tab: tab.id,
+            conn: tab.connection()?.clone(),
+            page: tab.page_on(is_right)?.clone(),
+            namespaces: tab.ns_filter.clone(),
+        })
+    }
 }
 
 /// The page that is open. Another cluster, connection or page is another one,
@@ -60,6 +76,37 @@ struct Open {
     page: Page,
     namespaces: Vec<String>,
     view: PageView,
+}
+
+impl Open {
+    fn is(&self, wanted: &Wanted) -> bool {
+        self.tab == wanted.tab && self.conn == wanted.conn && self.page == wanted.page
+    }
+
+    fn show_namespaces(&mut self, namespaces: Vec<String>, cx: &mut App) {
+        if self.namespaces == namespaces {
+            return;
+        }
+        self.namespaces = namespaces.clone();
+        match &self.view {
+            PageView::Table(list) => {
+                list.update(cx, |list, cx| list.send(M::Namespaces(namespaces), cx));
+            }
+            PageView::Metrics(page) => {
+                page.update(cx, |page, cx| page.show_namespaces(namespaces, cx));
+            }
+            PageView::Integration(list) => {
+                let message = IntegrationMessage::Namespaces(namespaces);
+                list.update(cx, |list, cx| list.send(message, cx));
+            }
+            PageView::PortForwards(page) => {
+                let message = ForwardsMessage::Namespaces(namespaces);
+                page.update(cx, |page, cx| page.send(message, cx));
+            }
+            // These show the whole cluster.
+            PageView::Overview(_) | PageView::Dashboard(_) | PageView::Missing => {}
+        }
+    }
 }
 
 /// What draws a page.
@@ -82,7 +129,9 @@ pub struct Frame {
     status_bar: Entity<StatusBar>,
     overlays: Entity<Overlays>,
     updates: about::Update,
-    open: Option<Open>,
+    /// The pages on the left and on the right. Without a split there is only
+    /// the right one.
+    open: [Option<Open>; 2],
     /// What the next page shows first.
     arrive: Option<JumpTo>,
     /// Why Podscope did not restart.
@@ -162,7 +211,7 @@ impl Frame {
             status_bar,
             overlays,
             updates,
-            open: None,
+            open: [None, None],
             arrive: None,
             problem: None,
             _notices,
@@ -171,7 +220,13 @@ impl Frame {
 
     #[cfg(test)]
     pub fn table(&self, cx: &App) -> Option<crate::object_menu::Table> {
-        let PageView::Table(list) = &self.open.as_ref()?.view else {
+        self.table_on(true, cx)
+    }
+
+    #[cfg(test)]
+    pub fn table_on(&self, is_right: bool, cx: &App) -> Option<crate::object_menu::Table> {
+        let open = self.open[usize::from(is_right)].as_ref()?;
+        let PageView::Table(list) = &open.view else {
             return None;
         };
         Some(list.read(cx).table())
@@ -199,7 +254,7 @@ impl Frame {
         self.status_bar.read(cx).parts()
     }
 
-    /// Opens the page that is to be seen now.
+    /// Opens the pages that are to be seen now.
     fn main_changed(&mut self, main: Main, window: &mut Window, cx: &mut Context<Self>) {
         let model = main.read(cx).model();
         let context = model.tab().map(|tab| model.cluster_name(&tab.context));
@@ -209,64 +264,42 @@ impl Frame {
             theme::apply(theme, cx);
             cx.refresh_windows();
         }
-        let model = main.read(cx).model();
-        let shown = model.tab().and_then(|tab| {
-            let page = tab.open_page()?.clone();
-            Some((
-                tab.id,
-                tab.connection()?.clone(),
-                page,
-                tab.ns_filter.clone(),
-            ))
-        });
-        let Some((tab, conn, page, namespaces)) = shown else {
-            self.open = None;
-            cx.notify();
-            return;
-        };
-        let same = self
-            .open
-            .as_mut()
-            .filter(|open| open.tab == tab && open.conn == conn && open.page == page);
-        match same {
-            Some(open) => {
-                if open.namespaces != namespaces {
-                    open.namespaces = namespaces.clone();
-                    match &open.view {
-                        PageView::Table(list) => {
-                            list.update(cx, |list, cx| list.send(M::Namespaces(namespaces), cx));
-                        }
-                        PageView::Metrics(page) => {
-                            page.update(cx, |page, cx| page.show_namespaces(namespaces, cx));
-                        }
-                        PageView::Integration(list) => {
-                            let message = IntegrationMessage::Namespaces(namespaces);
-                            list.update(cx, |list, cx| list.send(message, cx));
-                        }
-                        PageView::PortForwards(page) => {
-                            let message = ForwardsMessage::Namespaces(namespaces);
-                            page.update(cx, |page, cx| page.send(message, cx));
-                        }
-                        // These show the whole cluster.
-                        PageView::Overview(_) | PageView::Dashboard(_) | PageView::Missing => {}
+        let tab = main.read(cx).model().tab();
+        let active = usize::from(tab.is_none_or(Tab::is_right_active));
+        let wanted = [false, true].map(|is_right| Wanted::new(tab?, is_right));
+        let kept = self.keep(&wanted);
+        for (side, (kept, wanted)) in kept.into_iter().zip(wanted).enumerate() {
+            let Some(wanted) = wanted else {
+                continue;
+            };
+            let open = match kept {
+                Some(mut open) => {
+                    open.show_namespaces(wanted.namespaces, cx);
+                    open
+                }
+                None => {
+                    self.problem = None;
+                    let Wanted {
+                        tab,
+                        conn,
+                        page,
+                        namespaces,
+                    } = wanted;
+                    let view = self.open_page(&conn, &page, &namespaces, window, cx);
+                    Open {
+                        tab,
+                        conn,
+                        page,
+                        namespaces,
+                        view,
                     }
                 }
-            }
-            None => {
-                self.problem = None;
-                let view = self.open_page(&conn, &page, &namespaces, window, cx);
-                self.open = Some(Open {
-                    tab,
-                    conn,
-                    page,
-                    namespaces,
-                    view,
-                });
-            }
+            };
+            self.open[side] = Some(open);
         }
         // Also when the page to show something on is open already.
         if let Some(to) = self.arrive.take() {
-            match self.open.as_ref().map(|open| &open.view) {
+            match self.open[active].as_ref().map(|open| &open.view) {
                 Some(PageView::Table(list)) => {
                     list.update(cx, |list, cx| list.send(M::Arrive(to), cx));
                 }
@@ -286,6 +319,18 @@ impl Frame {
             }
         }
         cx.notify();
+    }
+
+    /// Takes the pages that stay open out of the window, with their state. One
+    /// can have moved to the other side.
+    fn keep(&mut self, wanted: &[Option<Wanted>; 2]) -> [Option<Open>; 2] {
+        let mut last = std::mem::take(&mut self.open);
+        let mut take = |from: usize, side: usize| {
+            let wanted = wanted[side].as_ref()?;
+            last[from].take_if(|open| open.is(wanted))
+        };
+        let [left, right] = [take(0, 0), take(1, 1)];
+        [left.or_else(|| take(1, 0)), right.or_else(|| take(0, 1))]
     }
 
     fn open_page(
@@ -406,99 +451,10 @@ impl Frame {
         cx.notify();
     }
 
-    /// The menu of a tab, for the tabs around it.
-    fn close_menu<T: IntoElement + ParentElement + Styled + InteractiveElement + 'static>(
-        &self,
-        tab: T,
-        place: usize,
-        count: usize,
-        message: impl Fn(ViewCloseAction) -> W + Clone + 'static,
-    ) -> impl IntoElement {
-        let main = self.main.clone();
-        tab.context_menu(move |menu, _, _| {
-            let items = [
-                ("Close All Tabs", ViewCloseAction::All, true),
-                ("Close Other Tabs", ViewCloseAction::Others, count > 1),
-                ("Close Tabs to the Left", ViewCloseAction::Left, place > 0),
-                (
-                    "Close Tabs to the Right",
-                    ViewCloseAction::Right,
-                    place + 1 < count,
-                ),
-            ];
-            let items = items.into_iter().filter(|(_, _, is_there)| *is_there);
-            items.fold(menu, |menu, (label, action, _)| {
-                let (main, message) = (main.clone(), message.clone());
-                menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                    main.update(cx, |main, cx| main.send(message(action), cx));
-                }))
-            })
-        })
-    }
-
-    /// The tabs of the open pages.
-    fn page_tabs(&self, tab: &Tab, cx: &Context<Self>) -> impl IntoElement {
-        let p = colors(cx);
-        let open = tab.open_page();
-        let count = tab.view_tabs.len();
-        let tabs = tab.view_tabs.iter().enumerate().map(|(place, page)| {
-            let title = page.title();
-            let is_active = open == Some(page);
-            let (shown, closed, anchor) = (page.clone(), page.clone(), page.clone());
-            let strip = row()
-                .id(SharedString::from(format!("page-tab-{page:?}")))
-                .test_support()
-                .role(Role::Tab)
-                .aria_label(title.clone())
-                .aria_selected(is_active)
-                .tab_index(0)
-                .flex_none()
-                .h(px(28.0))
-                .min_w(px(80.0))
-                .max_w(px(220.0))
-                .gap(px(8.0))
-                .pl(px(8.0))
-                .pr(px(4.0))
-                .rounded_t(px(3.0))
-                .text_size(px(12.0))
-                .text_color(rgba(p.text_secondary))
-                .cursor_pointer()
-                .when(is_active, |this| {
-                    this.bg(rgba(p.bg_primary)).text_color(rgba(p.text_accent))
-                })
-                .hover(|style| style.bg(rgba(p.hover)).text_color(rgba(p.text_primary)))
-                .focus_visible(|style| style.shadow(focus_line(p)))
-                .on_click(sends(&self.main, move || {
-                    W::ShowViewTab(true, shown.clone())
-                }))
-                .child(div().flex_1().truncate().child(title))
-                .child(close_button(&self.main, "Close view tab", move || {
-                    W::CloseViewTab(true, closed.clone())
-                }));
-            let menu = move |action| W::CloseViewTabs(true, anchor.clone(), action);
-            self.close_menu(strip, place, count, menu)
-                .into_any_element()
-        });
-        let tabs: Vec<_> = tabs.collect();
-        row()
-            .id("page-tabs")
-            .role(Role::TabList)
-            .aria_label("Pages")
-            .flex_none()
-            .flex_wrap()
-            .gap(px(2.0))
-            .px(px(6.0))
-            .pt(px(3.0))
-            .bg(rgba(p.bg_tabs))
-            .border_b_1()
-            .border_color(rgba(p.border))
-            .children(tabs)
-    }
-
     /// What is there instead of a page while there is no connection.
     fn no_connection(&self, tab: Option<&Tab>, cx: &Context<Self>) -> AnyElement {
         let Some(tab) = tab else {
-            return note("No cluster open", "Choose one on the left.", cx).into_any_element();
+            return note(NO_CLUSTER.0, NO_CLUSTER.1, cx).into_any_element();
         };
         let ConnState::Failed(text) = &tab.conn else {
             return loading(connection_hint(&tab.conn), cx).into_any_element();
@@ -536,9 +492,10 @@ impl Frame {
         .into_any_element()
     }
 
-    fn content(&self, cx: &Context<Self>) -> AnyElement {
+    /// The page on one side.
+    fn content(&self, is_right: bool, cx: &Context<Self>) -> AnyElement {
         let tab = self.main.read(cx).model().tab();
-        match (&self.open, tab) {
+        match (&self.open[usize::from(is_right)], tab) {
             (Some(open), _) => match &open.view {
                 PageView::Table(list) => list.clone().into_any_element(),
                 PageView::Overview(page) => page.clone().into_any_element(),
@@ -549,9 +506,32 @@ impl Frame {
                 PageView::Missing => self.missing(&open.page, cx),
             },
             (None, Some(tab)) if tab.connection().is_some() => {
-                note("No page open", "Choose one on the left.", cx).into_any_element()
+                note(NO_PAGE.0, NO_PAGE.1, cx).into_any_element()
             }
             (None, tab) => self.no_connection(tab, cx),
+        }
+    }
+
+    /// The tabs and the page of one side.
+    fn side(&self, is_right: bool, cx: &Context<Self>) -> Stateful<Div> {
+        let tab = self.main.read(cx).model().tab();
+        let tab = tab.filter(|tab| tab.connection().is_some());
+        let tab = tab.filter(|tab| !tab.tabs_on(is_right).is_empty());
+        let tabs = tab.map(|tab| split::page_tabs(&self.main, tab, is_right, cx));
+        let tabs = tabs.map(IntoElement::into_any_element);
+        split::side(is_right, tabs, self.content(is_right, cx))
+    }
+
+    /// The pages, on one side or on both.
+    fn pages(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let tab = self.main.read(cx).model().tab();
+        let is_split = |tab: &&Tab| tab.split_page.is_some() && tab.connection().is_some();
+        match tab.filter(is_split).cloned() {
+            Some(tab) => {
+                let sides = [self.side(false, cx), self.side(true, cx)];
+                split::both(&self.main, &tab, sides, window, cx).into_any_element()
+            }
+            None => self.side(true, cx).size_full().into_any_element(),
         }
     }
 }
@@ -659,11 +639,9 @@ fn run(frame: &WeakEntity<Frame>, request: PanelRequest, cx: &mut App) -> Result
 }
 
 impl Render for Frame {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = colors(cx);
-        let tab = self.main.read(cx).model().tab();
-        let tabs = tab.filter(|tab| tab.connection().is_some() && !tab.view_tabs.is_empty());
-        let tabs = tabs.map(|tab| self.page_tabs(tab, cx).into_any_element());
+        let pages = self.pages(window, cx);
         column()
             .relative()
             .size_full()
@@ -681,8 +659,7 @@ impl Render for Frame {
                         column()
                             .flex_1()
                             .min_w_0()
-                            .children(tabs)
-                            .child(div().flex_1().min_h_0().child(self.content(cx)))
+                            .child(div().flex_1().min_h_0().child(pages))
                             .child(self.dock.clone()),
                     ),
             )
