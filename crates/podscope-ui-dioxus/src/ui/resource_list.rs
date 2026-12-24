@@ -21,6 +21,7 @@ use crate::ui::object_details::ObjectDetails;
 use crate::ui::object_menu::{
     panel_dialogs, row_menu, use_jumps, Jump, NamespacePicker, PanelHost,
 };
+use crate::ui::table_view::{row_class, use_table_view, Piece, TableView};
 use crate::ui::yaml_editor::YamlEditorModal;
 
 /// Marks a window with a single view. The dock and Ask AI are only in the main
@@ -360,10 +361,14 @@ fn rows_table(
     let headers = state.headers();
     let widths = headers.iter().map(|header| u32::from(header.width));
     let table_width = 34 + widths.sum::<u32>();
+    // Those with the tick boxes and the rest of the width, too.
+    let columns = headers.len() + 2;
     rsx! {
         table {
-            class: "res-table res-table-resizable",
+            class: "res-table res-table-resizable res-table-placed",
             style: "width: 100%; min-width: {table_width}px; table-layout: fixed;",
+            // Not all rows are there, so screen readers need their number.
+            aria_rowcount: state.len() as i64 + 1,
             colgroup {
                 col { style: "width: 34px;" }
                 for header in &headers {
@@ -372,7 +377,7 @@ fn rows_table(
                 col {}
             }
             thead {
-                tr {
+                tr { aria_rowindex: 1,
                     th { class: "select-col",
                         input {
                             r#type: "checkbox",
@@ -388,11 +393,7 @@ fn rows_table(
                     th { class: "table-fill-column" }
                 }
             }
-            tbody {
-                for row in state.shown_rows() {
-                    {table_row(state, table, row, menu, send)}
-                }
-            }
+            TableRows { table, columns, menu, send }
         }
     }
 }
@@ -446,10 +447,36 @@ fn column_header(
     }
 }
 
+/// The rows in view. Scrolling draws only these again and not the whole page.
+#[component]
+fn TableRows(
+    table: Part<ResourceTable>,
+    columns: usize,
+    menu: MenuState,
+    send: Callback<PanelMessage>,
+) -> Element {
+    let view = use_table_view();
+    let state = table.read();
+    let pieces = view.pieces(state.len(), &[]).into_iter();
+    let rows = pieces.flat_map(|piece| match piece {
+        Piece::Space(places) => vec![view.space(&places, columns)],
+        Piece::Rows(places) => {
+            let rows = places.filter_map(|place| Some((place, state.row(place)?)));
+            rows.map(|(place, row)| table_row(&state, table, place, row, view, menu, send))
+                .collect()
+        }
+    });
+    rsx! {
+        tbody { id: view.id(), onmounted: move |_| view.watch(), {rows} }
+    }
+}
+
 fn table_row(
     state: &ResourceTable,
     table: Part<ResourceTable>,
+    place: usize,
     row: &RowView,
+    view: TableView,
     menu: MenuState,
     send: Callback<PanelMessage>,
 ) -> Element {
@@ -460,8 +487,11 @@ fn table_row(
     let clicked = object.clone();
     rsx! {
         tr {
-            key: "{row.namespace}/{row.name}",
-            class: if state.is_selected(row) { "selected" } else { "" },
+            // By place: rows that change under a watch must not move the page or
+            // take the focus away.
+            key: "{place}",
+            class: row_class(place, state.is_selected(row)),
+            aria_rowindex: place as i64 + 2,
             onclick: move |_| send.call(PanelMessage::Open((*clicked).clone())),
             oncontextmenu: move |ev: MouseEvent| {
                 if has_menu {
@@ -477,6 +507,7 @@ fn table_row(
                     r#type: "checkbox",
                     checked: state.is_checked(row),
                     disabled: state.deleting,
+                    onfocus: move |_| view.focus(place),
                     onclick: move |ev: MouseEvent| ev.stop_propagation(),
                     onchange: move |ev: FormEvent| table.send(M::Check(key.clone(), ev.checked())),
                 }

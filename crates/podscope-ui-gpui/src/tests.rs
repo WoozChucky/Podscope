@@ -17,6 +17,7 @@ use podscope_core::update_view::Updates;
 use podscope_core::watch::RowDelta;
 use podscope_core::workspace::{ConnState, Tab};
 
+mod cost;
 mod metrics;
 
 use crate::frame::{Frame, Main};
@@ -159,7 +160,7 @@ fn a_page_that_is_missing_says_so(cx: &mut TestAppContext) {
     let (window, main) = open_all(cx);
     cx.update(|cx| {
         main.update(cx, |main, cx| {
-            main.send(WindowMessage::ShowPage(Page::CostMonitoring), cx);
+            main.send(WindowMessage::ShowPage(Page::HelmReleases), cx);
         });
     });
     cx.run_until_parked();

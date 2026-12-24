@@ -31,6 +31,7 @@ pub mod port_forwards;
 pub mod resizable_panel;
 pub mod resource_list;
 pub mod shell;
+pub mod table_view;
 pub mod text_box;
 pub mod update;
 pub mod yaml;

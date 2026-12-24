@@ -54,7 +54,7 @@ impl MenuItem {
 /// struct itself is `Copy` + `Send + Sync` and cheap to clone into closures.
 /// Methods take `&self` (signals are interior-mutable handles), so a cloned
 /// `MenuState` can be moved into any event handler.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct MenuState {
     open: Signal<bool>,
     x: Signal<f64>,

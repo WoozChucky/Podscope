@@ -1342,7 +1342,9 @@ table.res-table tbody tr {
     cursor: pointer;
 }
 
-table.res-table tbody tr:nth-child(even) {
+/* Tables that leave out rows mark the stripes themselves. */
+table.res-table:where(:not(.res-table-placed)) tbody tr:nth-child(even),
+table.res-table tbody tr.stripe {
     background: var(--stripe);
 }
 
@@ -1353,6 +1355,30 @@ table.res-table tbody tr:hover {
 table.res-table tbody tr.selected {
     background: var(--selected);
     color: var(--text-accent);
+}
+
+/* The place of rows that are left out. It has their stripes and lines, for when
+   the page is scrolled faster than rows are drawn. */
+table.res-table tbody tr.row-space {
+    background: none;
+    cursor: default;
+}
+
+table.res-table tbody tr.row-space td {
+    max-width: none;
+    padding: 0;
+    border: 0;
+    background: linear-gradient(
+        to bottom,
+        transparent calc(var(--row-height) - 1px),
+        var(--row-border) calc(var(--row-height) - 1px) var(--row-height),
+        var(--stripe) var(--row-height) calc(2 * var(--row-height) - 1px),
+        var(--row-border) calc(2 * var(--row-height) - 1px)
+    ) 0 0 / 100% calc(2 * var(--row-height));
+}
+
+table.res-table tbody tr.row-space.odd td {
+    background-position-y: calc(-1 * var(--row-height));
 }
 
 td .cell-status {

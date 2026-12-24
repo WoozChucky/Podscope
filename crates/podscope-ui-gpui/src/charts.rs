@@ -185,7 +185,9 @@ pub fn metric_label(label: &str, cx: &App) -> Div {
 /// Tells which moment of the charts the user reads.
 pub type OnSelect = Rc<dyn Fn(Option<i64>, &mut Window, &mut App)>;
 
-fn key_of(key: &str) -> Option<Key> {
+/// The key of the core that a key of GPUI stands for, among those that move
+/// through a chart.
+pub fn key_of(key: &str) -> Option<Key> {
     Some(match key {
         "left" => Key::ArrowLeft,
         "right" => Key::ArrowRight,
@@ -196,7 +198,7 @@ fn key_of(key: &str) -> Option<Key> {
     })
 }
 
-fn percent(value: f64) -> DefiniteLength {
+pub fn percent(value: f64) -> DefiniteLength {
     relative(value as f32 / 100.0)
 }
 
