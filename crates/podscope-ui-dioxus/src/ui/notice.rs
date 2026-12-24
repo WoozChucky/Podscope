@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use dioxus::prelude::*;
 use futures::StreamExt;
-use podscope_core::notice::subscribe;
+use podscope_core::notice::{is_running, subscribe, BUSY};
+use tokio::sync::Notify;
 
 #[derive(Clone, PartialEq)]
 struct Notice {
@@ -30,8 +31,38 @@ fn show(ok: bool, text: String) -> u64 {
 async fn show_for_a_while(ok: bool, text: String) {
     let id = show(ok, text);
     if ok {
-        tokio::time::sleep(SHOWN).await;
-        NOTICES.write().retain(|notice| notice.id != id);
+        hide_later(id).await;
+    }
+}
+
+async fn hide_later(id: u64) {
+    tokio::time::sleep(SHOWN).await;
+    NOTICES.write().retain(|notice| notice.id != id);
+}
+
+/// The main window was to close, but it may not.
+static KEPT_OPEN: Notify = Notify::const_new();
+
+/// Whether the main window may close. That ends Podscope, and with it a change
+/// to a cluster that is not done yet, so the window says why if not.
+pub fn may_close() -> bool {
+    let is_running = is_running();
+    if is_running {
+        KEPT_OPEN.notify_one();
+    }
+    !is_running
+}
+
+/// Tells in this window why it did not close.
+pub async fn tell_kept_open() {
+    loop {
+        KEPT_OPEN.notified().await;
+        // Said once, however often the user tries.
+        let is_told = NOTICES.peek().iter().any(|notice| notice.text == BUSY);
+        if !is_told {
+            let id = show(false, BUSY.into());
+            spawn(hide_later(id));
+        }
     }
 }
 

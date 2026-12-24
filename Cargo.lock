@@ -7884,6 +7884,7 @@ dependencies = [
  "keyboard-types",
  "kube",
  "podscope-ai",
+ "podscope-core",
  "podscope-integrations",
  "podscope-kube",
  "podscope-observability",
@@ -8109,6 +8110,7 @@ dependencies = [
  "tokio",
  "vte",
  "webbrowser",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

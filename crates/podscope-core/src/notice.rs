@@ -25,6 +25,9 @@ static WINDOWS: Mutex<Vec<UnboundedSender<Notice>>> = Mutex::new(Vec::new());
 /// How many changes to a cluster have not finished yet.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
 
+/// Why Podscope does not end while a cluster is being changed.
+pub const BUSY: &str = "A change to a cluster is still running. Try again when it is done.";
+
 /// Whether a change to a cluster would be cut off if Podscope ended now.
 pub fn is_running() -> bool {
     RUNNING.load(Ordering::Relaxed) > 0

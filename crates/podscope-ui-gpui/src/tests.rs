@@ -7,13 +7,14 @@ use gpui_kit::{
     VisualTestContext, Window, WindowHandle,
 };
 use podscope_core::extensions::builtin_registry;
+use podscope_core::interface::Interface;
 use podscope_core::k8s::ContextInfo;
 use podscope_core::main_window::{MainWindow, WindowMessage};
 use podscope_core::navigation::{nav_rows, nav_sections, NavAction};
 use podscope_core::page::Page;
 use podscope_core::resource_table::{ResourceTable, TableMessage as M};
 use podscope_core::test_support::{conn, row};
-use podscope_core::update_view::Updates;
+use podscope_core::update_view::{Interfaces, Updates};
 use podscope_core::watch::RowDelta;
 use podscope_core::workspace::{ConnState, Tab};
 
@@ -68,10 +69,17 @@ pub fn open_frame(
     tab.discovery_done = true;
     let mut model = MainWindow::default();
     (model.tabs, model.contexts) = (vec![tab], contexts);
+    model.can_choose_interface = true;
+    // This never looks for updates.
+    let mut updates = Updates::default();
+    updates.interfaces = Some(Interfaces {
+        running: Interface::Native,
+        chosen: Interface::Native,
+        error: None,
+    });
     let mut opened = None;
     let window = open_window(cx, size(px(1200.0), px(800.0)), |window, cx| {
-        // This never looks for updates.
-        let frame = cx.new(|cx| Frame::new(model, Updates::default(), window, cx));
+        let frame = cx.new(|cx| Frame::new(model, updates, window, cx));
         opened = Some(frame.clone());
         Root::new(frame, window, cx)
     });

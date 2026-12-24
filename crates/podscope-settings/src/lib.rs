@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 mod key_store;
 
@@ -105,6 +105,48 @@ pub enum Theme {
     #[default]
     Dark,
     Light,
+}
+
+/// What draws the window of Podscope.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Interface {
+    #[default]
+    Web,
+    Native,
+}
+
+impl Interface {
+    pub const ALL: [Self; 2] = [Self::Web, Self::Native];
+
+    /// Its name in the settings file and on the command line.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Web => "web",
+            Self::Native => "native",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        let mut all = Self::ALL.into_iter();
+        all.find(|interface| interface.name() == name)
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Web => Self::Native,
+            Self::Native => Self::Web,
+        }
+    }
+}
+
+/// Anything unknown is the default. An error would discard all settings.
+impl<'de> Deserialize<'de> for Interface {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let known = value.as_str().and_then(Self::from_name);
+        Ok(known.unwrap_or_default())
+    }
 }
 
 /// Cost source preference: "kubecost", "opencost", "estimated", "auto" (the
@@ -277,6 +319,7 @@ impl Default for UpdateSettings {
 #[serde(default)]
 struct Settings {
     updates: UpdateSettings,
+    interface: Interface,
     theme: Theme,
     cost: CostSettings,
     ai: AiSettings,
@@ -325,6 +368,11 @@ fn app_dir() -> Option<PathBuf> {
 /// apart from the user's own kubeconfig.
 pub fn kubeconfigs_dir() -> Option<PathBuf> {
     app_dir().map(|d| d.join("kubeconfigs"))
+}
+
+/// Where a front end leaves a note until it has drawn something.
+pub fn starts_dir() -> Option<PathBuf> {
+    app_dir().map(|d| d.join("starts"))
 }
 
 /// Read the whole settings file; missing file or corrupt JSON falls back to
@@ -408,6 +456,17 @@ pub fn load_panel_width(kind: PanelKind) -> u16 {
 pub fn save_panel_width(kind: PanelKind, width: u16) {
     let mut settings = load_settings();
     kind.set_width(&mut settings.panel_widths, width);
+    save_settings(&settings);
+}
+
+pub fn load_interface() -> Interface {
+    load_settings().interface
+}
+
+/// Counts from the next start on.
+pub fn save_interface(interface: Interface) {
+    let mut settings = load_settings();
+    settings.interface = interface;
     save_settings(&settings);
 }
 
@@ -729,6 +788,26 @@ mod tests {
         assert!(read(r#"{"theme":"dark"}"#).check_on_start);
         assert!(read(r#"{"updates":{"skipped_version":"0.2.0"}}"#).check_on_start);
         assert!(!read(r#"{"updates":{"check_on_start":false}}"#).check_on_start);
+    }
+
+    #[test]
+    fn the_interface_is_the_web_view_unless_the_native_one_is_named() {
+        let read = |json| serde_json::from_str::<Settings>(json).unwrap();
+        for json in [
+            r#"{"theme":"light"}"#,
+            r#"{"theme":"light","interface":"vulkan"}"#,
+            r#"{"theme":"light","interface":"Native"}"#,
+            r#"{"theme":"light","interface":null}"#,
+            r#"{"theme":"light","interface":{"name":"native"}}"#,
+        ] {
+            let settings = read(json);
+            assert_eq!(settings.interface, super::Interface::Web, "{json}");
+            assert_eq!(settings.theme, super::Theme::Light, "the rest is kept");
+        }
+        let settings = read(r#"{"interface":"native"}"#);
+        assert_eq!(settings.interface, super::Interface::Native);
+        let saved = serde_json::to_string(&settings).unwrap();
+        assert_eq!(read(&saved).interface, super::Interface::Native);
     }
 
     #[test]

@@ -5,6 +5,7 @@ use keyboard_types::{Code, Key, Modifiers};
 use crate::discovery::NavEntry;
 use crate::eso::EsoView;
 use crate::flux::FluxView;
+use crate::interface::{self, Interface};
 use crate::navigation::has_external_secrets;
 use crate::page::Page;
 use crate::settings::Theme;
@@ -26,6 +27,8 @@ pub enum ItemKind {
     ToggleSplit,
     AskAi,
     RunPromptInBackground,
+    /// Chooses what draws the window.
+    Interface(Interface),
     ReportProblem,
     SuggestFeature,
 }
@@ -83,6 +86,7 @@ pub fn item_key(kind: &ItemKind) -> String {
         ItemKind::ToggleSplit => "toggle-split-view".to_string(),
         ItemKind::AskAi => "open-ask-ai".to_string(),
         ItemKind::RunPromptInBackground => "run-prompt-in-background".to_string(),
+        ItemKind::Interface(interface) => format!("interface-{}", interface.name()),
         ItemKind::ReportProblem => "report-a-problem".to_string(),
         ItemKind::SuggestFeature => "suggest-a-feature".to_string(),
     }
@@ -268,8 +272,13 @@ const PAGES: &[(Page, &str, &str)] = &[
 
 /// Build the full (unfiltered) item list: every navigator page, then the
 /// discovery-driven kinds (CRDs included), then every known cluster context,
-/// then the theme toggle.
-pub fn all_items(contexts: &[String], discovery: &[NavEntry], theme: Theme) -> Vec<Item> {
+/// then the theme toggle. The interfaces are there if there is a choice.
+pub fn all_items(
+    contexts: &[String],
+    discovery: &[NavEntry],
+    theme: Theme,
+    can_choose_interface: bool,
+) -> Vec<Item> {
     let mut items: Vec<Item> = PAGES
         .iter()
         .map(|(p, icon, label)| Item {
@@ -324,6 +333,12 @@ pub fn all_items(contexts: &[String], discovery: &[NavEntry], theme: Theme) -> V
         label: "Ask AI: Run Prompt in Background".to_string(),
         icon: "↗",
     });
+    let interfaces = Interface::ALL.into_iter().map(|which| Item {
+        kind: ItemKind::Interface(which),
+        label: interface::full_label(which),
+        icon: "◧",
+    });
+    items.extend(interfaces.filter(|_| can_choose_interface));
     items.push(Item {
         kind: ItemKind::ReportProblem,
         label: "Report a problem".to_string(),
@@ -505,12 +520,28 @@ mod tests {
     // Saved shortcuts refer to items by this key.
     #[test]
     fn every_item_has_its_own_key() {
-        let items = all_items(&["dev".to_string()], &[], Theme::Dark);
+        let items = all_items(&["dev".to_string()], &[], Theme::Dark, true);
         let mut seen = HashSet::new();
         for item in &items {
             let key = item_key(&item.kind);
             assert!(seen.insert(key.clone()), "{key} is used twice");
         }
+    }
+
+    #[test]
+    fn the_interfaces_are_there_only_with_a_choice() {
+        let labels = |can_choose| {
+            let items = all_items(&[], &[], Theme::Dark, can_choose);
+            let labels = items.into_iter().map(|item| item.label);
+            labels
+                .filter(|label| label.starts_with("Interface"))
+                .collect::<Vec<_>>()
+        };
+        assert!(labels(false).is_empty());
+        assert_eq!(
+            labels(true),
+            ["Interface: web view", "Interface: native (Preview)"]
+        );
     }
 
     #[test]
@@ -547,7 +578,7 @@ mod tests {
 
     #[test]
     fn the_palette_filters_and_moves_its_selection_within_the_results() {
-        let items = all_items(&["dev".to_string()], &[], Theme::Dark);
+        let items = all_items(&["dev".to_string()], &[], Theme::Dark, false);
         let mut palette = Palette::default();
         let selected = |palette: &Palette| {
             let rows = palette.rows(&items, |_| false, |_| None);
@@ -570,7 +601,7 @@ mod tests {
 
     #[test]
     fn only_pages_can_be_pinned() {
-        let items = all_items(&["dev".to_string()], &[], Theme::Dark);
+        let items = all_items(&["dev".to_string()], &[], Theme::Dark, false);
         let rows = Palette::default().rows(&items, |_| true, |key| Some(key.to_string()));
         let row = |label: &str| rows.iter().find(|row| row.item.label == label).unwrap();
         let pods = row("Go to Pods");

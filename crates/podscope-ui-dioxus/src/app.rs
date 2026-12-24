@@ -4,16 +4,20 @@ use std::rc::Rc;
 
 use dioxus::prelude::*;
 use podscope_core::integration_table::Source;
+use podscope_core::interface::Start;
 use podscope_core::main_window::{Dialog, MainWindow, WindowMessage as M, WindowRequest};
 use podscope_core::navigation::{connection_hint, NO_CLUSTER, NO_PAGE};
+use podscope_core::restart::restart_into;
 use podscope_core::update_view::{UpdateMessage, UpdateRequest, Updates};
 
 use crate::eso::EsoView;
 use crate::flux::FluxView;
 use crate::k8s::ClusterConn;
 use crate::part::{use_part, Part};
+use crate::rescue;
 use crate::settings::{self, Theme};
 use crate::ui::ai_chat::{AiChatDrawer, BackgroundPromptModal};
+use crate::ui::close_guard;
 use crate::ui::cluster_manager::{
     ClusterSettingsDialog, IconColorDialog, PasteKubeconfigDialog, RemoveClusterDialog,
 };
@@ -27,7 +31,7 @@ use crate::ui::integration_list::IntegrationListPage;
 use crate::ui::links;
 use crate::ui::loading::LoadingIndicator;
 use crate::ui::metrics_page::MetricsPage;
-use crate::ui::notice::Notices;
+use crate::ui::notice::{self, Notices};
 use crate::ui::object_menu::{Jump, JumpSlot, NamespacePicker};
 use crate::ui::overview::OverviewPage;
 use crate::ui::palette::CommandPalette;
@@ -284,10 +288,8 @@ fn ViewTabStrip(
                             let anchor = menu_page.clone();
                             MenuItem::action(label, Callback::new(move |()| on_bulk_close.call((pane_right, anchor.clone(), action))))
                         };
-                        let mut items = vec![item("Close All Tabs", ViewCloseAction::All)];
-                        if count > 1 { items.push(item("Close Other Tabs", ViewCloseAction::Others)); }
-                        if index > 0 { items.push(item("Close Tabs to the Left", ViewCloseAction::Left)); }
-                        if index + 1 < count { items.push(item("Close Tabs to the Right", ViewCloseAction::Right)); }
+                        let entries = view_tab_menu(index, count).into_iter();
+                        let items = entries.map(|(label, action)| item(label, action)).collect();
                         ctx_menu_event(ev, menu, items);
                     };
                     rsx! {
@@ -295,7 +297,7 @@ fn ViewTabStrip(
                             key: "{key}",
                             class: if active { "main-view-tab active" } else { "main-view-tab" },
                             draggable: true,
-                            title: "{title} · Right-click for tab actions",
+                            title: view_tab_tip(&title),
                             onclick: move |_| on_select.call((pane_right, tab_page.clone())),
                             oncontextmenu,
                             ondragstart: {
@@ -322,7 +324,7 @@ fn ViewTabStrip(
                             span { class: "main-view-tab-title", "{tab_title}" }
                             button {
                                 class: "main-view-tab-close",
-                                title: "Close view tab",
+                                title: CLOSE_VIEW_TAB,
                                 onclick: move |ev: MouseEvent| {
                                     ev.stop_propagation();
                                     on_close.call((pane_right, close_page.clone()));
@@ -371,23 +373,21 @@ fn DetachedViewPane(
                             let anchor = menu_page.clone();
                             MenuItem::action(label, Callback::new(move |()| on_bulk_close.call((anchor.clone(), action))))
                         };
-                        let mut items = vec![item("Close All Tabs", ViewCloseAction::All)];
-                        if count > 1 { items.push(item("Close Other Tabs", ViewCloseAction::Others)); }
-                        if index > 0 { items.push(item("Close Tabs to the Left", ViewCloseAction::Left)); }
-                        if index + 1 < count { items.push(item("Close Tabs to the Right", ViewCloseAction::Right)); }
+                        let entries = view_tab_menu(index, count).into_iter();
+                        let items = entries.map(|(label, action)| item(label, action)).collect();
                         ctx_menu_event(ev, menu, items);
                     };
                     rsx! {
                         div {
                             key: "{tab_key}",
                             class: "{selected_class}",
-                            title: "{tab_title} · Right-click for tab actions",
+                            title: view_tab_tip(&tab_title),
                             onclick: move |_| on_select.call(tab_page.clone()),
                             oncontextmenu,
                             span { class: "main-view-tab-title", "{tab_title}" }
                             button {
                                 class: "main-view-tab-close",
-                                title: "Close view tab",
+                                title: CLOSE_VIEW_TAB,
                                 onclick: move |ev: MouseEvent| {
                                     ev.stop_propagation();
                                     on_close.call(close_page.clone());
@@ -480,16 +480,18 @@ fn PageWindow(apart: SeparateWindow) -> Element {
     rsx! {
         style { {STYLE} }
         div { class: "app-shell subwindow-shell", "data-theme": "{theme}",
-            CaptionBar { class: "subwindow-header",
+            CaptionBar {
+                class: "subwindow-header",
+                may_close: |()| true,
                 span { class: "tab-icon", style: "{icon_style}", "⬢" }
                 span { class: "subwindow-title", title: "{context}", "{name}" }
                 CaptionSpace {}
                 button {
                     class: "btn",
-                    title: "Move these tabs back to the main window",
+                    title: RESTORE_TIP,
                     onmousedown: move |ev: MouseEvent| ev.stop_propagation(),
                     onclick: restore,
-                    "Restore to Main Window"
+                    {RESTORE}
                 }
             }
             div { class: "content subwindow-content",
@@ -622,15 +624,15 @@ fn Splitter(
         div {
             class: "main-view-splitter",
             role: "separator",
-            aria_label: "Resize split panes",
+            aria_label: SPLITTER,
             aria_orientation: "vertical",
             tabindex: "0",
-            title: "Drag to resize panes; use the arrow keys to adjust",
+            title: SPLITTER_TIP,
             onmousedown: measure,
             onkeydown: move |ev: KeyboardEvent| {
                 let step = match ev.key() {
-                    Key::ArrowLeft => -0.05,
-                    Key::ArrowRight => 0.05,
+                    Key::ArrowLeft => -SPLITTER_STEP,
+                    Key::ArrowRight => SPLITTER_STEP,
                     _ => return,
                 };
                 ev.prevent_default();
@@ -774,6 +776,29 @@ fn ClusterDialog(window: Part<MainWindow>, dialog: Dialog) -> Element {
     }
 }
 
+/// Tells the core that something is to be seen. A web view that does not work
+/// never gets here.
+async fn tell_drawn() {
+    let drawn = document::eval(
+        "await new Promise(done => {
+            requestAnimationFrame(() => requestAnimationFrame(done));
+            // A minimized window draws nothing.
+            setTimeout(done, 2000);
+        });",
+    );
+    if drawn.await.is_ok() {
+        rescue::drawn();
+    }
+}
+
+/// Ends this Podscope and opens another one with `interface`.
+fn restart(updates: Part<Updates>, interface: settings::Interface, page: Option<Page>) {
+    match restart_into(interface, &page.unwrap_or(Page::Overview)) {
+        Ok(()) => std::process::exit(0),
+        Err(text) => updates.send(UpdateMessage::NotRestarted(text)),
+    }
+}
+
 #[component]
 pub fn App() -> Element {
     // The menu makes signals, so it cannot be made inside of a provider.
@@ -783,21 +808,46 @@ pub fn App() -> Element {
     let jumps = use_signal(|| None);
     use_context_provider(move || JumpSlot(jumps));
     let mut hotbar_dragged = use_signal(|| None::<Page>);
-    let first_window = || MainWindow::from_settings(consume_context::<crate::FirstPage>().0);
-    let window = use_part(first_window, |window, request| match request {
+    let start = use_hook(consume_context::<Start>);
+    let mut main_window = use_signal(|| None::<Part<MainWindow>>);
+    let updates = use_part(
+        || Updates::from_settings(&start),
+        move |updates, request| match request {
+            UpdateRequest::Install(installer) => {
+                if let Some(problem) = installer.run() {
+                    updates.send(UpdateMessage::Failed(problem));
+                }
+            }
+            UpdateRequest::Restart(interface) => {
+                let window = *main_window.peek();
+                let page = window.and_then(|window| window.read().page().cloned());
+                restart(updates, interface, page);
+            }
+            UpdateRequest::OpenUrl(url) => links::open(url),
+        },
+    );
+    let first_window = || MainWindow::from_settings(&start);
+    let window = use_part(first_window, move |window, request| match request {
         WindowRequest::OpenUrl(url) => links::open(url),
+        WindowRequest::ChooseInterface(interface) => {
+            updates.send(UpdateMessage::ChooseInterface(interface));
+            updates.send(UpdateMessage::About(true));
+        }
         WindowRequest::OpenWindow(apart) => open_page_window(window, *apart),
         WindowRequest::PickKubeconfigs => pick_kubeconfigs(window),
         // This front end has everything.
-        WindowRequest::NotYet(_) => {}
     });
-    let updates = use_part(Updates::from_settings, |updates, request| match request {
-        UpdateRequest::Install(installer) => {
-            if let Some(problem) = installer.run() {
-                updates.send(UpdateMessage::Failed(problem));
+    use_hook(|| main_window.set(Some(window)));
+    use_hook(|| close_guard::guard_this_window(notice::may_close));
+    use_future(notice::tell_kept_open);
+    let rescued = start.rescued.clone();
+    use_future(move || {
+        let rescued = rescued.clone();
+        async move {
+            if let Some(text) = rescued {
+                notice::problem(text);
             }
         }
-        UpdateRequest::OpenUrl(url) => links::open(url),
     });
     let pick_namespaces = use_callback(move |names| window.send(M::PickNamespaces(names)));
     use_context_provider(move || NamespacePicker(pick_namespaces));
@@ -844,6 +894,7 @@ pub fn App() -> Element {
         div {
             class: "app-shell",
             "data-theme": theme_name(main.theme),
+            onmounted: move |_| tell_drawn(),
             onkeydown: on_key,
             TopBar {
                 page: main.page().cloned(),

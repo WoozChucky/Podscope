@@ -5,14 +5,20 @@ use std::rc::Rc;
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::radio::Radio;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use podscope_core::interface::{self, Interface};
 use podscope_core::links;
-use podscope_core::update_view::{self, Offer, State, UpdateMessage as U, UpdateRequest, Updates};
+use podscope_core::page::Page;
+use podscope_core::update_view::{
+    self, Interfaces, Offer, State, UpdateMessage as U, UpdateRequest, Updates,
+};
 
 use crate::dialogs::{text, Modal};
+use crate::frame::Main;
 use crate::part::Part;
 use crate::theme::colors;
 use crate::widgets::{button, column, outcome, row};
@@ -20,11 +26,21 @@ use crate::widgets::{button, column, outcome, row};
 pub type Update = Entity<Part<Updates>>;
 
 /// Starts to look for updates, if the user wants that.
-pub fn updates(model: Updates, cx: &mut App) -> Update {
-    let on_request = |updates: &mut Part<Updates>, request, cx: &mut Context<_>| match request {
+pub fn updates(model: Updates, main: &Main, cx: &mut App) -> Update {
+    let main = main.downgrade();
+    let on_request = move |updates: &mut Part<Updates>, request, cx: &mut Context<_>| match request
+    {
         UpdateRequest::Install(installer) => {
             if let Some(problem) = installer.run() {
                 updates.send(U::Failed(problem), cx);
+            }
+        }
+        UpdateRequest::Restart(interface) => {
+            let main = main.upgrade();
+            let page = main.and_then(|main| main.read(cx).model().page().cloned());
+            match start(interface, &page.unwrap_or(Page::Overview)) {
+                Ok(()) => cx.quit(),
+                Err(text) => updates.send(U::NotRestarted(text), cx),
             }
         }
         UpdateRequest::OpenUrl(url) => cx.open_url(url),
@@ -167,6 +183,62 @@ pub fn card(updates: &Update, window: &mut Window, cx: &mut App) -> Option<AnyEl
     Some(card.into_any_element())
 }
 
+/// The interfaces to choose from, and the restart that this takes.
+fn interface_choice(updates: &Update, interfaces: Interfaces, cx: &App) -> impl IntoElement {
+    let p = colors(cx);
+    let choices = Interface::ALL.into_iter().map(|which| {
+        let radio = Radio::new(which.name())
+            .label(interface::label(which))
+            .accessibility_label(interface::full_label(which))
+            .small()
+            .checked(interfaces.chosen == which);
+        let updates = updates.clone();
+        let radio = radio.on_click(move |_, _, cx| {
+            let message = U::ChooseInterface(which);
+            updates.update(cx, |updates, cx| updates.send(message, cx));
+        });
+        let tag = div()
+            .px(px(6.0))
+            .border_1()
+            .border_color(rgba(p.border_faint))
+            .rounded(cx.theme().radius)
+            .text_size(px(11.0))
+            .text_color(rgba(p.notice))
+            .child(interface::PREVIEW);
+        row()
+            .gap(px(8.0))
+            .child(radio)
+            .children(interface::is_preview(which).then_some(tag))
+    });
+    let restart = interfaces.restart_text().map(|note| {
+        column()
+            .items_start()
+            .gap(px(10.0))
+            .child(text(note, cx))
+            .children(interfaces.error.clone().map(|error| {
+                outcome("restart-error", false, error, cx)
+                    .test_support()
+                    .w_full()
+            }))
+            .child(
+                button("restart", interface::RESTART)
+                    .primary()
+                    .on_click(sends(updates, || U::Restart)),
+            )
+    });
+    column()
+        .id("interface")
+        .role(Role::RadioGroup)
+        .aria_label(interface::TITLE)
+        .gap(px(8.0))
+        .mt(px(16.0))
+        .pt(px(14.0))
+        .border_t_1()
+        .border_color(rgba(p.border))
+        .children(choices)
+        .children(restart)
+}
+
 /// The About window, if it is open.
 pub fn dialog(updates: &Update, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     let model = updates.read(cx).model();
@@ -176,6 +248,7 @@ pub fn dialog(updates: &Update, window: &mut Window, cx: &mut App) -> Option<Any
     let (unsupported, can_check) = (model.unsupported, model.can_check());
     let is_checking = matches!(model.state, State::Checking);
     let (state, check_on_start) = (model.state.about_text(), model.check_on_start);
+    let interfaces = model.interfaces.clone();
     let body = match unsupported {
         Some(reason) => text(reason, cx),
         None => {
@@ -203,6 +276,7 @@ pub fn dialog(updates: &Update, window: &mut Window, cx: &mut App) -> Option<Any
                 .child(div().mt(px(12.0)).child(on_start))
         }
     };
+    let interfaces = interfaces.map(|interfaces| interface_choice(updates, interfaces, cx));
     let p = colors(cx);
     let links = links::ABOUT.into_iter().map(|(label, url)| {
         let link = button(label, label).link().p_0().tooltip(url);
@@ -243,5 +317,19 @@ pub fn dialog(updates: &Update, window: &mut Window, cx: &mut App) -> Option<Any
         }),
         focus: None,
     };
-    Some(modal.draw(column().child(body).child(links), buttons, window, cx))
+    let body = column().child(body).children(interfaces).child(links);
+    Some(modal.draw(body, buttons, window, cx))
+}
+
+/// Opens another Podscope with `interface` on this page. The caller then ends
+/// this one.
+#[cfg(not(test))]
+fn start(interface: Interface, page: &Page) -> Result<(), String> {
+    podscope_core::restart::restart_into(interface, page)
+}
+
+/// The program that would start again is the one with the tests.
+#[cfg(test)]
+fn start(interface: Interface, page: &Page) -> Result<(), String> {
+    panic!("a test asked for {} in {interface:?}", page.title());
 }

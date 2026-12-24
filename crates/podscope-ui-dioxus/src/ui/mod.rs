@@ -1,5 +1,6 @@
 pub mod ai_chat;
 pub mod capacity;
+pub mod close_guard;
 pub mod cluster_manager;
 pub mod context_menu;
 pub mod cost_page;

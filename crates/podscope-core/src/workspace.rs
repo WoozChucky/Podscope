@@ -91,6 +91,48 @@ pub enum ViewCloseAction {
     Right,
 }
 
+/// What a tab says when the mouse rests on it.
+pub fn view_tab_tip(title: &str) -> String {
+    format!("{title} · Right-click for tab actions")
+}
+
+pub const CLOSE_VIEW_TAB: &str = "Close view tab";
+
+/// The menu of the tab at `place` among `count` tabs.
+pub fn view_tab_menu(place: usize, count: usize) -> Vec<(&'static str, ViewCloseAction)> {
+    use ViewCloseAction::{All, Left, Others, Right};
+    let entries = [
+        ("Close All Tabs", All, true),
+        ("Close Other Tabs", Others, count > 1),
+        ("Close Tabs to the Left", Left, place > 0),
+        ("Close Tabs to the Right", Right, place + 1 < count),
+    ];
+    let entries = entries.into_iter().filter(|(_, _, is_there)| *is_there);
+    entries.map(|(label, action, _)| (label, action)).collect()
+}
+
+/// What the sides of a split view are called.
+pub fn side_name(is_right: bool) -> &'static str {
+    match is_right {
+        true => "Right side",
+        false => "Left side",
+    }
+}
+
+/// The bar between them.
+pub const SPLITTER: &str = "Resize split panes";
+pub const SPLITTER_TIP: &str = "Drag to resize panes; use the arrow keys to adjust";
+/// How far an arrow key moves it.
+pub const SPLITTER_STEP: f64 = 0.05;
+
+/// The button of a separate window that gives its tabs back.
+pub const RESTORE: &str = "Restore to Main Window";
+pub const RESTORE_TIP: &str = "Move these tabs back to the main window";
+
+pub fn window_problem(error: impl std::fmt::Display) -> String {
+    format!("The window did not open: {error}")
+}
+
 /// Apply a bulk action to the right-clicked tab's group. An empty group is
 /// allowed; navigating to a page opens a new tab in it.
 pub fn close_view_tabs(
@@ -248,12 +290,31 @@ impl Tab {
 
     /// The page to see in the active pane, if any is open.
     pub fn open_page(&self) -> Option<&Page> {
-        let page = self.active_page();
-        let tabs = match &self.split_tabs {
-            Some(tabs) if !self.split_active_right => tabs,
-            _ => &self.view_tabs,
+        self.page_on(self.is_right_active())
+    }
+
+    pub fn is_right_active(&self) -> bool {
+        self.split_page.is_none() || self.split_active_right
+    }
+
+    /// The tabs of one side. Without a split all of them are on the right.
+    pub fn tabs_on(&self, is_right: bool) -> &[Page] {
+        match is_right {
+            true => &self.view_tabs,
+            false => {
+                let tabs = self.split_tabs.as_deref();
+                tabs.unwrap_or(self.split_page.as_slice())
+            }
+        }
+    }
+
+    /// The page to see on one side, if any is open there.
+    pub fn page_on(&self, is_right: bool) -> Option<&Page> {
+        let page = match is_right {
+            true => &self.page,
+            false => self.split_page.as_ref()?,
         };
-        tabs.contains(page).then_some(page)
+        self.tabs_on(is_right).contains(page).then_some(page)
     }
 
     /// Ends the split when one of its sides has no tabs left.
@@ -648,6 +709,38 @@ mod tests {
             list, pages,
             "a stale menu target must not close unrelated tabs"
         );
+    }
+
+    #[test]
+    fn each_side_has_its_tabs_and_its_page() {
+        let mut tab = Tab::new("a".into());
+        tab.visit(Page::Pods);
+        assert!(tab.tabs_on(false).is_empty() && tab.page_on(false).is_none());
+        tab.toggle_split();
+        assert_eq!(tab.tabs_on(false), [Page::Overview]);
+        assert_eq!(tab.page_on(false), Some(&Page::Overview));
+        assert_eq!(tab.tabs_on(true), [Page::Pods]);
+        assert_eq!(tab.open_page(), Some(&Page::Pods));
+        tab.activate_view_page(false, Page::Overview);
+        assert_eq!(tab.open_page(), Some(&Page::Overview));
+        tab.close_view_page(true, &Page::Pods);
+        assert!(tab.is_right_active());
+        assert_eq!(tab.page_on(true), Some(&Page::Overview));
+        tab.close_view_page(true, &Page::Overview);
+        assert_eq!(tab.page_on(true), None);
+    }
+
+    #[test]
+    fn the_menu_of_a_tab_offers_what_there_is_to_close() {
+        use ViewCloseAction::{All, Left, Others, Right};
+        let actions = |place, count| {
+            let entries = view_tab_menu(place, count).into_iter();
+            entries.map(|(_, action)| action).collect::<Vec<_>>()
+        };
+        assert_eq!(actions(0, 1), [All]);
+        assert_eq!(actions(0, 3), [All, Others, Right]);
+        assert_eq!(actions(1, 3), [All, Others, Left, Right]);
+        assert_eq!(actions(2, 3), [All, Others, Left]);
     }
 
     #[test]
