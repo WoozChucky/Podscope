@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use kube::{Client, Config};
+use podscope_integrations::helm::Release;
 use serde_json::json;
 
 use crate::k8s::{ClusterConn, ContextInfo};
@@ -18,8 +19,10 @@ pub fn conn() -> ClusterConn {
     conn_to(&format!("http://{}", silent.local_addr().unwrap()))
 }
 
-/// A connection to a server that a test brings along.
+/// A connection to a server that a test brings along. From then on, the helm
+/// CLI is not used.
 pub fn conn_to(server: &str) -> ClusterConn {
+    podscope_integrations::helm_cli::pretend();
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let _runtime = crate::model::handle().enter();
@@ -47,5 +50,22 @@ pub fn row(namespace: &str, name: &str) -> RowView {
         cells: Vec::new(),
         object: json!({"metadata": {"namespace": namespace, "name": name}}),
         ts: 0,
+    }
+}
+
+/// A release at its first revision.
+pub fn release(namespace: &str, name: &str) -> Release {
+    Release {
+        namespace: namespace.into(),
+        storage_namespace: namespace.into(),
+        name: name.into(),
+        revision: 1,
+        status: "deployed".into(),
+        chart: "web".into(),
+        chart_version: "1.0.0".into(),
+        app_version: String::new(),
+        updated: String::new(),
+        description: String::new(),
+        manifest: String::new(),
     }
 }

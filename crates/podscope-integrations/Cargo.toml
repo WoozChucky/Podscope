@@ -6,6 +6,10 @@ description = "Podscope Helm, Flux, and External Secrets Operator integration se
 license = "MIT"
 publish = false
 
+[features]
+# Lets tests go without the helm CLI, see `helm_cli::pretend`.
+test-support = []
+
 [dependencies]
 podscope-kube = { path = "../podscope-kube" }
 anyhow = "1"

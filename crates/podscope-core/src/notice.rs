@@ -11,6 +11,14 @@ pub struct Notice {
     pub text: String,
 }
 
+/// What to tell about a result: `done` or the error.
+pub fn outcome<T>(result: &anyhow::Result<T>, done: impl FnOnce(&T) -> String) -> (bool, String) {
+    match result {
+        Ok(value) => (true, done(value)),
+        Err(e) => (false, format!("{e:#}")),
+    }
+}
+
 /// The windows that show notices.
 static WINDOWS: Mutex<Vec<UnboundedSender<Notice>>> = Mutex::new(Vec::new());
 

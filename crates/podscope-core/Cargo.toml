@@ -8,7 +8,7 @@ publish = false
 
 [features]
 # Lets the tests of the front ends use `test_support`.
-test-support = []
+test-support = ["podscope-integrations/test-support"]
 
 [dependencies]
 podscope-settings = { path = "../podscope-settings" }
@@ -53,4 +53,5 @@ regex = "1.13.2"
 cargo-packager-updater = { version = "0.2.3", default-features = false, features = ["rustls-tls"] }
 
 [dev-dependencies]
+podscope-integrations = { path = "../podscope-integrations", features = ["test-support"] }
 base64 = "0.23"

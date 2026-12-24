@@ -17,6 +17,8 @@ pub mod dock;
 pub mod eso_view;
 pub mod extensions;
 pub mod flux_view;
+pub mod helm_forms;
+pub mod helm_releases;
 pub mod helm_view;
 pub mod integration_table;
 pub mod k8s;

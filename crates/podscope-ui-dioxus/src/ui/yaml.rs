@@ -73,6 +73,8 @@ pub fn YamlEditor(
     #[props(default)] class: String,
     #[props(default)] placeholder: String,
     #[props(default)] disabled: bool,
+    /// Called after the user changed the text.
+    on_input: Option<EventHandler<String>>,
 ) -> Element {
     let value = text.read().clone();
     let is_colored = is_colored_in_editor(&value);
@@ -87,7 +89,7 @@ pub fn YamlEditor(
                         "{value}\n"
                     }
                 }
-                TextBox { text, label: "YAML", placeholder, disabled, spellcheck: false }
+                TextBox { text, label: "YAML", placeholder, disabled, spellcheck: false, on_input }
             }
         }
     }

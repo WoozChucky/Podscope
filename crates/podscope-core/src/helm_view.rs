@@ -9,8 +9,11 @@ use anyhow::Result;
 use kube::Client;
 use podscope_integrations::helm::{self, Release, ReleaseResource, ResourceHealth};
 use podscope_integrations::helm_cli::{self, ChartVersion, HistoryEntry, OpOptions};
+use podscope_kube::summary::Field;
 
+use crate::discovery::DiscoveryCache;
 use crate::k8s::ContextInfo;
+use crate::object_menu::{IconName, Jump};
 
 // ---------------------------------------------------------------------------
 // List of releases
@@ -21,6 +24,28 @@ use crate::k8s::ContextInfo;
 /// than for the resource lists.
 pub const RELEASES_REFRESH: Duration = Duration::from_secs(30);
 
+/// Stands for the page when it has nothing to list.
+pub const ICON: &str = "⎈";
+
+pub const COLUMNS: [&str; 7] = [
+    "Namespace",
+    "Name",
+    "Revision",
+    "Status",
+    "Chart",
+    "App Version",
+    "Updated",
+];
+
+/// The label of the button that opens the install form.
+pub const CREATE: &str = "+ Create";
+
+/// Which releases the list has.
+pub const VERSIONS_HINT: &str = "Releases of Helm 3 and later";
+
+/// Shown until the first list is there, which can take a while.
+pub const LOADING_RELEASES: &str = "Loading Helm releases…";
+
 /// Shown instead of the button to install when there is no helm CLI.
 pub const HELM_MISSING: &str = "helm CLI not found — write operations disabled";
 
@@ -28,11 +53,10 @@ pub const HELM_MISSING: &str = "helm CLI not found — write operations disabled
 pub const HELM_MISSING_HINT: &str = "Install Helm 3+ or place helm.exe next to the app to enable install, upgrade, rollback and uninstall";
 
 /// The releases in the chosen namespaces. None chosen means all.
-pub fn visible_releases(releases: &[Release], namespaces: &[String]) -> Vec<Release> {
+pub fn visible_releases<'a>(releases: &'a [Release], namespaces: &[String]) -> Vec<&'a Release> {
     releases
         .iter()
         .filter(|r| namespaces.is_empty() || namespaces.iter().any(|n| n == &r.namespace))
-        .cloned()
         .collect()
 }
 
@@ -57,6 +81,17 @@ pub fn install_namespace(namespaces: &[String]) -> String {
 /// Whether both are the same release, in whatever revision.
 pub fn same_release(a: &Release, b: &Release) -> bool {
     a.name == b.name && a.storage_namespace == b.storage_namespace
+}
+
+/// Tells releases apart.
+pub fn release_key(release: &Release) -> String {
+    format!("{}/{}", release.storage_namespace, release.name)
+}
+
+/// Tells the states of one release apart too, whose details are not the same.
+pub fn revision_key(release: &Release) -> String {
+    let (key, revision, status) = (release_key(release), release.revision, &release.status);
+    format!("{key}/{revision}/{status}")
 }
 
 /// The state of a release in a newer list. `None` if it is gone, for example
@@ -112,6 +147,16 @@ impl ReleaseCommand {
             Self::RollBack => "Roll back: return to an earlier revision",
             Self::Copy => "Copy",
             Self::Uninstall => "Uninstall: deletes everything in the release",
+        }
+    }
+
+    /// The icon of the button in the details.
+    pub fn icon(self) -> IconName {
+        match self {
+            Self::Upgrade => IconName::Upgrade,
+            Self::RollBack => IconName::RollBack,
+            Self::Copy => IconName::Copy,
+            Self::Uninstall => IconName::Delete,
         }
     }
 
@@ -200,6 +245,31 @@ impl ReleaseText {
 // Details of a release
 // ---------------------------------------------------------------------------
 
+/// What the details are of.
+pub const RELEASE_KIND: &str = "Helm Release";
+
+pub const CHECKING_RESOURCES: &str = "Checking the resources…";
+pub const NO_RESOURCES: &str = "This release has no resources.";
+pub const RESOURCE_COLUMNS: [&str; 3] = ["Name", "Kind", "State"];
+pub const LOADING_VALUES: &str = "Loading the values…";
+pub const LOADING_HISTORY: &str = "Loading the history…";
+pub const NO_HISTORY: &str = "This release has no history.";
+/// Comes after the title of the revision that a release is at.
+pub const IS_CURRENT: &str = " · current";
+
+/// Why nothing is known about the resources.
+pub fn resources_problem(error: &str) -> String {
+    format!("The resources could not be checked: {error}")
+}
+
+/// The heading above the resources.
+pub fn resources_title(resources: &[ReleaseResource]) -> String {
+    format!("Resources ({})", resources.len())
+}
+
+/// The label of the button that shows the values.
+pub const SHOW_VALUES: &str = "Show values";
+
 /// Shown in place of the values until the user asks for them.
 pub const VALUES_HIDDEN: &str = "The values are hidden because they can hold passwords.";
 
@@ -252,6 +322,40 @@ pub fn status_text(status: &str) -> String {
         None => "Unknown".to_string(),
     }
 }
+
+fn field(label: &str, value: String, exact: &str) -> Field {
+    Field {
+        label: label.to_string(),
+        value,
+        link: None,
+        exact: exact.to_string(),
+    }
+}
+
+/// What the summary says about a release.
+pub fn release_fields(release: &Release) -> Vec<Field> {
+    vec![
+        field("Chart", chart_text(release), ""),
+        field("App version", release.app_version.clone(), ""),
+        field("Revision", release.revision.to_string(), ""),
+        field("Updated", helm::when(&release.updated), &release.updated),
+    ]
+}
+
+/// What the history says about a revision.
+pub fn revision_fields(entry: &HistoryEntry) -> Vec<Field> {
+    let mut fields = vec![
+        field("Status", status_text(&entry.status), ""),
+        field("Chart", entry.chart.clone(), ""),
+    ];
+    if !entry.description.is_empty() {
+        fields.push(field("Description", entry.description.clone(), ""));
+    }
+    fields
+}
+
+/// The heading of [`cannot_change_reason`].
+pub const CANNOT_CHANGE: &str = "Helm cannot change this release";
 
 /// Why Helm cannot change a release whose records are in another namespace
 /// than its resources, see [`Release::can_change`].
@@ -315,6 +419,14 @@ pub fn is_elsewhere(resource: &ReleaseResource, release_namespace: &str) -> bool
     !resource.namespace.is_empty() && resource.namespace != release_namespace
 }
 
+/// To the details of a resource, if it has any and there is a page for it.
+pub fn resource_jump(resource: &ReleaseResource, discovery: &DiscoveryCache) -> Option<Jump> {
+    let (kind, namespace) = (&resource.kind, &resource.namespace);
+    let group = resource_group(resource);
+    let jump = Jump::to_object(group, kind, namespace, &resource.name, discovery);
+    jump.filter(|_| can_open(resource))
+}
+
 /// Whether the details of a resource can be opened. A missing one has none.
 pub fn can_open(resource: &ReleaseResource) -> bool {
     resource.health != ResourceHealth::Missing
@@ -351,6 +463,14 @@ pub async fn user_values(context: &ContextInfo, name: &str, namespace: &str) -> 
 // ---------------------------------------------------------------------------
 // Repositories and charts
 // ---------------------------------------------------------------------------
+
+pub const REPOSITORIES: &str = "Helm Repositories";
+pub const NO_REPOSITORIES: &str = "No repositories configured yet.";
+pub const ADD_REPOSITORY: &str = "Add repository";
+pub const REMOVE_REPOSITORY: &str = "Remove repository";
+pub const UPDATE_INDEXES: &str = "Update indexes";
+pub const REPOSITORY_NAME: &str = "Name";
+pub const REPOSITORY_URL_EXAMPLE: &str = "https://charts.example.com/stable";
 
 /// Name and URL of a repository to add, or what is wrong with them.
 pub fn check_new_repo(name: &str, url: &str) -> Result<(String, String), String> {
@@ -477,6 +597,29 @@ pub async fn chart_defaults(repo: &str, chart: &str, version: &str) -> Result<St
 // ---------------------------------------------------------------------------
 // Install and upgrade
 // ---------------------------------------------------------------------------
+
+/// Shown in the install form while there is no repository. The middle is a link
+/// that opens [`REPOSITORIES`].
+pub const ADD_FIRST_REPOSITORY: [&str; 3] = [
+    "No helm repositories are configured yet. ",
+    "Add a repository",
+    " to browse charts.",
+];
+pub const MANAGE_REPOSITORIES: &str = "Manage repositories…";
+
+// The fields of the forms to install and upgrade.
+pub const REPOSITORY: &str = "Repository";
+pub const CHART: &str = "Chart";
+pub const VERSION: &str = "Version";
+pub const RELEASE_NAME: &str = "Release name";
+pub const RELEASE_NAME_EXAMPLE: &str = "my-release";
+pub const NAMESPACE: &str = "Namespace";
+pub const VALUES: &str = "Values";
+pub const LOAD_CHART_VALUES: &str = "Load chart values";
+pub const PREVIEW_TITLE: &str = "Preview (dry run)";
+
+/// Shown in a list from which nothing is chosen.
+pub const SELECT: &str = "Select…";
 
 /// Label of the option to wait, in the forms to install, upgrade and roll back.
 pub const WAIT_LABEL: &str = "Wait for resources to be ready (up to 5 minutes)";
@@ -611,8 +754,19 @@ pub fn rollback_title(release: &str) -> String {
     format!("Helm Rollback: {release}")
 }
 
+/// Shown instead of a list of revisions if there are none.
+pub const NOTHING_TO_ROLL_BACK: &str = "The release has no history.";
+
+/// The label of the list of revisions.
+pub const REVISION: &str = "Revision";
+
 /// Shown while no revision is selected.
 pub const NO_PREVIOUS_REVISION: &str = "No earlier working revision. Choose one…";
+
+pub const UNINSTALL_TITLE: &str = "Uninstall release";
+
+/// Goes around the release, its namespace and the cluster.
+pub const UNINSTALL_QUESTION: [&str; 4] = ["Uninstall ", " from namespace ", " of cluster ", "?"];
 
 /// What to know before uninstalling a release.
 pub const UNINSTALL_WARNING: &str = "Helm deletes the resources this release created, along with its history, so it cannot be rolled back afterwards.";
@@ -670,22 +824,7 @@ pub fn uninstalled_text(release: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn release(namespace: &str, name: &str) -> Release {
-        Release {
-            namespace: namespace.into(),
-            storage_namespace: namespace.into(),
-            name: name.into(),
-            revision: 1,
-            status: "deployed".into(),
-            chart: "web".into(),
-            chart_version: "1.0.0".into(),
-            app_version: String::new(),
-            updated: String::new(),
-            description: String::new(),
-            manifest: String::new(),
-        }
-    }
+    use crate::test_support::release;
 
     fn resource(health: ResourceHealth) -> ReleaseResource {
         ReleaseResource {
@@ -737,7 +876,7 @@ mod tests {
         let names = |chosen: &[&str]| {
             let chosen: Vec<String> = chosen.iter().map(|n| n.to_string()).collect();
             let visible = visible_releases(&all, &chosen);
-            let names: Vec<String> = visible.into_iter().map(|r| r.name).collect();
+            let names: Vec<String> = visible.into_iter().map(|r| r.name.clone()).collect();
             let text = no_releases_text(&chosen);
             (names.join(" "), install_namespace(&chosen), text)
         };
