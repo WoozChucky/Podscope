@@ -19,7 +19,7 @@ use crate::ask_ai_dialogs::{area, line, Typed};
 use crate::cluster_manager::{caption, closes};
 use crate::dialogs::{cancel_button, error, text, Modal};
 use crate::frame::Main;
-use crate::widgets::{button, column, sends};
+use crate::widgets::{button, column, sends, Secondary};
 
 /// A list to choose from. `chosen` is what it shows.
 fn choice<T: Clone + 'static>(
@@ -147,12 +147,10 @@ pub fn draw(
         buttons.push(delete.on_click(tells(|| P::Delete)).into_any_element());
     }
     let save = button("save-command", SAVE)
-        .secondary()
-        .disabled(!form.can_save())
+        .secondary_if(form.can_save())
         .on_click(tells(|| P::Save { pin: false }));
     let save_and_pin = button("save-and-pin", SAVE_AND_PIN)
-        .secondary()
-        .disabled(!form.can_save())
+        .secondary_if(form.can_save())
         .on_click(tells(|| P::Save { pin: true }));
     let run = button("run-prompt", RUN)
         .primary()

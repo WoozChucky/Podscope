@@ -1,8 +1,7 @@
 //! The windows with pages that were taken out of the main one.
 
 use gpui_kit::base::TestSupportExt;
-use gpui_kit::component::button::ButtonVariants;
-use gpui_kit::component::{Disableable, TitleBar};
+use gpui_kit::component::TitleBar;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use podscope_core::main_window::{MainWindow, WindowMessage as W};
@@ -12,7 +11,7 @@ use podscope_core::workspace::{window_problem, SeparateWindow, Tab, RESTORE, RES
 use crate::frame::{Frame, Main};
 use crate::part::Part;
 use crate::theme::colors;
-use crate::widgets::{button, hint, row};
+use crate::widgets::{button, hint, row, Secondary};
 
 /// What the main window shows. It goes away when that is closed.
 pub type Owner = WeakEntity<Part<MainWindow>>;
@@ -69,10 +68,9 @@ pub fn header(main: &Main, owner: &Owner, cx: &App) -> impl IntoElement {
     });
     let (main, owner) = (main.clone(), owner.clone());
     let restore = button("restore", RESTORE)
-        .secondary()
-        .tooltip(RESTORE_TIP)
         // The main window can be closed before this one.
-        .disabled(owner.upgrade().is_none())
+        .secondary_if(owner.upgrade().is_some())
+        .tooltip(RESTORE_TIP)
         .on_click(move |_, window, cx| {
             let tab = main.read(cx).model().tab();
             let apart = tab.and_then(Tab::separate_window);

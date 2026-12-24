@@ -8,7 +8,7 @@ use gpui_kit::base::TestSupportExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::scroll::Scrollbar;
-use gpui_kit::component::{ActiveTheme, Disableable, ElementExt, Sizable};
+use gpui_kit::component::{ActiveTheme, ElementExt, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use podscope_core::cost_page::{
@@ -33,7 +33,7 @@ use crate::overview::{columns, section_title, SIDE};
 use crate::part::Part;
 use crate::theme::colors;
 use crate::widgets::{
-    button, column, focus_line, hint, loading, meta, row, selectable, title, toolbar,
+    button, column, focus_line, hint, loading, meta, row, selectable, title, toolbar, Secondary,
 };
 
 pub type Cost = Entity<Part<Model>>;
@@ -208,8 +208,7 @@ impl CostPage {
     fn retry(&self, model: &Model) -> Button {
         let searching = model.searching();
         button("retry", retry_text(searching))
-            .secondary()
-            .disabled(searching)
+            .secondary_if(!searching)
             .on_click(self.sends(|_| M::Retry))
     }
 
@@ -417,6 +416,7 @@ impl CostPage {
             .role(Role::Row)
             .w_full()
             .h(px(34.0))
+            .pr(px(SIDE))
             .bg(rgba(p.bg_primary))
             .border_b_1()
             .border_color(rgba(p.border))
@@ -673,6 +673,8 @@ fn table_row(place: usize, cost: &NamespaceCost, measured: bool, cx: &App) -> im
         .aria_label(label)
         .aria_row_index(place)
         .w_full()
+        // The scrollbar lies over the end of the row.
+        .pr(px(SIDE))
         .h(ROW_HEIGHT)
         .border_b_1()
         .border_color(rgba(p.row_border))

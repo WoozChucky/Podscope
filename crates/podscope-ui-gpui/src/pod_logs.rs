@@ -26,7 +26,7 @@ use podscope_core::theme::Palette;
 use crate::dock::follow_mouse;
 use crate::part::Part;
 use crate::theme::colors;
-use crate::widgets::{button, column, dot, row, selectable};
+use crate::widgets::{button, column, dot, row, selectable, Secondary};
 
 /// Where the keys for the lines work.
 pub const CONTEXT: &str = "Logs";
@@ -267,10 +267,9 @@ impl PodLogs {
         };
         let logs = self.logs.clone();
         button("download", label)
-            .secondary()
+            .secondary_if(model.can_download())
             .dropdown_caret(!model.is_downloading)
             .tooltip(model.download_hint())
-            .disabled(!model.can_download())
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                 let item = |label: &'static str, message: fn() -> M| {
                     let logs = logs.clone();

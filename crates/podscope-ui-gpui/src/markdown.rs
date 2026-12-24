@@ -185,16 +185,20 @@ fn list(id: ElementId, ordered: bool, items: Vec<ListItem>, p: &Palette) -> impl
     column().pl(px(6.0)).gap(px(2.0)).children(items)
 }
 
-/// The widths of the columns, by their longest text.
+/// The widths of the columns, by their longest text. The bold letters of the
+/// header are wider.
 fn widths(header: &[String], rows: &[Vec<String>]) -> Vec<f32> {
     let count = rows.iter().map(Vec::len).max().unwrap_or(0);
     let count = count.max(header.len());
-    let longest = |column: usize| {
-        let cells = rows.iter().map(Vec::as_slice).chain([header]);
-        let cells = cells.filter_map(|cells| cells.get(column));
-        cells.map(|text| text.chars().count()).max().unwrap_or(0)
+    let letters = |cells: &[String], column: usize| {
+        let text = cells.get(column).map(String::as_str).unwrap_or_default();
+        text.chars().count() as f32
     };
-    let width = |column| (longest(column) as f32 * 7.0 + 18.0).clamp(48.0, 280.0);
+    let width = |column| {
+        let rows = rows.iter().map(|cells| letters(cells, column) * 7.0);
+        let longest = rows.fold(letters(header, column) * 8.0, f32::max);
+        (longest + 18.0).clamp(48.0, 280.0)
+    };
     (0..count).map(width).collect()
 }
 
@@ -309,7 +313,7 @@ mod tests {
     fn columns_are_as_wide_as_their_texts() {
         let text = |s: &str| s.to_string();
         let rows = [vec![text("a"), "x".repeat(100)], vec![text("b")]];
-        assert_eq!(widths(&[text("Long name")], &rows), [81.0, 280.0]);
+        assert_eq!(widths(&[text("Long name")], &rows), [90.0, 280.0]);
         assert!(widths(&[], &[]).is_empty());
     }
 }

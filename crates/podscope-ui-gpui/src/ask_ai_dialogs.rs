@@ -22,7 +22,7 @@ use crate::cluster_manager::caption;
 use crate::dialogs::{cancel_button, text, Modal};
 use crate::markdown::copy_button;
 use crate::theme::colors;
-use crate::widgets::{button, column, row, selectable};
+use crate::widgets::{button, column, row, selectable, Secondary};
 
 /// Takes what was typed.
 pub type Typed = Rc<dyn Fn(String, &mut App)>;
@@ -320,8 +320,7 @@ fn launch(chat: &Chat, form: &SettingsForm, cx: &App) -> impl IntoElement {
         .map(|told| result("launched", told, cx));
     let open = (!asks).then(|| {
         button("open-cli", words::CLI_OPEN)
-            .secondary()
-            .disabled(!can_launch)
+            .secondary_if(can_launch)
             .on_click(tells(chat, || M::Settings(S::AskToLaunch)))
     });
     let confirm = asks.then(|| {
@@ -330,13 +329,12 @@ fn launch(chat: &Chat, form: &SettingsForm, cx: &App) -> impl IntoElement {
             .gap(px(8.0))
             .child(
                 button("do-not-launch", "Cancel")
-                    .secondary()
+                    .secondary_if(can_launch)
                     .on_click(tells(chat, || M::Settings(S::DoNotLaunch))),
             )
             .child(
                 button("launch-cli", words::CLI_CONFIRM)
                     .primary()
-                    .disabled(!can_launch)
                     .on_click(tells(chat, || M::Settings(S::Launch))),
             );
         column()
@@ -456,8 +454,7 @@ fn settings(chat: &Chat, window: &mut Window, cx: &mut App) -> AnyElement {
     let buttons = vec![
         cancel_button(&cancel),
         button("check-connection", check_label)
-            .secondary()
-            .disabled(is_checking)
+            .secondary_if(!is_checking)
             .on_click(tells(chat, || M::Settings(S::Check)))
             .into_any_element(),
         button("save-ai-settings", "Save")

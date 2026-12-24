@@ -24,7 +24,7 @@ use crate::dialogs::{self, FocusBefore, Modal};
 use crate::form_fields::{below, facts, field_label, plain, tick_box, DropDown, TextField};
 use crate::part::Part;
 use crate::theme::colors;
-use crate::widgets::{button, column, hint, row};
+use crate::widgets::{button, column, hint, row, Secondary};
 use crate::yaml;
 
 type Releases = Entity<Part<HelmReleases>>;
@@ -101,8 +101,7 @@ fn click(does: Click) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
 /// The dialog has to stay while helm runs, to show the outcome.
 fn cancel_button(cancel: &Click, disabled: bool) -> AnyElement {
     button("cancel", "Cancel")
-        .secondary()
-        .disabled(disabled)
+        .secondary_if(!disabled)
         .on_click(click(cancel.clone()))
         .into_any_element()
 }
@@ -358,8 +357,7 @@ impl ChartDialog {
             buttons.push(div().flex_1().into_any_element());
         }
         let preview = button("preview", form.preview_label())
-            .secondary()
-            .disabled(!form.can_preview())
+            .secondary_if(form.can_preview())
             .on_click(click(sends(&self.form, || C::Preview)));
         buttons.push(cancel_button(cancel, form.applying));
         buttons.push(preview.into_any_element());
@@ -483,8 +481,7 @@ impl Render for ReposDialog {
         let name = self.name.draw("new-name", text::REPOSITORY_NAME, busy);
         let url = self.url.draw("new-url", "URL", busy);
         let add = button("add-repository", "Add")
-            .secondary()
-            .disabled(busy)
+            .secondary_if(!busy)
             .on_click(click(sends(&self.repos, || ReposMessage::Add)));
         let new = row()
             .gap(px(8.0))
@@ -500,8 +497,7 @@ impl Render for ReposDialog {
         let update = sends(&self.repos, || ReposMessage::UpdateIndexes);
         let buttons = vec![
             button("update-indexes", text::UPDATE_INDEXES)
-                .secondary()
-                .disabled(busy)
+                .secondary_if(!busy)
                 .on_click(click(update))
                 .into_any_element(),
             div().flex_1().into_any_element(),

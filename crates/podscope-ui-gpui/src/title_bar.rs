@@ -184,23 +184,27 @@ impl Render for TopBar {
             .h(px(40.0))
             .bg(rgba(p.bg_main))
             .child(
-                row()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .gap(px(12.0))
-                    .child(self.search(cx))
-                    .child(hotbar::draw(&self.main, cx))
-                    .child(
-                        row()
-                            .id("cluster-tabs")
-                            .role(Role::TabList)
-                            .aria_label("Clusters")
-                            .min_w_0()
-                            .overflow_x_scroll()
-                            .gap(px(4.0))
-                            .children(tabs),
-                    ),
+                // Laid out apart from the bar, which is as wide as its content.
+                // Otherwise many tabs push the buttons out of the window.
+                div().relative().flex_1().h_full().child(
+                    row()
+                        .absolute()
+                        .inset_0()
+                        .overflow_hidden()
+                        .gap(px(12.0))
+                        .child(self.search(cx))
+                        .child(hotbar::draw(&self.main, cx))
+                        .child(
+                            row()
+                                .id("cluster-tabs")
+                                .role(Role::TabList)
+                                .aria_label("Clusters")
+                                .min_w_0()
+                                .overflow_x_scroll()
+                                .gap(px(4.0))
+                                .children(tabs),
+                        ),
+                ),
             )
             .child(
                 row()

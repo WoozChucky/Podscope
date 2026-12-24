@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::Root;
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{App, AppContext, Entity, TestAppContext, Window, WindowHandle};
+use gpui_kit::{
+    px, size, App, AppContext, Entity, TestAppContext, VisualTestContext, Window, WindowHandle,
+};
 use podscope_core::interface::Interface;
 use podscope_core::k8s::{ContextInfo, Contexts};
 use podscope_core::main_window::{Dialog, MainWindow, WindowMessage as W};
@@ -220,6 +222,27 @@ fn kubeconfigs_are_pasted_or_chosen(cx: &mut TestAppContext) {
         assert!(options.files && options.multiple && !options.directories);
         None
     });
+}
+
+#[gpui_kit::test]
+fn the_buttons_of_the_window_stay_in_the_smallest_window(cx: &mut TestAppContext) {
+    let all = Opened::new(cx);
+    let smallest = size(px(900.0), px(560.0));
+    VisualTestContext::from_window(all.window.into(), cx).simulate_resize(smallest);
+    for tabs in 1..5 {
+        let [tools, controls] = all.act(cx, |window, _| {
+            ["theme", "window-controls"].map(|id| window.find(id).bounds())
+        });
+        assert!(
+            controls.right() <= smallest.width,
+            "{tabs} tabs: {controls:?}"
+        );
+        assert!(tools.right() <= controls.left(), "{tabs} tabs: {tools:?}");
+        all.send(
+            cx,
+            W::OpenCluster(format!("a-cluster-with-a-long-name-{tabs}")),
+        );
+    }
 }
 
 #[gpui_kit::test]

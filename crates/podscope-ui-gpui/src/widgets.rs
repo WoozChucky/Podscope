@@ -1,10 +1,10 @@
 //! Small pieces that several parts of the window are drawn from.
 
 use gpui_kit::base::TestSupportExt;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{ActiveTheme, Icon, Sizable};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable};
 use gpui_kit::*;
 use podscope_core::main_window::WindowMessage;
 use podscope_core::theme::Palette;
@@ -23,6 +23,21 @@ pub fn column() -> Div {
 
 pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
     Button::new(id).small().label(label)
+}
+
+pub trait Secondary {
+    /// A secondary button that can be off. The library would draw one that is
+    /// off with a dimmed text on the full colour, which nobody can read.
+    fn secondary_if(self, is_enabled: bool) -> Self;
+}
+
+impl Secondary for Button {
+    fn secondary_if(self, is_enabled: bool) -> Self {
+        match is_enabled {
+            true => self.secondary(),
+            false => self.disabled(true),
+        }
+    }
 }
 
 /// The colour that a class of the style sheet stands for, of a dot or a text.

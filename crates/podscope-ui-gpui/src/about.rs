@@ -7,7 +7,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::{ActiveTheme, Disableable, Sizable};
+use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use podscope_core::interface::{self, Interface};
@@ -21,7 +21,7 @@ use crate::dialogs::{text, Modal};
 use crate::frame::Main;
 use crate::part::Part;
 use crate::theme::colors;
-use crate::widgets::{button, column, outcome, row};
+use crate::widgets::{button, column, outcome, row, Secondary};
 
 pub type Update = Entity<Part<Updates>>;
 
@@ -293,8 +293,7 @@ pub fn dialog(updates: &Update, window: &mut Window, cx: &mut App) -> Option<Any
         .children(links);
     let mut buttons = Vec::new();
     if can_check {
-        let check = button("check-now", update_view::CHECK_NOW).secondary();
-        let check = check.disabled(is_checking);
+        let check = button("check-now", update_view::CHECK_NOW).secondary_if(!is_checking);
         buttons.push(
             check
                 .on_click(sends(updates, || U::Check))
