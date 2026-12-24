@@ -1,161 +1,87 @@
 //! The details of one Helm release, in a panel at the side of the table.
 
-use std::sync::Arc;
-
 use dioxus::prelude::*;
 
+use podscope_core::helm_releases::{HelmMessage as M, HelmReleases, ReleaseDetails, Revision};
 use podscope_core::helm_view::{self, HelmTab, ReleaseCommand, ReleaseText};
 use podscope_core::k8s::ClusterConn;
+use podscope_integrations::helm::{self, Release, ReleaseResource};
+use podscope_kube::summary::Field;
 
-use crate::helm::{self, Release, ReleaseResource};
-use crate::helm_cli::{self, HistoryEntry};
+use crate::part::{use_part, Part};
 use crate::ui::context_menu::{use_menu_ctx, MenuItem};
-use crate::ui::icons::IconName;
 use crate::ui::loading::LoadingIndicator;
 use crate::ui::object_details::tool_buttons;
-use crate::ui::object_menu::{self, Jump, Tool, ToolIcon, ToolRun};
+use crate::ui::object_menu::{Tool, ToolIcon, ToolRun};
 use crate::ui::yaml::YamlView;
 
-/// What can be done with a release from its row and from its details.
-#[derive(Clone, Copy, PartialEq)]
-pub struct HelmTargets {
-    pub upgrade: Signal<Option<Release>>,
-    pub rollback: Signal<Option<Release>>,
-    pub uninstall: Signal<Option<Release>>,
-    pub error: Signal<Option<String>>,
+/// One entry for each text of a release that can be copied.
+pub fn copy_items(release: &Release, page: Part<HelmReleases>) -> Vec<MenuItem> {
+    let copy = |what: ReleaseText| {
+        let release = release.clone();
+        let copy = move |()| page.send(M::Copy(release.clone(), what));
+        MenuItem::action(what.label(), Callback::new(copy))
+    };
+    ReleaseText::ALL.map(copy).into()
 }
 
-impl HelmTargets {
-    /// Opens a dialog for the release.
-    pub fn open(mut dialog: Signal<Option<Release>>, release: &Release) -> Callback {
-        let release = release.clone();
-        Callback::new(move |()| dialog.set(Some(release.clone())))
-    }
-
-    pub fn copy_items(self, release: &Release) -> Vec<MenuItem> {
-        let mut error = self.error;
-        let copy = |what: ReleaseText| {
-            let text = what.of(release);
-            let copy = move |()| {
-                if let Err(e) = object_menu::copy(text.clone(), false) {
-                    error.set(Some(e));
-                }
-            };
-            MenuItem::action(what.label(), Callback::new(copy))
-        };
-        ReleaseText::ALL.map(copy).into()
-    }
-
-    fn tools(self, release: &Release) -> Vec<Option<Tool>> {
-        let open = |dialog| ToolRun::Now(Self::open(dialog, release));
-        let tool = |command: ReleaseCommand| {
-            let (icon, run) = match command {
-                ReleaseCommand::Upgrade => (IconName::Upgrade, open(self.upgrade)),
-                ReleaseCommand::RollBack => (IconName::RollBack, open(self.rollback)),
-                ReleaseCommand::Copy => (IconName::Copy, ToolRun::Menu(self.copy_items(release))),
-                ReleaseCommand::Uninstall => (IconName::Delete, open(self.uninstall)),
-            };
-            Tool {
-                icon: ToolIcon::Named(icon),
-                label: command.tool_label().to_string(),
-                tip: command.tool_tip().to_string(),
-                danger: command.is_danger(),
-                run,
+/// The buttons in the header.
+fn tools(release: &Release, page: Part<HelmReleases>) -> Vec<Option<Tool>> {
+    let tool = |command: ReleaseCommand| {
+        let run = match command {
+            ReleaseCommand::Copy => ToolRun::Menu(copy_items(release, page)),
+            ReleaseCommand::Upgrade | ReleaseCommand::RollBack | ReleaseCommand::Uninstall => {
+                let release = release.clone();
+                let run = move |()| page.send(M::Run(release.clone(), command));
+                ToolRun::Now(Callback::new(run))
             }
         };
-        let tools = helm_view::release_tools(helm_view::can_change(release));
-        tools.into_iter().map(|command| command.map(tool)).collect()
-    }
+        Tool {
+            icon: ToolIcon::Named(command.icon()),
+            label: command.tool_label().to_string(),
+            tip: command.tool_tip().to_string(),
+            danger: command.is_danger(),
+            run,
+        }
+    };
+    let tools = helm_view::release_tools(helm_view::can_change(release));
+    tools.into_iter().map(|command| command.map(tool)).collect()
 }
 
 /// Keyed by the release and its revision, so that an upgrade loads it anew.
 #[component]
-pub fn HelmDetails(
-    conn: ClusterConn,
-    release: Release,
-    tab: Signal<HelmTab>,
-    targets: HelmTargets,
-    on_jump: EventHandler<Jump>,
-    on_close: EventHandler<()>,
-) -> Element {
+pub fn HelmDetails(conn: ClusterConn, release: Release, page: Part<HelmReleases>) -> Element {
     let menu = use_menu_ctx();
-    let mut tab = tab;
-    let shared = use_hook(|| Arc::new((conn.clone(), release.clone())));
-
-    // Each on its own, so that a slow one does not hold up the others.
-    let resources = {
-        let shared = shared.clone();
-        use_resource(move || {
-            let shared = shared.clone();
-            async move {
-                helm_view::release_resources(&shared.0.client, &shared.1)
-                    .await
-                    .map_err(|e| format!("{e:#}"))
-            }
-        })
+    let details = {
+        let release = release.clone();
+        use_part(|| ReleaseDetails::new(conn, release), |_, ()| {})
     };
-    let values = {
-        let shared = shared.clone();
-        use_resource(move || {
-            let shared = shared.clone();
-            async move {
-                let (context, release) = (&shared.0.context, &shared.1);
-                helm_view::user_values(context, &release.name, &release.storage_namespace)
-                    .await
-                    .map_err(|e| format!("{e:#}"))
-            }
-        })
-    };
-    let history = {
-        let shared = shared.clone();
-        use_resource(move || {
-            let shared = shared.clone();
-            async move {
-                let (context, release) = (&shared.0.context, &shared.1);
-                helm_cli::history(context, &release.name, &release.storage_namespace)
-                    .await
-                    .map_err(|e| format!("{e:#}"))
-            }
-        })
-    };
-    let notes = use_resource(move || {
-        let shared = shared.clone();
-        async move {
-            let (context, release) = (&shared.0.context, &shared.1);
-            helm_cli::release_notes(context, &release.name, &release.storage_namespace)
-                .await
-                .unwrap_or_default()
-        }
-    });
-
-    let notes_text = notes.read().clone().unwrap_or_default();
-    let notes_text = helm_view::notes_text(&notes_text);
-    let tabs = helm_view::release_tabs(helm_cli::available(), notes_text);
-    let shown = helm_view::shown_tab(&tabs, tab());
+    let state = details.read();
+    let (tabs, shown) = state.tabs(page.read().tab);
 
     rsx! {
-        div { class: "drawer-backdrop", onclick: move |_| on_close.call(()) }
+        div { class: "drawer-backdrop", onclick: move |_| page.send(M::CloseDetails) }
         crate::ui::resizable_panel::ResizablePanel { kind: crate::settings::PanelKind::Details, class: "drawer".to_string(),
             div { class: "drawer-header",
                 div { class: "drawer-title",
-                    div { class: "drawer-kind", "Helm Release" }
+                    div { class: "drawer-kind", {helm_view::RELEASE_KIND} }
                     div { class: "drawer-name", "{release.name}" }
                     div { class: "drawer-ns dim", "{release.namespace}" }
                 }
                 button {
                     class: "drawer-close",
                     title: "Close",
-                    onclick: move |_| on_close.call(()),
+                    onclick: move |_| page.send(M::CloseDetails),
                     "✕"
                 }
-                {tool_buttons(targets.tools(&release), menu)}
+                {tool_buttons(tools(&release, page), menu)}
             }
             div { class: "drawer-tabs",
                 for (this, label) in tabs {
                     button {
                         key: "{label}",
                         class: if this == shown { "drawer-tab active" } else { "drawer-tab" },
-                        onclick: move |_| tab.set(this),
+                        onclick: move |_| page.send(M::SelectTab(this)),
                         "{label}"
                     }
                 }
@@ -163,34 +89,27 @@ pub fn HelmDetails(
             div { class: "drawer-body",
                 match shown {
                     HelmTab::Summary => rsx! {
-                        Summary { release: release.clone() }
-                        match &*resources.read() {
-                            None => rsx! { LoadingIndicator { message: "Checking the resources…" } },
+                        {summary(&release)}
+                        match &state.resources {
+                            None => rsx! { LoadingIndicator { message: helm_view::CHECKING_RESOURCES } },
                             Some(Err(e)) => rsx! {
-                                div { class: "drawer-tab-error", "The resources could not be checked: {e}" }
+                                div { class: "drawer-tab-error", {helm_view::resources_problem(e)} }
                             },
-                            Some(Ok(all)) => rsx! {
-                                Resources {
-                                    conn: conn.clone(),
-                                    namespace: release.namespace.clone(),
-                                    resources: all.clone(),
-                                    on_jump,
-                                }
-                            },
+                            Some(Ok(all)) => rsx! { {resources(&state, all, page)} },
                         }
                     },
-                    HelmTab::Values => match &*values.read() {
-                        None => rsx! { LoadingIndicator { message: "Loading the values…" } },
+                    HelmTab::Values => match &state.values {
+                        None => rsx! { LoadingIndicator { message: helm_view::LOADING_VALUES } },
                         Some(Err(e)) => rsx! { div { class: "drawer-tab-error", "{e}" } },
-                        Some(Ok(text)) => rsx! { Values { text: text.clone() } },
+                        Some(Ok(text)) => rsx! { {values(text, page)} },
                     },
-                    HelmTab::History => match &*history.read() {
-                        None => rsx! { LoadingIndicator { message: "Loading the history…" } },
+                    HelmTab::History => match state.revisions() {
+                        None => rsx! { LoadingIndicator { message: helm_view::LOADING_HISTORY } },
                         Some(Err(e)) => rsx! { div { class: "drawer-tab-error", "{e}" } },
-                        Some(Ok(entries)) => rsx! { History { entries: entries.clone() } },
+                        Some(Ok(revisions)) => rsx! { {history(&revisions)} },
                     },
                     HelmTab::Notes => rsx! {
-                        pre { class: "helm-notes mono", "{notes_text}" }
+                        pre { class: "helm-notes mono", {state.notes()} }
                     },
                 }
             }
@@ -198,17 +117,30 @@ pub fn HelmDetails(
     }
 }
 
-#[component]
-fn Summary(release: Release) -> Element {
+fn fields(fields: Vec<Field>) -> Element {
+    rsx! {
+        dl { class: "sum-fields",
+            for Field { label, value, exact, .. } in fields {
+                dt { "{label}" }
+                dd {
+                    if exact.is_empty() {
+                        "{value}"
+                    } else {
+                        span { title: "{exact}", "{value}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn summary(release: &Release) -> Element {
     let tone = helm::status_dot(&release.status);
-    let chart = helm_view::chart_text(&release);
-    let status = helm_view::status_text(&release.status);
-    let updated = helm::when(&release.updated);
     rsx! {
         div { class: "sum-state {tone}",
             span { class: "status-dot {tone}" }
             div {
-                div { class: "sum-state-text", "{status}" }
+                div { class: "sum-state-text", {helm_view::status_text(&release.status)} }
                 if !release.description.is_empty() {
                     div { class: "sum-state-reason", "{release.description}" }
                 }
@@ -218,97 +150,94 @@ fn Summary(release: Release) -> Element {
             div { class: "sum-state warning",
                 span { class: "status-dot warning" }
                 div {
-                    div { class: "sum-state-text", "Helm cannot change this release" }
+                    div { class: "sum-state-text", {helm_view::CANNOT_CHANGE} }
                     div { class: "sum-state-reason",
-                        "{helm_view::cannot_change_reason(&release)}"
+                        "{helm_view::cannot_change_reason(release)}"
                     }
                 }
             }
         }
         div { class: "drawer-section",
             div { class: "drawer-section-title", "Release" }
-            dl { class: "sum-fields",
-                dt { "Chart" }
-                dd { "{chart}" }
-                dt { "App version" }
-                dd { "{release.app_version}" }
-                dt { "Revision" }
-                dd { "{release.revision}" }
-                dt { "Updated" }
-                dd { span { title: "{release.updated}", "{updated}" } }
-            }
+            {fields(helm_view::release_fields(release))}
         }
     }
 }
 
-#[component]
-fn Resources(
-    conn: ClusterConn,
-    /// Of the release. Resources elsewhere say where they are.
-    namespace: String,
-    resources: Vec<ReleaseResource>,
-    on_jump: EventHandler<Jump>,
+fn resources(
+    details: &ReleaseDetails,
+    resources: &[ReleaseResource],
+    page: Part<HelmReleases>,
 ) -> Element {
-    let (tone, badge) = helm_view::health_badge(&resources);
+    let (tone, badge) = helm_view::health_badge(resources);
     rsx! {
         div { class: "drawer-section",
             div { class: "helm-resources-head",
-                div { class: "drawer-section-title", "Resources ({resources.len()})" }
+                div { class: "drawer-section-title", {helm_view::resources_title(resources)} }
                 if !resources.is_empty() {
                     span { class: "sum-badge {tone}", "{badge}" }
                 }
             }
             if resources.is_empty() {
-                div { class: "dim", "This release has no resources." }
+                div { class: "dim", {helm_view::NO_RESOURCES} }
             } else {
                 div { class: "sum-table-wrap",
                     table { class: "sum-table",
                         thead {
                             tr {
-                                th { "Name" }
-                                th { "Kind" }
-                                th { "State" }
+                                for column in helm_view::RESOURCE_COLUMNS {
+                                    th { {column} }
+                                }
                             }
                         }
                         tbody {
                             for resource in resources {
-                                {
-                                    let can_open = helm_view::can_open(&resource);
-                                    let elsewhere = helm_view::is_elsewhere(&resource, &namespace);
-                                    let group = helm_view::resource_group(&resource).to_string();
-                                    let ReleaseResource { api_version, kind, namespace: own, name, health: state } = resource;
-                                    let jump = Jump::to_object(&group, &kind, &own, &name, &conn.discovery)
-                                        .filter(|_| can_open);
-                                    let (tone, text, _) = helm_view::health(&state);
-                                    rsx! {
-                                        tr { key: "{api_version}/{kind}/{own}/{name}",
-                                            td {
-                                                match jump {
-                                                    Some(jump) => rsx! {
-                                                        button {
-                                                            class: "sum-link",
-                                                            title: "Open {kind} {name}",
-                                                            onclick: move |_| on_jump.call(jump.clone()),
-                                                            "{name}"
-                                                        }
-                                                    },
-                                                    None => rsx! { "{name}" },
-                                                }
-                                                if elsewhere { div { class: "dim", "in {own}" } }
-                                            }
-                                            td { "{kind}" }
-                                            td {
-                                                div { class: "cell-status",
-                                                    span { class: "status-dot {tone}" }
-                                                    span { "{text}" }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                                {resource_row(details, resource, page)}
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+fn resource_row(
+    details: &ReleaseDetails,
+    resource: &ReleaseResource,
+    page: Part<HelmReleases>,
+) -> Element {
+    let jump = helm_view::resource_jump(resource, &details.conn().discovery);
+    let is_elsewhere = helm_view::is_elsewhere(resource, &details.release.namespace);
+    let (tone, text, _) = helm_view::health(&resource.health);
+    let ReleaseResource {
+        api_version,
+        kind,
+        namespace,
+        name,
+        ..
+    } = resource;
+    rsx! {
+        tr { key: "{api_version}/{kind}/{namespace}/{name}",
+            td {
+                match jump {
+                    Some(jump) => rsx! {
+                        button {
+                            class: "sum-link",
+                            title: helm_view::open_resource(resource),
+                            onclick: move |_| page.send(M::Jump(jump.clone())),
+                            "{name}"
+                        }
+                    },
+                    None => rsx! { "{name}" },
+                }
+                if is_elsewhere { div { class: "dim", {helm_view::elsewhere_text(resource)} } }
+            }
+            td { "{kind}" }
+            td {
+                div { class: "cell-status",
+                    span { class: "status-dot {tone}" }
+                    span { "{text}" }
                 }
             }
         }
@@ -317,48 +246,44 @@ fn Resources(
 
 /// The values that the user gave. They can hold passwords, so they are shown
 /// only when asked for.
-#[component]
-fn Values(text: String) -> Element {
-    let mut show = use_signal(|| false);
+fn values(text: &str, page: Part<HelmReleases>) -> Element {
     rsx! {
         if text.trim().is_empty() {
             div { class: "drawer-tab-empty", "{helm_view::NO_VALUES}" }
-        } else if show() {
+        } else if page.read().values_shown {
             div { class: "drawer-section", YamlView { text: text.trim_end().to_string() } }
         } else {
             div { class: "drawer-tab-empty",
                 p { "{helm_view::VALUES_HIDDEN}" }
-                button { class: "btn", onclick: move |_| show.set(true), "Show values" }
+                button {
+                    class: "btn",
+                    onclick: move |_| page.send(M::ShowValues),
+                    {helm_view::SHOW_VALUES}
+                }
             }
         }
     }
 }
 
-#[component]
-fn History(entries: Vec<HistoryEntry>) -> Element {
-    let current = helm_view::current_revision(&entries);
+fn history(revisions: &[Revision]) -> Element {
     rsx! {
-        if entries.is_empty() {
-            div { class: "drawer-tab-empty", "This release has no history." }
+        if revisions.is_empty() {
+            div { class: "drawer-tab-empty", {helm_view::NO_HISTORY} }
         }
-        for entry in entries.into_iter().rev() {
-            div { key: "{entry.revision}", class: "sum-card",
-                div { class: "sum-card-head helm-revision",
-                    span { class: "status-dot {helm::status_dot(&entry.status)}" }
-                    span { class: "sum-card-title",
-                        "Revision {entry.revision}"
-                        if Some(entry.revision) == current { span { class: "dim", " · current" } }
-                    }
-                    span { class: "dim", title: "{entry.updated}", "{helm::when(&entry.updated)}" }
-                }
-                dl { class: "sum-fields",
-                    dt { "Status" }
-                    dd { "{helm_view::status_text(&entry.status)}" }
-                    dt { "Chart" }
-                    dd { "{entry.chart}" }
-                    if !entry.description.is_empty() {
-                        dt { "Description" }
-                        dd { "{entry.description}" }
+        for revision in revisions {
+            {
+                let entry = &revision.entry;
+                rsx! {
+                    div { key: "{entry.revision}", class: "sum-card",
+                        div { class: "sum-card-head helm-revision",
+                            span { class: "status-dot {helm::status_dot(&entry.status)}" }
+                            span { class: "sum-card-title",
+                                {revision.title()}
+                                if revision.current { span { class: "dim", {helm_view::IS_CURRENT} } }
+                            }
+                            span { class: "dim", title: "{entry.updated}", {helm::when(&entry.updated)} }
+                        }
+                        {fields(helm_view::revision_fields(entry))}
                     }
                 }
             }

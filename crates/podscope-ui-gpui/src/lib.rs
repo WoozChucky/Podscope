@@ -19,7 +19,13 @@ mod dialogs;
 mod dock;
 #[cfg(test)]
 mod dock_tests;
+mod form_fields;
 mod frame;
+mod helm_details;
+mod helm_forms;
+mod helm_releases;
+#[cfg(test)]
+mod helm_tests;
 mod hotbar;
 mod integration_list;
 mod keys;
@@ -40,6 +46,7 @@ mod pod_logs;
 mod pod_terminal;
 mod port_forwards;
 mod resource_list;
+mod side_panel;
 mod sidebar;
 mod status_bar;
 mod table;

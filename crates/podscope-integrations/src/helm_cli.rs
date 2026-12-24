@@ -80,6 +80,31 @@ pub fn helm_path() -> Option<&'static PathBuf> {
     .as_ref()
 }
 
+/// Stands for the helm of whoever runs the tests.
+#[cfg(feature = "test-support")]
+const PRETENDED: &str = "helm-of-the-tests";
+
+/// Makes this program use a helm that refuses every change and never answers a
+/// question, so that no test runs the real one. Call it before anything else
+/// here.
+#[cfg(feature = "test-support")]
+pub fn pretend() {
+    let helm = HELM.get_or_init(|| Some(PRETENDED.into()));
+    assert_eq!(helm.as_deref(), Some(PRETENDED.as_ref()));
+}
+
+/// What the helm of [`pretend`] does.
+#[cfg(feature = "test-support")]
+async fn pretended_answer(args: &[&str]) -> Result<String> {
+    match args {
+        ["repo", "list", ..] => std::future::pending().await,
+        [change @ ("install" | "upgrade" | "rollback" | "uninstall" | "repo"), ..] => {
+            bail!("helm {change} is not for tests")
+        }
+        _ => std::future::pending().await,
+    }
+}
+
 /// True when the helm CLI can be located (write operations need it).
 pub fn available() -> bool {
     helm_path().is_some()
@@ -101,6 +126,10 @@ fn chooses_cluster(variable: &std::ffi::OsStr) -> bool {
 async fn run_with(args: &[&str], kubeconfig: Option<OsString>) -> Result<String> {
     let exe = helm_path()
         .context("helm CLI not found — install Helm 3+ or place helm.exe next to the app")?;
+    #[cfg(feature = "test-support")]
+    if exe.as_os_str() == PRETENDED {
+        return pretended_answer(args).await;
+    }
     let mut command = tokio::process::Command::new(exe);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW

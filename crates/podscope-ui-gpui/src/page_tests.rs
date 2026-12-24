@@ -44,7 +44,7 @@ use crate::tests::{init, open_all, open_window, titles};
 type Requests = Rc<RefCell<Vec<PanelRequest>>>;
 type Integration = Entity<Part<IntegrationTable>>;
 
-fn show<V: Render>(
+pub fn show<V: Render>(
     cx: &mut TestAppContext,
     make: impl FnOnce(&mut Window, &mut Context<V>) -> V,
 ) -> WindowHandle<Root> {
@@ -55,7 +55,7 @@ fn show<V: Render>(
 }
 
 /// Does something in a frame that is up to date, and what follows from it.
-fn act<R>(
+pub fn act<R>(
     window: WindowHandle<Root>,
     cx: &mut TestAppContext,
     does: impl FnOnce(&mut Window, &mut App) -> R,
@@ -68,18 +68,18 @@ fn act<R>(
     result.unwrap()
 }
 
-fn click(window: WindowHandle<Root>, cx: &mut TestAppContext, id: &str) {
+pub fn click(window: WindowHandle<Root>, cx: &mut TestAppContext, id: &str) {
     act(window, cx, |window, cx| window.click(id.to_string(), cx));
 }
 
-fn is_there(window: WindowHandle<Root>, cx: &mut TestAppContext, id: &str) -> bool {
+pub fn is_there(window: WindowHandle<Root>, cx: &mut TestAppContext, id: &str) -> bool {
     act(window, cx, |window, _| {
         window.try_find(id.to_string()).is_some()
     })
 }
 
 /// Chooses a command in the menu of a row.
-fn choose(window: WindowHandle<Root>, cx: &mut TestAppContext, row: &str, label: &str) {
+pub fn choose(window: WindowHandle<Root>, cx: &mut TestAppContext, row: &str, label: &str) {
     act(window, cx, |window, cx| {
         window.right_click(row.to_string(), cx)
     });

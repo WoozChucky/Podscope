@@ -10,6 +10,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use podscope_core::clipboard::copy;
 use podscope_core::clusters::PICK_FILES;
+use podscope_core::helm_releases::HelmMessage;
 use podscope_core::integration_table::{IntegrationMessage, IntegrationTable, Source};
 use podscope_core::k8s::ClusterConn;
 use podscope_core::main_window::{MainWindow, WindowMessage as W, WindowRequest};
@@ -30,9 +31,9 @@ use crate::ask_ai::AskPanel;
 use crate::cost_page::CostPage;
 use crate::dashboards::{self, DashboardPage};
 use crate::dock::DockPanel;
+use crate::helm_releases::{self, HelmPage};
 use crate::integration_list::IntegrationList;
 use crate::metrics_page::MetricsPage;
-use crate::missing::USE_WEB;
 use crate::overlays::Overlays;
 use crate::overview::{Leave, OverviewPage};
 use crate::part::Part;
@@ -72,8 +73,7 @@ enum PageView {
     Integration(Entity<IntegrationList>),
     Dashboard(Entity<DashboardPage>),
     PortForwards(Entity<ForwardsPage>),
-    /// Only the web interface has it so far.
-    Missing,
+    Helm(Entity<HelmPage>),
 }
 
 pub struct Frame {
@@ -88,8 +88,6 @@ pub struct Frame {
     open: Option<Open>,
     /// What the next page shows first.
     arrive: Option<JumpTo>,
-    /// Why Podscope did not restart.
-    problem: Option<String>,
     _main: Subscription,
     _notices: Task<()>,
 }
@@ -158,7 +156,6 @@ impl Frame {
             overlays,
             open: None,
             arrive: None,
-            problem: None,
             _notices,
         }
     }
@@ -250,16 +247,16 @@ impl Frame {
                             let message = ForwardsMessage::Namespaces(namespaces);
                             page.update(cx, |page, cx| page.send(message, cx));
                         }
+                        PageView::Helm(page) => {
+                            let message = HelmMessage::Namespaces(namespaces);
+                            page.update(cx, |page, cx| page.send(message, cx));
+                        }
                         // These show the whole cluster.
-                        PageView::Overview(_)
-                        | PageView::Cost(_)
-                        | PageView::Dashboard(_)
-                        | PageView::Missing => {}
+                        PageView::Overview(_) | PageView::Cost(_) | PageView::Dashboard(_) => {}
                     }
                 }
             }
             None => {
-                self.problem = None;
                 let view = self.open_page(&conn, &page, &namespaces, window, cx);
                 self.open = Some(Open {
                     tab,
@@ -287,7 +284,7 @@ impl Frame {
                     | PageView::Cost(_)
                     | PageView::Dashboard(_)
                     | PageView::PortForwards(_)
-                    | PageView::Missing,
+                    | PageView::Helm(_),
                 )
                 | None => {}
             }
@@ -342,8 +339,21 @@ impl Frame {
             | Page::Generic(_) => {
                 PageView::Table(self.open_table(conn, page.clone(), namespaces, window, cx))
             }
-            Page::HelmReleases => PageView::Missing,
+            Page::HelmReleases => self.open_helm(conn, namespaces, window, cx),
         }
+    }
+
+    fn open_helm(
+        &self,
+        conn: ClusterConn,
+        namespaces: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PageView {
+        let frame = cx.weak_entity();
+        let jump = move |jump, cx: &mut App| later(&frame, cx, |frame, cx| frame.jump(jump, cx));
+        let releases = helm_releases::open(conn, namespaces, jump, cx);
+        PageView::Helm(cx.new(|cx| HelmPage::new(releases, window, cx)))
     }
 
     fn open_dashboard(&self, model: dashboards::Model, cx: &mut Context<Self>) -> PageView {
@@ -403,15 +413,6 @@ impl Frame {
 
     fn send(&self, message: W, cx: &mut Context<Self>) {
         self.main.update(cx, |main, cx| main.send(message, cx));
-    }
-
-    /// Closes Podscope and opens it with the web interface on this page.
-    fn use_web(&mut self, page: Page, cx: &mut Context<Self>) {
-        match missing::start_web(&page) {
-            Ok(()) => cx.quit(),
-            Err(text) => self.problem = Some(text),
-        }
-        cx.notify();
     }
 
     /// The menu of a tab, for the tabs around it.
@@ -523,27 +524,6 @@ impl Frame {
             .into_any_element()
     }
 
-    /// A page that only the web interface has.
-    fn missing(&self, page: &Page, cx: &Context<Self>) -> AnyElement {
-        let page = page.clone();
-        note(
-            page.title(),
-            "This page is not in the native interface yet.",
-            cx,
-        )
-        .child(
-            button("use-web", USE_WEB)
-                .secondary()
-                .on_click(cx.listener(move |this, _, _, cx| this.use_web(page.clone(), cx))),
-        )
-        .children(
-            self.problem
-                .clone()
-                .map(|text| outcome("restart", false, text, cx)),
-        )
-        .into_any_element()
-    }
-
     fn content(&self, cx: &Context<Self>) -> AnyElement {
         let tab = self.main.read(cx).model().tab();
         match (&self.open, tab) {
@@ -555,7 +535,7 @@ impl Frame {
                 PageView::Integration(list) => list.clone().into_any_element(),
                 PageView::Dashboard(page) => page.clone().into_any_element(),
                 PageView::PortForwards(page) => page.clone().into_any_element(),
-                PageView::Missing => self.missing(&open.page, cx),
+                PageView::Helm(page) => page.clone().into_any_element(),
             },
             (None, Some(tab)) if tab.connection().is_some() => {
                 note("No page open", "Choose one on the left.", cx).into_any_element()

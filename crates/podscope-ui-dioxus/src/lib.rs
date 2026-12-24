@@ -3,7 +3,7 @@
 use podscope_ai as ai;
 use podscope_core::page::Page;
 use podscope_core::{actions, extensions, k8s, rows};
-use podscope_integrations::{eso, flux, helm, helm_cli};
+use podscope_integrations::{eso, flux};
 use podscope_kube::discovery;
 use podscope_kube::portforward;
 use podscope_observability::cost;

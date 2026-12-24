@@ -155,23 +155,6 @@ fn every_page_opens(cx: &mut TestAppContext) {
     }
 }
 
-#[gpui_kit::test]
-fn a_page_that_is_missing_says_so(cx: &mut TestAppContext) {
-    let (window, main) = open_all(cx);
-    cx.update(|cx| {
-        main.update(cx, |main, cx| {
-            main.send(WindowMessage::ShowPage(Page::HelmReleases), cx);
-        });
-    });
-    cx.run_until_parked();
-    cx.update_window(window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find("use-web").is_some());
-        assert!(window.try_find("filter").is_none());
-    })
-    .unwrap();
-}
-
 /// The table of Pods with some rows, in a window.
 fn open(cx: &mut TestAppContext) -> (WindowHandle<Root>, Table) {
     init(cx);
