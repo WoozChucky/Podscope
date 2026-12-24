@@ -156,6 +156,19 @@ impl Modal {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
+        self.draw_in_layer((0, true), body, buttons, window, cx)
+    }
+
+    /// Like [`Modal::draw`], when a dialog opens another one above it. `layer`
+    /// is the number of dialogs below this one, and whether it is the last.
+    pub fn draw_in_layer(
+        self,
+        layer: (usize, bool),
+        body: impl IntoElement,
+        buttons: Vec<AnyElement>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
         let first = self.focus;
         let focus = window.use_keyed_state(self.id, cx, |window, cx| {
             let own = cx.focus_handle();
@@ -195,6 +208,7 @@ impl Modal {
                     .children(buttons),
             );
         Dialog::new(cx)
+            .layer(layer.0, layer.1)
             .focus_handle(focus)
             .accessibility_label(self.title)
             // Enter is for the fields and buttons.

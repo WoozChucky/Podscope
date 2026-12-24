@@ -31,6 +31,7 @@ mod pod_logs;
 mod pod_terminal;
 mod port_forwards;
 mod resource_list;
+mod side_panel;
 mod sidebar;
 mod status_bar;
 mod table;

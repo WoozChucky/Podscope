@@ -164,64 +164,82 @@ impl Target {
 
     /// The buttons for the object.
     pub fn tool_bar(&self, cx: &App) -> impl IntoElement {
-        let p = colors(cx);
         let buttons = tool_buttons(self.entries(cx), &self.kind).into_iter();
-        let buttons = buttons.map(|button| match button {
-            Some(button) => self.tool(button, cx),
-            None => {
-                let line = div().w(px(1.0)).h(px(16.0)).mx(px(5.0));
-                line.bg(rgba(p.border)).into_any_element()
-            }
-        });
-        row()
-            .id("tools")
-            .role(Role::Toolbar)
-            .aria_label("Actions")
-            .flex_wrap()
-            .gap(px(2.0))
-            .ml(px(-5.0))
-            .children(buttons)
+        tool_row(buttons.map(|button| Some(self.tool(button?, cx))), cx)
     }
 
     fn tool(&self, tool: ToolButton, cx: &App) -> AnyElement {
-        let p = colors(cx);
-        let color = match tool.icon {
-            ToolIcon::Assistant => p.accent,
-            ToolIcon::Named(_) => p.text_secondary,
-        };
-        let (hover, hover_text) = match tool.danger {
-            true => (p.bg_err_tint, p.error_text),
-            false => (p.hover, p.text_accent),
-        };
-        let look = ButtonCustomVariant::new(cx)
-            .foreground(rgba(color).into())
-            .hover(rgba(hover).into())
-            .hover_foreground(rgba(hover_text).into())
-            .active(rgba(hover).into());
-        let button = Button::new(SharedString::from(format!("tool-{}", tool.label)))
-            .custom(look)
-            .size(px(28.0))
-            .p_0()
-            .accessibility_label(tool.label)
-            .tooltip(tool.tip)
-            .child(icon(tool.icon.strokes()));
+        let button = tool_button(tool.icon, tool.label, tool.tip, tool.danger, cx);
         let target = self.clone();
         match tool.action {
             ToolAction::Run(command) => button
                 .on_click(move |_, _, cx| target.run(command.clone(), cx))
                 .into_any_element(),
             ToolAction::Choose(items) => button
-                // The corner that says that this opens a menu.
-                .child(
-                    div()
-                        .absolute()
-                        .right(px(4.0))
-                        .bottom(px(4.0))
-                        .size(px(3.0))
-                        .bg(cx.theme().muted_foreground),
-                )
+                .child(more_mark(cx))
                 .dropdown_menu(move |menu, _, _| target.items(menu, &items))
                 .into_any_element(),
         }
     }
+}
+
+/// The buttons in the header of details, with `None` for a gap.
+pub fn tool_row(buttons: impl IntoIterator<Item = Option<AnyElement>>, cx: &App) -> Stateful<Div> {
+    let p = colors(cx);
+    let buttons = buttons.into_iter().map(|button| {
+        button.unwrap_or_else(|| {
+            let line = div().w(px(1.0)).h(px(16.0)).mx(px(5.0));
+            line.bg(rgba(p.border)).into_any_element()
+        })
+    });
+    row()
+        .id("tools")
+        .role(Role::Toolbar)
+        .aria_label("Actions")
+        .flex_wrap()
+        .gap(px(2.0))
+        .ml(px(-5.0))
+        .children(buttons)
+}
+
+/// A button for [`tool_row`], which still has to do something.
+pub fn tool_button(
+    symbol: ToolIcon,
+    label: impl Into<SharedString>,
+    tip: impl Into<SharedString>,
+    danger: bool,
+    cx: &App,
+) -> Button {
+    let p = colors(cx);
+    let label = label.into();
+    let color = match symbol {
+        ToolIcon::Assistant => p.accent,
+        ToolIcon::Named(_) => p.text_secondary,
+    };
+    let (hover, hover_text) = match danger {
+        true => (p.bg_err_tint, p.error_text),
+        false => (p.hover, p.text_accent),
+    };
+    let look = ButtonCustomVariant::new(cx)
+        .foreground(rgba(color).into())
+        .hover(rgba(hover).into())
+        .hover_foreground(rgba(hover_text).into())
+        .active(rgba(hover).into());
+    Button::new(SharedString::from(format!("tool-{label}")))
+        .custom(look)
+        .size(px(28.0))
+        .p_0()
+        .accessibility_label(label)
+        .tooltip(tip)
+        .child(icon(symbol.strokes()))
+}
+
+/// The corner of a tool that says that it opens a menu.
+pub fn more_mark(cx: &App) -> impl IntoElement {
+    div()
+        .absolute()
+        .right(px(4.0))
+        .bottom(px(4.0))
+        .size(px(3.0))
+        .bg(cx.theme().muted_foreground)
 }

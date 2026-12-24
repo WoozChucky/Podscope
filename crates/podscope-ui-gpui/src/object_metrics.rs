@@ -13,9 +13,10 @@ use podscope_core::object_metrics::{
 use podscope_core::rows::RowView;
 
 use crate::charts::{history_chart, metric_label, wide_spark};
-use crate::object_details::{caption, dimmed};
+use crate::object_details::dimmed;
 use crate::object_menu::Owner;
 use crate::part::Part;
+use crate::side_panel::caption;
 use crate::theme::colors;
 use crate::widgets::{column, loading, row, selectable};
 

@@ -1,12 +1,11 @@
 //! The details of one object, in a panel at the side of its table: what can be
 //! done with it, a summary for its kind, the YAML and its events.
 
+use std::rc::Rc;
 use std::time::Duration;
 
-use gpui_kit::base::TestSupportExt;
-use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Editor, EditorState};
-use gpui_kit::component::{ActiveTheme, Sizable};
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use podscope_core::k8s::ClusterConn;
@@ -16,12 +15,12 @@ use podscope_core::object_menu::{DetailTab, Jump};
 use podscope_core::object_panel::PanelMessage;
 use podscope_core::rows::RowView;
 use podscope_kube::summary::{Card, Condition, Content, Field, State, Tone};
-use podscope_settings::{load_panel_width, save_panel_width, PanelKind};
 
 use crate::node_details;
 use crate::object_menu::{Owner, Target};
 use crate::object_metrics::ObjectMetrics;
 use crate::part::Part;
+use crate::side_panel::{self, caption, Close, SidePanel};
 use crate::theme::colors;
 use crate::widgets::{class_color, column, dot, hint, loading, row, selectable};
 use crate::yaml;
@@ -37,9 +36,7 @@ pub struct ObjectDetails {
     /// The pods of a node, while its summary is open.
     node_pods: Option<Entity<Part<NodePods>>>,
     show_annotations: bool,
-    width: u16,
-    /// Where the mouse and the edge were when it was taken.
-    drag: Option<(Pixels, Pixels)>,
+    side: Entity<SidePanel>,
     _owner: Subscription,
     _ages: Task<()>,
 }
@@ -71,8 +68,7 @@ impl ObjectDetails {
             metrics: None,
             node_pods: None,
             show_annotations: false,
-            width: load_panel_width(PanelKind::Details),
-            drag: None,
+            side: SidePanel::new(cx),
             _owner,
             // Ages go on while nothing else changes.
             _ages: cx.spawn(async move |this, cx| loop {
@@ -90,55 +86,6 @@ impl ObjectDetails {
         self.owner.send(message, cx);
     }
 
-    fn resize(&mut self, width: f32, cx: &mut Context<Self>) {
-        let (min, max) = PanelKind::Details.bounds();
-        self.width = width.round().clamp(min.into(), max.into()) as u16;
-        cx.notify();
-    }
-
-    fn header(&self, row: &RowView, target: &Target, kind: &str, cx: &Context<Self>) -> Div {
-        let p = colors(cx);
-        let namespace = (!row.namespace.is_empty()).then(|| {
-            let namespace = div().text_size(px(12.0)).text_color(rgba(p.text_dimmed));
-            namespace.child(row.namespace.clone())
-        });
-        let title = div()
-            .flex_1()
-            .min_w_0()
-            .child(caption(kind, cx))
-            .child(
-                div()
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgba(p.text_accent))
-                    .child(selectable("name", row.name.clone())),
-            )
-            .children(namespace);
-        let close = Button::new("close")
-            .outline()
-            .with_size(px(26.0))
-            .label("✕")
-            .accessibility_label("Close")
-            .tooltip("Close")
-            .on_click(cx.listener(|this, _, _, cx| this.send(PanelMessage::CloseDetails, cx)));
-        column()
-            .flex_none()
-            .gap(px(10.0))
-            .px(px(14.0))
-            .py(px(12.0))
-            .bg(rgba(p.bg_primary))
-            .border_b_1()
-            .border_color(rgba(p.border))
-            .child(
-                self::row()
-                    .items_start()
-                    .gap(px(10.0))
-                    .child(title)
-                    .child(close),
-            )
-            .child(target.tool_bar(cx))
-    }
-
     fn tab_bar(
         &self,
         group: &str,
@@ -146,42 +93,13 @@ impl ObjectDetails {
         open: DetailTab,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let p = colors(cx);
-        let tabs = tabs(group, kind).into_iter().map(|(tab, label)| {
-            let active = tab == open;
-            let line = if active { rgba(p.accent) } else { rgba(0) };
-            div()
-                .id(label)
-                .test_support()
-                .role(Role::Tab)
-                .aria_label(label)
-                .aria_selected(active)
-                .tab_index(0)
-                .px(px(12.0))
-                .py(px(8.0))
-                .border_b_2()
-                .border_color(line)
-                .cursor_pointer()
-                .when(active, |this| this.text_color(rgba(p.text_accent)))
-                .hover(|style| style.text_color(rgba(p.text_accent)))
-                .focus_visible(|style| style.bg(rgba(p.hover)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.send(PanelMessage::SelectTab(tab), cx);
-                }))
-                .child(label)
+        let tabs = tabs(group, kind).into_iter().map(move |(tab, label)| {
+            let select = cx.listener(move |this, _, _, cx| {
+                this.send(PanelMessage::SelectTab(tab), cx);
+            });
+            side_panel::tab(label, tab == open, cx).on_click(select)
         });
-        row()
-            .id("tabs")
-            .role(Role::TabList)
-            .flex_none()
-            .gap(px(2.0))
-            .px(px(10.0))
-            .bg(rgba(p.bg_primary))
-            .border_b_1()
-            .border_color(rgba(p.border))
-            .text_size(px(12.0))
-            .text_color(rgba(p.text_secondary))
-            .children(tabs)
+        side_panel::tab_bar(tabs.collect(), cx)
     }
 
     /// `more` is what only this kind of object has.
@@ -202,7 +120,9 @@ impl ObjectDetails {
         } = summary;
         let mut parts = Vec::new();
         if let Some(state) = state {
-            parts.push(state_band(state, cx).into_any_element());
+            let State { tone, text, reason } = state;
+            let band = state_band("state", tone_class(tone), text, reason, cx);
+            parts.push(band.into_any_element());
         }
         if !facts.is_empty() {
             let facts = self.fields("overview", facts, cx);
@@ -264,25 +184,12 @@ impl ObjectDetails {
         fields: Vec<Field>,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let p = colors(cx);
-        let fields = fields.into_iter().enumerate().map(|(place, field)| {
-            let label = div().w(relative(0.3)).min_w(px(104.0)).flex_none();
-            let value = div().flex_1().min_w_0().text_color(rgba(p.text_accent));
-            row()
-                .items_start()
-                .gap(px(14.0))
-                .child(
-                    label
-                        .text_color(rgba(p.text_secondary))
-                        .child(field.label.to_string()),
-                )
-                .child(value.child(self.value(place, field, cx)))
+        let fields = fields.into_iter().enumerate();
+        let fields = fields.map(|(place, field)| {
+            let label = field.label.clone();
+            (label, self.value(place, field, cx))
         });
-        column()
-            .id(id)
-            .gap(px(5.0))
-            .text_size(px(13.0))
-            .children(fields)
+        field_list(id, fields, cx)
     }
 
     /// A value, which leads to the object it names if there is a page for it.
@@ -298,11 +205,7 @@ impl ObjectDetails {
             )
         });
         let Some(jump) = jump else {
-            let value = div().id(place).child(selectable("value", field.value));
-            return match field.exact.is_empty() {
-                true => value.into_any_element(),
-                false => value.tooltip(hint(field.exact)).into_any_element(),
-            };
+            return plain_value(place, field);
         };
         let tip = match field.exact.is_empty() {
             true => format!("Open {} {}", field.label, field.value),
@@ -337,16 +240,7 @@ impl ObjectDetails {
                 Tone::Error => rgba(p.error_text),
                 tone => class_color(tone_class(tone), p).unwrap_or(rgba(p.border)),
             };
-            div()
-                .flex_none()
-                .px(px(8.0))
-                .py(px(1.0))
-                .border_1()
-                .border_color(color)
-                .rounded(px(10.0))
-                .text_size(px(11.5))
-                .text_color(color)
-                .child(state.text.clone())
+            badge(state.text.clone(), color)
         });
         let reason = card.state.map(|state| state.reason);
         let reason = reason.filter(|reason| !reason.is_empty()).map(|reason| {
@@ -354,14 +248,8 @@ impl ObjectDetails {
             line.text_color(rgba(p.error_text))
                 .child(selectable("reason", reason))
         });
-        div()
-            .id(SharedString::from(card.title.to_string()))
-            .px(px(12.0))
-            .py(px(10.0))
-            .bg(rgba(p.bg_primary))
-            .border_1()
-            .border_color(rgba(border))
-            .rounded(cx.theme().radius)
+        let id = SharedString::from(card.title.to_string());
+        card_box(id, border, cx)
             .child(
                 row()
                     .gap(px(10.0))
@@ -500,79 +388,64 @@ impl ObjectDetails {
     pub fn open_metrics(&self) -> Option<Entity<ObjectMetrics>> {
         self.metrics.clone()
     }
+}
 
-    fn resize_handle(&self, cx: &Context<Self>) -> impl IntoElement {
-        let p = colors(cx);
-        let (min, max) = PanelKind::Details.bounds();
-        div()
-            .id("resize-details")
-            .role(Role::Splitter)
-            .aria_label("Resize resource details")
-            .aria_orientation(accesskit::Orientation::Vertical)
-            .aria_min_numeric_value(min.into())
-            .aria_max_numeric_value(max.into())
-            .aria_numeric_value(self.width.into())
-            .tooltip(hint("Resize resource details: drag or use the arrow keys"))
-            .absolute()
-            .left(px(-4.0))
-            .top_0()
-            .bottom_0()
-            .w(px(8.0))
-            .cursor_col_resize()
-            .tab_index(0)
-            .hover(|style| style.bg(rgba(p.active_bg)))
-            .focus_visible(|style| style.bg(rgba(p.accent)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    // The panel is narrower than what was saved in a small window.
-                    let shown = px(this.width.into()).min(window.viewport_size().width * 0.7);
-                    this.drag = Some((event.position.x, shown));
-                    cx.notify();
-                }),
-            )
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                let by = match event.keystroke.key.as_str() {
-                    "left" => 16.0,
-                    "right" => -16.0,
-                    _ => return,
-                };
-                cx.stop_propagation();
-                this.resize(f32::from(this.width) + by, cx);
-                save_panel_width(PanelKind::Details, this.width);
-            }))
-    }
+/// Labels with their values.
+pub fn field_list(
+    id: impl Into<ElementId>,
+    fields: impl IntoIterator<Item = (String, AnyElement)>,
+    cx: &App,
+) -> Stateful<Div> {
+    let p = colors(cx);
+    let fields = fields.into_iter().map(|(label, value)| {
+        let name = div().w(relative(0.3)).min_w(px(104.0)).flex_none();
+        let content = div().flex_1().min_w_0().text_color(rgba(p.text_accent));
+        row()
+            .items_start()
+            .gap(px(14.0))
+            .child(name.text_color(rgba(p.text_secondary)).child(label))
+            .child(content.child(value))
+    });
+    column()
+        .id(id)
+        .gap(px(5.0))
+        .text_size(px(13.0))
+        .children(fields)
+}
 
-    /// Covers the window while the panel is resized.
-    fn drag_overlay(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
-        let (start_x, start_width) = self.drag?;
-        let finish = |this: &mut Self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>| {
-            this.drag = None;
-            save_panel_width(PanelKind::Details, this.width);
-            cx.notify();
-        };
-        let overlay = div()
-            .absolute()
-            .inset_0()
-            .occlude()
-            .cursor_col_resize()
-            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                this.resize((start_width + start_x - event.position.x).into(), cx);
-            }))
-            .on_mouse_up(MouseButton::Left, cx.listener(finish))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(finish));
-        Some(overlay)
+/// The value of a field that leads nowhere.
+pub fn plain_value(place: usize, field: Field) -> AnyElement {
+    let value = div().id(place).child(selectable("value", field.value));
+    match field.exact.is_empty() {
+        true => value.into_any_element(),
+        false => value.tooltip(hint(field.exact)).into_any_element(),
     }
 }
 
-/// A small title in capitals.
-pub fn caption(text: &str, cx: &App) -> Div {
+/// A short remark with a border in its own color.
+pub fn badge(text: String, color: Rgba) -> Div {
     div()
-        .text_size(px(11.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgba(colors(cx).text_dimmed))
-        .child(text.to_uppercase())
+        .flex_none()
+        .px(px(8.0))
+        .py(px(1.0))
+        .border_1()
+        .border_color(color)
+        .rounded(px(10.0))
+        .text_size(px(11.5))
+        .text_color(color)
+        .child(text)
+}
+
+/// The box around something with fields of its own.
+pub fn card_box(id: impl Into<ElementId>, border: u32, cx: &App) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(px(12.0))
+        .py(px(10.0))
+        .bg(rgba(colors(cx).bg_primary))
+        .border_1()
+        .border_color(rgba(border))
+        .rounded(cx.theme().radius)
 }
 
 pub fn section(title: &str, cx: &App) -> Div {
@@ -613,13 +486,18 @@ pub fn tone_class(tone: Tone) -> &'static str {
     }
 }
 
-fn state_band(state: State, cx: &App) -> impl IntoElement {
+/// How something is doing, in the color of `class`.
+pub fn state_band(
+    id: &'static str,
+    class: &str,
+    text: String,
+    reason: String,
+    cx: &App,
+) -> impl IntoElement {
     let p = colors(cx);
-    let State { tone, text, reason } = state;
-    let class = tone_class(tone);
-    let tint = match tone {
-        Tone::Warning => p.bg_warn_tint,
-        Tone::Error => p.bg_err_tint,
+    let tint = match class {
+        "warning" => p.bg_warn_tint,
+        "error" => p.bg_err_tint,
         _ => p.bg_primary,
     };
     let reason = (!reason.is_empty()).then(|| {
@@ -629,6 +507,7 @@ fn state_band(state: State, cx: &App) -> impl IntoElement {
             .child(selectable("state-reason", reason))
     });
     row()
+        .id(id)
         .flex_none()
         .items_start()
         .gap(px(10.0))
@@ -811,53 +690,15 @@ impl Render for ObjectDetails {
             DetailTab::Events => self.events(&row, &kind, cx),
             DetailTab::Metrics => self.metrics(&row, &kind, cx),
         };
-        let panel = column()
-            .id("details")
-            .role(Role::Complementary)
-            .aria_label(row.name.clone())
-            .occlude()
-            .absolute()
-            .top_0()
-            .right_0()
-            .bottom_0()
-            .w(px(self.width.into()))
-            .max_w(relative(0.7))
-            .bg(rgba(p.bg_main))
-            .border_l_1()
-            .border_color(rgba(p.border))
-            .shadow_lg()
-            .child(self.header(&row, &target, &kind, cx))
-            .children(status)
-            .child(self.tab_bar(&group, &kind, tab, cx))
-            .child(
-                div()
-                    // Each tab scrolls on its own.
-                    .id(("details-body", tab as usize))
-                    .role(Role::TabPanel)
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(14.0))
-                    .pt(px(12.0))
-                    .pb(px(20.0))
-                    .child(body),
-            )
-            .child(self.resize_handle(cx));
-        div()
-            .absolute()
-            .inset_0()
-            .child(
-                div()
-                    .id("details-backdrop")
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .bg(rgba(0x00000055))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.send(PanelMessage::CloseDetails, cx);
-                    })),
-            )
-            .child(panel)
-            .children(self.drag_overlay(cx))
+        let owner = self.owner.clone();
+        let close: Close = Rc::new(move |cx| owner.send(PanelMessage::CloseDetails, cx));
+        let (name, tools) = (row.name.clone(), target.tool_bar(cx));
+        let namespace = row.namespace.clone();
+        let header = side_panel::header(&kind, name.clone(), namespace, close.clone(), tools, cx);
+        let mut content = vec![header.into_any_element()];
+        content.extend(status.map(IntoElement::into_any_element));
+        content.push(self.tab_bar(&group, &kind, tab, cx).into_any_element());
+        content.push(side_panel::tab_body(tab as usize, body).into_any_element());
+        side_panel::draw(&self.side, name, content, close, cx)
     }
 }
