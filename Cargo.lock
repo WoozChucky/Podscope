@@ -7871,7 +7871,7 @@ dependencies = [
 
 [[package]]
 name = "podscope"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -7903,7 +7903,7 @@ dependencies = [
 
 [[package]]
 name = "podscope-core"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -8072,7 +8072,7 @@ dependencies = [
 
 [[package]]
 name = "podscope-ui-dioxus"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cargo-packager-updater",
@@ -8101,7 +8101,7 @@ dependencies = [
 
 [[package]]
 name = "podscope-ui-gpui"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "futures",
  "gpui-kit",
