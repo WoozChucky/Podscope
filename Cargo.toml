@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/podscope-core", "crates/podscope-ui-dioxus", "crates/podscope-settings", "crates/podscope-observability", "crates/podscope-kube", "crates/podscope-ai", "crates/podscope-integrations", "crates/podscope-tools", "crates/podscope-plugin-api", "crates/podscope-plugin-host", "crates/podscope-plugin-worker", "crates/podscope-plugin-sdk", "crates/podscope-marketplace", "examples/plugins/hello"]
+members = [".", "crates/podscope-core", "crates/podscope-ui-dioxus", "crates/podscope-ui-gpui", "crates/podscope-settings", "crates/podscope-observability", "crates/podscope-kube", "crates/podscope-ai", "crates/podscope-integrations", "crates/podscope-tools", "crates/podscope-plugin-api", "crates/podscope-plugin-host", "crates/podscope-plugin-worker", "crates/podscope-plugin-sdk", "crates/podscope-marketplace", "examples/plugins/hello"]
 default-members = ["."]
 resolver = "2"
 
@@ -14,8 +14,13 @@ description = "Podscope desktop application and composition of Kubernetes IDE se
 license = "MIT"
 publish = false
 
+[features]
+# The native front end, `podscope.exe --interface native`. It is not complete yet.
+gpui = ["dep:podscope-ui-gpui"]
+
 [dependencies]
 podscope-ui-dioxus = { path = "crates/podscope-ui-dioxus" }
+podscope-ui-gpui = { path = "crates/podscope-ui-gpui", optional = true }
 podscope-settings = { path = "crates/podscope-settings" }
 podscope-observability = { path = "crates/podscope-observability" }
 podscope-kube = { path = "crates/podscope-kube" }

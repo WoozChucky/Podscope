@@ -110,6 +110,8 @@ pub struct IntegrationTable {
     shown: Vec<RowView>,
 }
 
+// GPUI makes `serde_json` keep the order of keys, and with it values larger.
+#[allow(clippy::large_enum_variant)]
 pub enum IntegrationMessage {
     Panel(PanelMessage),
     Arrive(JumpTo),
