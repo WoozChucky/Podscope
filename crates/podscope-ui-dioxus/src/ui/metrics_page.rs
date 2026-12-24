@@ -1,38 +1,27 @@
 //! Metrics page: current CPU/memory usage per node and pod (metrics.k8s.io),
 //! with sparkline history sampled client-side while the page is open.
 
-use std::collections::{HashMap, VecDeque};
-use std::time::Duration;
-
 use dioxus::prelude::*;
+use podscope_core::charts::{
+    in_namespaces, node_rows as rows_of_nodes, pod_rows as rows_of_pods, record_history,
+    sparkline_heights, table_error_text, usage_series, Samples, UsageRow, NODE_PREFIX, POD_PREFIX,
+    POLL,
+};
 
 use crate::k8s::ClusterConn;
-use crate::metrics::{self, Usage};
+use crate::metrics;
 use crate::ui::loading::LoadingIndicator;
-
-/// Samples kept per object for the locally sampled sparklines.
-const HISTORY_LEN: usize = 60;
-const POLL: Duration = Duration::from_secs(15);
-
-/// One table row: object identity plus the latest usage sample.
-#[derive(Clone)]
-struct Row {
-    key: String,
-    namespace: String,
-    name: String,
-    usage: Usage,
-}
 
 #[component]
 pub fn MetricsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
-    let mut node_rows = use_signal(Vec::<Row>::new);
-    let mut pod_rows = use_signal(Vec::<Row>::new);
+    let mut node_rows = use_signal(Vec::<UsageRow>::new);
+    let mut pod_rows = use_signal(Vec::<UsageRow>::new);
     let mut nodes_loaded = use_signal(|| false);
     let mut pods_loaded = use_signal(|| false);
     let mut nodes_error = use_signal(|| None::<String>);
     let mut pods_error = use_signal(|| None::<String>);
     // Object key -> (cpu, mem) samples, oldest first.
-    let mut history = use_signal(HashMap::<String, VecDeque<(f64, f64)>>::new);
+    let mut history = use_signal(Samples::new);
 
     // Hold the client in a signal so the polling closure captures only a
     // Copy handle (use_future closures must be FnMut).
@@ -43,16 +32,8 @@ pub fn MetricsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
         loop {
             match metrics::fetch_nodes(&client).await {
                 Ok(ns) => {
-                    let nr: Vec<Row> = ns
-                        .iter()
-                        .map(|(name, u)| Row {
-                            key: format!("node/{name}"),
-                            namespace: String::new(),
-                            name: name.clone(),
-                            usage: *u,
-                        })
-                        .collect();
-                    record_history(&mut history.write(), "node/", &nr);
+                    let nr = rows_of_nodes(&ns);
+                    record_history(&mut history.write(), NODE_PREFIX, &nr);
                     node_rows.set(nr);
                     nodes_loaded.set(true);
                     nodes_error.set(None);
@@ -67,16 +48,8 @@ pub fn MetricsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
         loop {
             match metrics::fetch_pods(&client).await {
                 Ok(ps) => {
-                    let pr: Vec<Row> = ps
-                        .iter()
-                        .map(|p| Row {
-                            key: format!("pod/{}/{}", p.namespace, p.name),
-                            namespace: p.namespace.clone(),
-                            name: p.name.clone(),
-                            usage: p.usage,
-                        })
-                        .collect();
-                    record_history(&mut history.write(), "pod/", &pr);
+                    let pr = rows_of_pods(&ps);
+                    record_history(&mut history.write(), POD_PREFIX, &pr);
                     pod_rows.set(pr);
                     pods_loaded.set(true);
                     pods_error.set(None);
@@ -93,12 +66,7 @@ pub fn MetricsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
     let nodes = node_rows.read().clone();
     // Namespace scoping is client-side, like the resource lists (one fetch
     // covers all namespaces).
-    let pods: Vec<Row> = pod_rows
-        .read()
-        .iter()
-        .filter(|r| ns_filter.is_empty() || ns_filter.iter().any(|n| n == &r.namespace))
-        .cloned()
-        .collect();
+    let pods = in_namespaces(&pod_rows.read(), &ns_filter);
 
     rsx! {
         div { class: "page",
@@ -111,7 +79,7 @@ pub fn MetricsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
                 div { class: "dim node-resource-hint", "Trends are sampled while this page is open; metrics-server may return the same sample on multiple polls. For historical node charts, open a node and select Metrics." }
                 div { class: "ov-section-title", "Nodes" }
                 if let Some(e) = &node_error {
-                    div { class: "page-error", if nodes_loaded() { "Showing last successful node sample. " } "Node metrics: {e}" }
+                    div { class: "page-error", {table_error_text("node", e, nodes_loaded())} }
                 } else if !nodes_loaded() {
                     LoadingIndicator { message: "Loading node metrics…".to_string() }
                 }
@@ -138,7 +106,7 @@ pub fn MetricsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
 
                 div { class: "ov-section-title", "Pods" }
                 if let Some(e) = &pod_error {
-                    div { class: "page-error", if pods_loaded() { "Showing last successful pod sample. " } "Pod metrics: {e}" }
+                    div { class: "page-error", {table_error_text("pod", e, pods_loaded())} }
                 } else if !pods_loaded() {
                     LoadingIndicator { message: "Loading pod metrics…".to_string() }
                 }
@@ -168,28 +136,14 @@ pub fn MetricsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
     }
 }
 
-fn record_history(history: &mut HashMap<String, VecDeque<(f64, f64)>>, prefix: &str, rows: &[Row]) {
-    let keys: std::collections::HashSet<&str> = rows.iter().map(|row| row.key.as_str()).collect();
-    history.retain(|key, _| !key.starts_with(prefix) || keys.contains(key.as_str()));
-    for row in rows {
-        let values = history.entry(row.key.clone()).or_default();
-        values.push_back((row.usage.cpu_cores, row.usage.mem_bytes));
-        while values.len() > HISTORY_LEN {
-            values.pop_front();
-        }
-    }
-}
-
 /// One node/pod row: identity, current usage and the two sparklines.
-fn metric_row(r: &Row, hist: &HashMap<String, VecDeque<(f64, f64)>>) -> Element {
+fn metric_row(r: &UsageRow, hist: &Samples) -> Element {
     let key = r.key.clone();
     let ns = r.namespace.clone();
     let name = r.name.clone();
     let cpu = metrics::fmt_cpu(r.usage.cpu_cores);
     let mem = metrics::fmt_mem(r.usage.mem_bytes);
-    let samples = hist.get(&key).cloned().unwrap_or_default();
-    let cpu_series: Vec<f64> = samples.iter().map(|s| s.0).collect();
-    let mem_series: Vec<f64> = samples.iter().map(|s| s.1).collect();
+    let (cpu_series, mem_series) = usage_series(hist, &key);
     rsx! {
         tr {
             key: "{key}",
@@ -209,16 +163,15 @@ fn metric_row(r: &Row, hist: &HashMap<String, VecDeque<(f64, f64)>>) -> Element 
 pub(crate) fn sparkline(samples: &[f64], color: &str) -> Element {
     const W: f64 = 120.0;
     const H: f64 = 26.0;
-    if samples.len() < 2 {
+    let Some(heights) = sparkline_heights(samples) else {
         return rsx! { span { class: "dim", title: "Waiting for another sample", "—" } };
-    }
-    let max = samples.iter().fold(0.0f64, |a, &b| a.max(b)).max(1e-9);
-    let step = W / (samples.len() as f64 - 1.0);
-    let points = samples
+    };
+    let step = W / (heights.len() as f64 - 1.0);
+    let points = heights
         .iter()
         .enumerate()
-        .map(|(i, v)| {
-            let y = H - 1.0 - (v / max) * (H - 2.0);
+        .map(|(i, height)| {
+            let y = H - 1.0 - height * (H - 2.0);
             format!("{:.1},{:.1}", i as f64 * step, y)
         })
         .collect::<Vec<_>>()
@@ -234,41 +187,5 @@ pub(crate) fn sparkline(samples: &[f64], color: &str) -> Element {
                 stroke_width: 1.5
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn updating_one_source_does_not_discard_the_other_sources_history() {
-        let mut history = HashMap::new();
-        let node = Row {
-            key: "node/a".into(),
-            namespace: String::new(),
-            name: "a".into(),
-            usage: Usage {
-                cpu_cores: 1.0,
-                mem_bytes: 10.0,
-            },
-        };
-        let pod = Row {
-            key: "pod/ns/p".into(),
-            namespace: "ns".into(),
-            name: "p".into(),
-            usage: Usage {
-                cpu_cores: 0.1,
-                mem_bytes: 1.0,
-            },
-        };
-        record_history(&mut history, "node/", std::slice::from_ref(&node));
-        record_history(&mut history, "pod/", &[pod]);
-        record_history(&mut history, "node/", &[node]);
-        assert_eq!(history["node/a"].len(), 2);
-        assert_eq!(history["pod/ns/p"].len(), 1);
-        record_history(&mut history, "node/", &[]);
-        assert!(!history.contains_key("node/a"));
-        assert!(history.contains_key("pod/ns/p"));
     }
 }

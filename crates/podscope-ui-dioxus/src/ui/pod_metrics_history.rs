@@ -1,10 +1,8 @@
 //! Historical pod CPU and memory from Prometheus, independent of metrics-server.
 
-use std::time::Duration;
-
 use dioxus::prelude::*;
-
-use podscope_observability::pod_history::{fetch_history, History};
+use podscope_core::charts::{fetch_pod_history, history_error_text, HISTORY_REFRESH};
+use podscope_observability::pod_history::History;
 
 use crate::k8s::ClusterConn;
 use crate::ui::loading::LoadingIndicator;
@@ -22,21 +20,15 @@ pub fn PodMetricsHistory(conn: ClusterConn, namespace: String, name: String) -> 
         let name = name.clone();
         async move {
             loop {
-                match tokio::time::timeout(
-                    Duration::from_secs(20),
-                    fetch_history(&client, &namespace, &name),
-                )
-                .await
-                {
-                    Ok(Ok(value)) => {
+                match fetch_pod_history(&client, &namespace, &name).await {
+                    Ok(value) => {
                         history.set(Some(value));
                         error.set(None);
                     }
-                    Ok(Err(e)) => error.set(Some(e)),
-                    Err(_) => error.set(Some("Prometheus request timed out.".to_string())),
+                    Err(e) => error.set(Some(e)),
                 }
                 loading.set(false);
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                tokio::time::sleep(HISTORY_REFRESH).await;
             }
         }
     });
@@ -50,7 +42,7 @@ pub fn PodMetricsHistory(conn: ClusterConn, namespace: String, name: String) -> 
                 LoadingIndicator { message: "Loading historical pod metrics…".to_string() }
             }
             if let Some(error) = error {
-                div { class: "drawer-tab-error", if history.is_some() { "Showing last successful history. " } "History refresh failed: {error}" }
+                div { class: "drawer-tab-error", {history_error_text(&error, history.is_some())} }
             }
             if let Some(history) = history {
                 div { class: "dim node-resource-hint", "Source: {history.source}" }
@@ -60,43 +52,5 @@ pub fn PodMetricsHistory(conn: ClusterConn, namespace: String, name: String) -> 
                 div { class: "dim node-resource-hint", "Pod total: container CPU 5-minute rate and memory working set. Matched by namespace and pod name, so earlier pod instances with the same name may appear. Values may differ from metrics-server." }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    #[ignore = "requires PODSCOPE_LIVE_TEST_CONTEXT, PODSCOPE_LIVE_TEST_NAMESPACE and PODSCOPE_LIVE_TEST_POD"]
-    async fn live_pod_history_uses_the_selected_resource() {
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let context = std::env::var("PODSCOPE_LIVE_TEST_CONTEXT").unwrap();
-        let namespace = std::env::var("PODSCOPE_LIVE_TEST_NAMESPACE").unwrap();
-        let pod = std::env::var("PODSCOPE_LIVE_TEST_POD").unwrap();
-        let contexts = crate::k8s::load_contexts().list;
-        let context = contexts.iter().find(|c| c.name == context).unwrap();
-        let conn = crate::k8s::connect(context).await.unwrap();
-        let result = tokio::time::timeout(
-            Duration::from_secs(30),
-            fetch_history(&conn.client, &namespace, &pod),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(
-            result.cpu.len() >= 2 && result.memory.len() >= 2,
-            "pod history unavailable: {:?}",
-            result.note
-        );
-        let absent = fetch_history(
-            &conn.client,
-            &namespace,
-            "podscope-definitely-not-a-real-pod",
-        )
-        .await
-        .unwrap();
-        assert!(absent.cpu.is_empty() && absent.memory.is_empty());
     }
 }
