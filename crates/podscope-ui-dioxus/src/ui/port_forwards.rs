@@ -5,14 +5,15 @@
 use std::time::Duration;
 
 use dioxus::prelude::*;
+use podscope_core::port_forward_view::{browser_url, forward_request, local_address, start};
 
 use crate::k8s::ClusterConn;
 use crate::portforward::{self, ForwardRequest};
 use crate::ui::context_menu::{ctx_menu_event, use_menu_ctx, MenuItem};
 use crate::ui::object_menu;
 
-/// Modal form collecting namespace / pod / local port / pod port. Validation
-/// happens here; the caller decides what to do with a valid request (start
+/// Modal form collecting namespace / pod / local port / pod port. Only calls
+/// `on_apply` with a valid request; the caller decides what to do with it (start
 /// the forward and report the outcome via its own status banner).
 ///
 /// Like the other modals, it is mounted fresh each time it opens, so the
@@ -38,38 +39,11 @@ pub fn PortForwardModal(
     let on_remote_input = move |ev: FormEvent| remote.set(ev.value());
 
     // Signals are Copy, so this closure reads the latest values at click time.
-    let on_apply_click = move |_| {
-        let namespace = ns.read().trim().to_string();
-        let pod = pod.read().trim().to_string();
-        if namespace.is_empty() || pod.is_empty() {
-            error.set(Some("Namespace and pod name are required.".into()));
-            return;
-        }
-        let local_port = match local.read().trim().parse::<u16>() {
-            Ok(p) if p > 0 => p,
-            _ => {
-                error.set(Some(
-                    "Local port must be a number between 1 and 65535.".into(),
-                ));
-                return;
-            }
+    let on_apply_click =
+        move |_| match forward_request(&ns.read(), &pod.read(), &local.read(), &remote.read()) {
+            Ok(request) => on_apply.call(request),
+            Err(problem) => error.set(Some(problem.to_string())),
         };
-        let pod_port = match remote.read().trim().parse::<u16>() {
-            Ok(p) if p > 0 => p,
-            _ => {
-                error.set(Some(
-                    "Pod port must be a number between 1 and 65535.".into(),
-                ));
-                return;
-            }
-        };
-        on_apply.call(ForwardRequest {
-            namespace,
-            pod,
-            local_port,
-            pod_port,
-        });
-    };
 
     let ns_value = ns.read().clone();
     let pod_value = pod.read().clone();
@@ -175,24 +149,9 @@ pub fn PortForwardsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
             let client = client.clone();
             let cluster = cluster.clone();
             spawn(async move {
-                match portforward::start(
-                    &client,
-                    &cluster,
-                    &req.namespace,
-                    &req.pod,
-                    req.local_port,
-                    req.pod_port,
-                )
-                .await
-                {
-                    Ok(info) => {
-                        status.set(Some((
-                            true,
-                            format!(
-                                "Forwarding 127.0.0.1:{} → {}/{}:{}",
-                                info.local_port, info.namespace, info.pod, info.pod_port
-                            ),
-                        )));
+                match start(&client, &cluster, &req).await {
+                    Ok(message) => {
+                        status.set(Some((true, message)));
                         forwards.set(portforward::list());
                     }
                     Err(e) => status.set(Some((false, format!("{e:#}")))),
@@ -255,9 +214,9 @@ pub fn PortForwardsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
                                     }
                                 };
                                 let oncontextmenu = {
-                                    let (id, address) = (f.id, format!("127.0.0.1:{}", f.local_port));
+                                    let (id, address) = (f.id, local_address(f));
                                     move |ev: MouseEvent| {
-                                        let open = format!("http://{address}/");
+                                        let open = browser_url(&address);
                                         let copy = address.clone();
                                         ctx_menu_event(ev, menu, vec![
                                             MenuItem::action("Open in Browser", Callback::new(move |()| {
@@ -285,7 +244,7 @@ pub fn PortForwardsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
                                         td { "{f.cluster}" }
                                         td { span { class: "dim", "{f.namespace}" } }
                                         td { "{f.pod}" }
-                                        td { span { class: "mono", "127.0.0.1:{f.local_port}" } }
+                                        td { span { class: "mono", {local_address(f)} } }
                                         td { "{f.pod_port}" }
                                         td {
                                             button {

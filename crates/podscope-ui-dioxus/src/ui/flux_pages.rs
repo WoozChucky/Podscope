@@ -6,6 +6,9 @@
 use std::time::Duration;
 
 use dioxus::prelude::*;
+use podscope_core::flux_view::{
+    self, attention_banner, counts_text, event_type, Listing, NOT_INSTALLED, NOT_INSTALLED_HINT,
+};
 
 use crate::app::{AskSeed, Page};
 use crate::flux::{self, FluxSnapshot, FluxView};
@@ -28,12 +31,11 @@ fn not_installed(title: &str) -> Element {
             div { class: "page-body",
                 div { class: "page-placeholder",
                     div { class: "placeholder-icon", "⧉" }
-                    div { "Flux is not installed on this cluster" }
+                    div { {NOT_INSTALLED} }
                     div {
                         class: "dim",
                         style: "margin-top: 8px; max-width: 520px;",
-                        "No Flux CRDs were found. Install Flux (for example with `flux bootstrap`) \
-                         and this page will populate automatically."
+                        {NOT_INSTALLED_HINT}
                     }
                 }
             }
@@ -94,54 +96,30 @@ pub fn FluxListPage(
         let client = client.read().clone();
         let versions = versions.read().clone();
         loop {
-            match flux::list(&client, &versions, kind).await {
-                Ok(objs) => {
-                    let fresh = flux::rows_for(kind, &objs);
+            match flux_view::list(&client, &versions, kind).await {
+                Listing::Rows(fresh) => {
                     // Keep the drawer in sync; close it if the row went away.
                     let sel = selected.read().clone();
                     if let Some(sel) = sel {
-                        match fresh
-                            .iter()
-                            .find(|r| r.name == sel.name && r.namespace == sel.namespace)
-                        {
-                            Some(f) => selected.set(Some(f.clone())),
-                            None => selected.set(None),
-                        }
+                        selected.set(flux_view::find_again(&sel, &fresh));
                     }
                     rows.set(fresh);
                     error.set(None);
                     crd_missing.set(false);
                 }
-                Err(e) => {
-                    if flux::is_not_found(&e) {
-                        crd_missing.set(true);
-                        rows.set(Vec::new());
-                        error.set(None);
-                    } else {
-                        error.set(Some(format!("{e:#}")));
-                    }
+                Listing::NotInstalled => {
+                    crd_missing.set(true);
+                    rows.set(Vec::new());
+                    error.set(None);
                 }
+                Listing::Failed(e) => error.set(Some(e)),
             }
             loaded.set(true);
             tokio::time::sleep(Duration::from_secs(10)).await;
         }
     });
 
-    let q = filter.read().to_lowercase();
-    let visible: Vec<crate::rows::RowView> = rows
-        .read()
-        .iter()
-        .filter(|r| {
-            if !ns_filter.is_empty() && !ns_filter.iter().any(|n| n == &r.namespace) {
-                return false;
-            }
-            q.is_empty()
-                || r.name.to_lowercase().contains(&q)
-                || r.namespace.to_lowercase().contains(&q)
-                || r.cells.iter().any(|c| c.text.to_lowercase().contains(&q))
-        })
-        .cloned()
-        .collect();
+    let visible = flux_view::visible_rows(&rows.read(), &ns_filter, &filter.read());
 
     let err = error.read().clone();
     let has_err = err.is_some();
@@ -314,19 +292,9 @@ pub fn FluxDashboardPage(conn: ClusterConn, on_navigate: EventHandler<FluxView>)
     let nav_helm = move |_| on_navigate.call(FluxView::HelmReleases);
     let nav_sources = move |_| on_navigate.call(FluxView::GitRepositories);
 
-    // Pre-formatted "ready/total" strings (rsx templates need named exprs).
-    let kust_counts = format!(
-        "{}/{}",
-        snap.kustomizations.ready, snap.kustomizations.total
-    );
-    let helm_counts = format!("{}/{}", snap.helm_releases.ready, snap.helm_releases.total);
-    let source_counts = format!("{}/{}", snap.sources.ready, snap.sources.total);
-    let n_attention = snap.attention.len();
-    let banner = if n_attention == 1 {
-        "Degraded — 1 resource is failing reconciliation".to_string()
-    } else {
-        format!("Degraded — {n_attention} resources are failing reconciliation")
-    };
+    let kust_counts = counts_text(&snap.kustomizations);
+    let helm_counts = counts_text(&snap.helm_releases);
+    let source_counts = counts_text(&snap.sources);
 
     rsx! {
         div { class: "page",
@@ -334,7 +302,7 @@ pub fn FluxDashboardPage(conn: ClusterConn, on_navigate: EventHandler<FluxView>)
                 h2 { "Flux" }
                 span { class: "toolbar-meta", "GitOps reconciliation status" }
             }
-            if n_attention > 0 {
+            if let Some(banner) = attention_banner(snap.attention.len()) {
                 div { class: "page-status warn", "{banner}" }
             }
             div { class: "ov-section-title", "Overview" }
@@ -402,7 +370,7 @@ pub fn FluxDashboardPage(conn: ClusterConn, on_navigate: EventHandler<FluxView>)
                     tbody {
                         {snap.activity.iter().enumerate().map(|(i, a)| {
                             let dot_cls = if a.warning { "status-dot warning" } else { "status-dot ok" };
-                            let type_label = if a.warning { "Warning" } else { "Normal" };
+                            let type_label = event_type(a);
                             rsx! {
                                 tr {
                                     key: "{i}",
