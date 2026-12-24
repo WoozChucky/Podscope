@@ -5,9 +5,9 @@ use std::collections::HashMap;
 
 use dioxus::prelude::*;
 use podscope_core::capacity_view::{
-    is_in, known_scope, load_history, missing_count, no_line_text, node_groups, percent, pods_bar,
-    points_of, resource_bars, sample_usage, usage_now, Bar, Source, Tone, Unit, UsagePlot, ALL,
-    HISTORY_EVERY, LIMITS_HINT, RANGES, REQUESTED_HINT, SAMPLE_EVERY,
+    is_in, known_scope, latest_usage, load_history, missing_text, no_line_text, node_groups,
+    percent, pods_bar, points_of, resource_bars, sample_usage, usage_now, Bar, Mark, Source, Tone,
+    Unit, UsagePlot, ALL, HISTORY_EVERY, LIMITS_HINT, RANGES, REQUESTED_HINT, SAMPLE_EVERY,
 };
 use podscope_core::charts::{Frame, HOUR};
 use podscope_observability::capacity::{self, NodeCapacity};
@@ -101,12 +101,8 @@ pub fn CapacitySection(conn: ClusterConn, nodes: Vec<NodeCapacity>) -> Element {
 
     let usage = usage.read();
     let now = usage.as_ref().and_then(|usage| usage_now(usage, &shown));
-    let missing = usage
-        .as_ref()
-        .map_or(0, |usage| missing_count(usage, &shown));
-    // Without the metrics API, the end of the history is the best there is.
-    let cpu_now = now.map(|(cpu, _)| cpu).or(cpu.last().map(|p| p.1));
-    let memory_now = now.map(|(_, memory)| memory).or(memory.last().map(|p| p.1));
+    let missing = usage.as_ref().and_then(|usage| missing_text(usage, &shown));
+    let (cpu_now, memory_now) = latest_usage(now, &cpu, &memory);
     let no_usage = (cpu_now.is_none() && memory_now.is_none())
         .then(|| usage_error.read().clone())
         .flatten();
@@ -191,8 +187,8 @@ pub fn CapacitySection(conn: ClusterConn, nodes: Vec<NodeCapacity>) -> Element {
                         bar: pods_bar(sum.requests.pods, sum.allocatable.pods),
                     }
                 }
-                if missing > 0 {
-                    div { class: "cap-note", "⚠ In use leaves out nodes that report no metrics: {missing} of {shown.len()}" }
+                if let Some(missing) = missing {
+                    div { class: "cap-note", "{missing}" }
                 }
                 if let Some(error) = no_usage {
                     div { class: "cap-note", "Current usage is not available: {error}" }
@@ -303,12 +299,10 @@ fn UsageChart(
             (format!("{from:.2},100 {line} {to:.2},100"), line)
         })
         .collect();
-    let marked = hovered().and_then(|at| points.iter().find(|p| p.0 == at).copied());
-    let marked = marked.map(|(at, value)| {
-        let x = frame.x(at);
-        let y = plot.y(value);
+    let marked = hovered().and_then(|at| plot.mark(unit, &points, &frame, at));
+    let marked = marked.map(|Mark { x, y, value, time }| {
         let side = if x > 50.0 { "left" } else { "right" };
-        (x, y, side, unit.text(value), frame.moment(at))
+        (x, y, side, value, time)
     });
     let width = 100.0 * frame.step as f64 / (frame.end - frame.start).max(1) as f64;
     let spots: Vec<(i64, f64)> = points.iter().map(|p| (p.0, frame.x(p.0))).collect();

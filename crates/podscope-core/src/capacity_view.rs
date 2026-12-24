@@ -146,8 +146,32 @@ pub fn usage_now(usage: &HashMap<String, Usage>, shown: &[&NodeCapacity]) -> Opt
     })
 }
 
+/// CPU cores and bytes of memory in use. Without the metrics API, the end of
+/// the history is the best there is.
+pub fn latest_usage(
+    now: Option<(f64, f64)>,
+    cpu: &Points,
+    memory: &Points,
+) -> (Option<f64>, Option<f64>) {
+    (
+        now.map(|(cpu, _)| cpu).or(cpu.last().map(|p| p.1)),
+        now.map(|(_, memory)| memory).or(memory.last().map(|p| p.1)),
+    )
+}
+
+/// Says that the current usage leaves out some of the shown nodes.
+pub fn missing_text(usage: &HashMap<String, Usage>, shown: &[&NodeCapacity]) -> Option<String> {
+    let missing = missing_count(usage, shown);
+    (missing > 0).then(|| {
+        format!(
+            "⚠ In use leaves out nodes that report no metrics: {missing} of {}",
+            shown.len()
+        )
+    })
+}
+
 /// How many of the shown nodes report no usage.
-pub fn missing_count(usage: &HashMap<String, Usage>, shown: &[&NodeCapacity]) -> usize {
+fn missing_count(usage: &HashMap<String, Usage>, shown: &[&NodeCapacity]) -> usize {
     let missing = shown.iter().filter(|n| !usage.contains_key(&n.name));
     missing.count()
 }
@@ -308,6 +332,17 @@ pub struct Tick {
     pub label: String,
 }
 
+/// A single point of a chart that the user reads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark {
+    /// Distance from the left, from 0 to 100.
+    pub x: f64,
+    /// Distance from the top, from 0 to 100.
+    pub y: f64,
+    pub value: String,
+    pub time: String,
+}
+
 /// The use of a resource over time, scaled to a square of 100.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UsagePlot {
@@ -355,6 +390,18 @@ impl UsagePlot {
     /// Where an amount is, from 0 at the top to 100.
     pub fn y(&self, value: f64) -> f64 {
         100.0 - value / self.top * 100.0
+    }
+
+    /// The point at a moment. The same moment is marked in all charts, and a
+    /// chart can have no point there.
+    pub fn mark(&self, unit: Unit, points: &Points, frame: &Frame, at: i64) -> Option<Mark> {
+        let (at, value) = points.iter().find(|p| p.0 == at).copied()?;
+        Some(Mark {
+            x: frame.x(at),
+            y: self.y(value),
+            value: unit.text(value),
+            time: frame.moment(at),
+        })
     }
 }
 
@@ -430,6 +477,11 @@ mod tests {
         let shown: Vec<&NodeCapacity> = nodes.iter().collect();
         assert_eq!(usage_now(&usage, &shown), Some((1.0, 2.0)));
         assert_eq!(missing_count(&usage, &shown), 1);
+        assert_eq!(
+            missing_text(&usage, &shown).as_deref(),
+            Some("⚠ In use leaves out nodes that report no metrics: 1 of 2")
+        );
+        assert_eq!(missing_text(&usage, &shown[..1]), None);
         assert_eq!(usage_now(&usage, &shown[1..]), None);
         let history = History {
             nodes: ["a", "c"]
@@ -443,6 +495,17 @@ mod tests {
         };
         assert_eq!(points_of(Some(&history), &shown, |n| &n.cpu), [(0, 1.0)]);
         assert!(points_of(None, &shown, |n| &n.cpu).is_empty());
+    }
+
+    #[test]
+    fn the_history_stands_in_for_unknown_current_usage() {
+        let cpu = vec![(0, 1.0), (60, 2.0)];
+        let none = Points::new();
+        assert_eq!(
+            latest_usage(Some((3.0, 4.0)), &cpu, &none),
+            (Some(3.0), Some(4.0))
+        );
+        assert_eq!(latest_usage(None, &cpu, &none), (Some(2.0), None));
     }
 
     #[test]
@@ -482,6 +545,13 @@ mod tests {
         assert_eq!(labels, ["0 GiB", "1 GiB", "2 GiB", "3 GiB", "4 GiB"]);
         assert_eq!((plot.ticks[0].y, plot.ticks[4].y), (100.0, 0.0));
         assert_eq!(plot.last.as_deref(), Some("4.0 GiB"));
+        let mark = plot.mark(Unit::Bytes, &points, &frame, 60).unwrap();
+        assert_eq!((mark.x, mark.y), (frame.x(60), 0.0));
+        assert_eq!(
+            (mark.value.as_str(), mark.time.as_str()),
+            ("4.0 GiB", "Thu 00:01")
+        );
+        assert_eq!(plot.mark(Unit::Bytes, &points, &frame, 61), None);
         assert_eq!(
             plot.summary,
             "Memory from 1 Jan 00:00 to 1 Jan 01:00: lowest 2.0 GiB, highest 4.0 GiB. \

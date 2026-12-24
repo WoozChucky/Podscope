@@ -4,7 +4,8 @@
 use dioxus::prelude::*;
 use podscope_core::charts::{
     in_namespaces, node_rows as rows_of_nodes, pod_rows as rows_of_pods, record_history,
-    sparkline_heights, usage_series, Samples, UsageRow, NODE_PREFIX, POD_PREFIX, POLL,
+    sparkline_heights, table_error_text, usage_series, Samples, UsageRow, NODE_PREFIX, POD_PREFIX,
+    POLL,
 };
 
 use crate::k8s::ClusterConn;
@@ -78,7 +79,7 @@ pub fn MetricsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
                 div { class: "dim node-resource-hint", "Trends are sampled while this page is open; metrics-server may return the same sample on multiple polls. For historical node charts, open a node and select Metrics." }
                 div { class: "ov-section-title", "Nodes" }
                 if let Some(e) = &node_error {
-                    div { class: "page-error", if nodes_loaded() { "Showing last successful node sample. " } "Node metrics: {e}" }
+                    div { class: "page-error", {table_error_text("node", e, nodes_loaded())} }
                 } else if !nodes_loaded() {
                     LoadingIndicator { message: "Loading node metrics…".to_string() }
                 }
@@ -105,7 +106,7 @@ pub fn MetricsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
 
                 div { class: "ov-section-title", "Pods" }
                 if let Some(e) = &pod_error {
-                    div { class: "page-error", if pods_loaded() { "Showing last successful pod sample. " } "Pod metrics: {e}" }
+                    div { class: "page-error", {table_error_text("pod", e, pods_loaded())} }
                 } else if !pods_loaded() {
                     LoadingIndicator { message: "Loading pod metrics…".to_string() }
                 }

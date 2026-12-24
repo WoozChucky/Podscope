@@ -1,7 +1,7 @@
 //! Historical pod CPU and memory from Prometheus, independent of metrics-server.
 
 use dioxus::prelude::*;
-use podscope_core::charts::{fetch_pod_history, HISTORY_REFRESH};
+use podscope_core::charts::{fetch_pod_history, history_error_text, HISTORY_REFRESH};
 use podscope_observability::pod_history::History;
 
 use crate::k8s::ClusterConn;
@@ -42,7 +42,7 @@ pub fn PodMetricsHistory(conn: ClusterConn, namespace: String, name: String) -> 
                 LoadingIndicator { message: "Loading historical pod metrics…".to_string() }
             }
             if let Some(error) = error {
-                div { class: "drawer-tab-error", if history.is_some() { "Showing last successful history. " } "History refresh failed: {error}" }
+                div { class: "drawer-tab-error", {history_error_text(&error, history.is_some())} }
             }
             if let Some(history) = history {
                 div { class: "dim node-resource-hint", "Source: {history.source}" }

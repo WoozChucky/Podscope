@@ -4,12 +4,13 @@ use std::rc::Rc;
 
 use dioxus::prelude::*;
 use podscope_core::cost_view::{
-    bucket_tick, efficiency_detail, efficiency_note, fetch, fmt_age, fmt_if_measured, fmt_percent,
-    fmt_tick, fmt_usd, is_over, known_provider, moved, namespace_label, no_cost_text,
-    node_prices_note, parse_rate, provider_hint, provider_label, reading_text, refresh_after,
-    save_settings, stack, stats, table_rows, totals_note, view, window_label, Chart, Column, Entry,
-    Figures, RateTexts, Readout, Request, Series, Slots, Sort, View, FAILURES_BEFORE_SEARCH,
-    INSTALL_URL, MAX_DISCOUNT, NAMED, OVER_MARK, OVER_REQUESTS, PROVIDERS, RETRY,
+    bucket_tick, efficiency_detail, efficiency_note, efficiency_text, fetch, fmt_age,
+    fmt_if_measured, fmt_percent, fmt_tick, fmt_usd, is_over, known_provider, moved,
+    namespace_label, no_cost_text, node_prices_note, parse_rate, provider_hint, provider_label,
+    reading_text, refresh_after, refresh_text, save_settings, stack, stats, table_rows,
+    totals_note, view, window_label, Chart, Column, Entry, Figures, RateTexts, Readout, Request,
+    Series, Slots, Sort, View, FAILURES_BEFORE_SEARCH, INSTALL_URL, MAX_DISCOUNT, NAMED, OVER_MARK,
+    OVER_REQUESTS, PROVIDERS, RETRY,
 };
 
 use crate::cost::{self, estimate, Detection};
@@ -117,7 +118,6 @@ pub fn CostMonitoringPage(conn: ClusterConn) -> Element {
             request.with_mut(|r| r.window = name);
         }
     };
-    let refresh_minutes = refresh_after(request().window).as_secs() / 60;
     let on_retry = move |()| {
         // With figures on screen the problem still explains their age.
         if figures.peek().is_none() {
@@ -174,7 +174,7 @@ pub fn CostMonitoringPage(conn: ClusterConn) -> Element {
                     "Include idle capacity"
                 }
                 div { class: "toolbar-spacer" }
-                span { class: "toolbar-meta", "Refreshed every {refresh_minutes} minutes" }
+                span { class: "toolbar-meta", "{refresh_text(window)}" }
                 button {
                     r#type: "button",
                     class: "btn",
@@ -373,10 +373,10 @@ fn Efficiency(value: Option<f64>) -> Element {
     rsx! {
         match value {
             Some(value) if is_over(value) => rsx! {
-                span { class: "cost-over", title: OVER_REQUESTS, "{OVER_MARK} {fmt_percent(value)}" }
+                span { class: "cost-over", title: OVER_REQUESTS, "{efficiency_text(Some(value))}" }
             },
-            Some(value) => rsx! { "{fmt_percent(value)}" },
-            None => rsx! { span { class: "dim", "—" } },
+            Some(_) => rsx! { "{efficiency_text(value)}" },
+            None => rsx! { span { class: "dim", "{efficiency_text(value)}" } },
         }
     }
 }

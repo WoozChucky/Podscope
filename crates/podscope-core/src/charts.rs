@@ -254,7 +254,41 @@ pub fn capacity_reference(
     ))
 }
 
+/// Says that the history of a node or pod could not be read, and whether an
+/// older one is still shown.
+pub fn history_error_text(error: &str, has_history: bool) -> String {
+    let shown = if has_history {
+        "Showing last successful history. "
+    } else {
+        ""
+    };
+    format!("{shown}History refresh failed: {error}")
+}
+
 // -------------------------------------------------------- current usage ---
+
+/// Says that the current usage of a node could not be read, and whether an
+/// older sample is still shown.
+pub fn sample_error_text(error: &str, has_sample: bool) -> String {
+    let shown = if has_sample {
+        "Showing last successful sample. "
+    } else {
+        ""
+    };
+    format!("{shown}Current metrics unavailable: {error}")
+}
+
+/// Says that the usage of all objects of a `kind`, "node" or "pod", could not
+/// be read, and whether an older sample is still shown.
+pub fn table_error_text(kind: &str, error: &str, has_sample: bool) -> String {
+    let shown = if has_sample {
+        format!("Showing last successful {kind} sample. ")
+    } else {
+        String::new()
+    };
+    let name = if kind == "node" { "Node" } else { "Pod" };
+    format!("{shown}{name} metrics: {error}")
+}
 
 /// Samples kept per object for the locally sampled sparklines.
 pub const HISTORY_LEN: usize = 60;
@@ -558,6 +592,31 @@ mod tests {
             (Some(metrics::fmt_cpu(1.0)), Some(metrics::fmt_cpu(2.0)))
         );
         assert_eq!(last_and_peak(&[], metrics::fmt_cpu), (None, None));
+    }
+
+    #[test]
+    fn errors_say_when_older_values_are_shown() {
+        assert_eq!(
+            history_error_text("down", true),
+            "Showing last successful history. History refresh failed: down"
+        );
+        assert_eq!(
+            history_error_text("down", false),
+            "History refresh failed: down"
+        );
+        assert_eq!(
+            sample_error_text("down", true),
+            "Showing last successful sample. Current metrics unavailable: down"
+        );
+        assert_eq!(
+            sample_error_text("down", false),
+            "Current metrics unavailable: down"
+        );
+        assert_eq!(
+            table_error_text("node", "down", true),
+            "Showing last successful node sample. Node metrics: down"
+        );
+        assert_eq!(table_error_text("pod", "down", false), "Pod metrics: down");
     }
 
     #[test]

@@ -48,12 +48,19 @@ pub fn refresh_after(window: &str) -> Duration {
     })
 }
 
+/// How often the figures of a window are read, for the toolbar.
+pub fn refresh_text(window: &str) -> String {
+    let minutes = refresh_after(window).as_secs() / 60;
+    format!("Refreshed every {minutes} minutes")
+}
+
 /// What the page is asking for. A new round starts over with the same window.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Request {
     pub window: &'static str,
     pub round: u32,
 }
+
 /// Read the figures for a window from a detected source.
 pub async fn fetch(
     client: &kube::Client,
@@ -173,6 +180,15 @@ pub fn stats(figures: &Figures, include_idle: bool) -> Stats {
         } else {
             estimate::QUALIFIER
         },
+    }
+}
+
+/// An efficiency as text, with a mark when it is over 100%.
+pub fn efficiency_text(efficiency: Option<f64>) -> String {
+    match efficiency {
+        Some(value) if is_over(value) => format!("{OVER_MARK} {}", fmt_percent(value)),
+        Some(value) => fmt_percent(value),
+        None => "—".to_string(),
     }
 }
 
@@ -1048,6 +1064,24 @@ mod tests {
         assert!(!is_over(1.0));
         assert!(!is_over(1.004), "shown as 100%");
         assert!(is_over(1.01));
+    }
+
+    #[test]
+    fn an_efficiency_is_marked_when_it_is_over() {
+        assert_eq!(efficiency_text(Some(1.2)), format!("{OVER_MARK} 120%"));
+        assert_eq!(efficiency_text(Some(1.0)), "100%");
+        assert_eq!(efficiency_text(None), "—");
+    }
+
+    #[test]
+    fn longer_windows_are_read_less_often() {
+        for (window, text) in [
+            ("24h", "Refreshed every 5 minutes"),
+            ("7d", "Refreshed every 15 minutes"),
+            ("30d", "Refreshed every 30 minutes"),
+        ] {
+            assert_eq!(refresh_text(window), text);
+        }
     }
 
     #[test]
