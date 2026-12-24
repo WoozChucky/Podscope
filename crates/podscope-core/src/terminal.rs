@@ -21,7 +21,7 @@ pub const DEFAULT_ROWS: usize = 30;
 /// Lines kept in the main screen's scrollback buffer.
 pub const SCROLLBACK: usize = 1000;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Debug, Copy, PartialEq, Eq)]
 pub struct Color {
     pub r: u8,
     pub g: u8,
@@ -38,18 +38,26 @@ impl Color {
         Self { r, g, b }
     }
 
-    /// The 16 ANSI colors, using the standard bright palette for 8..=15.
+    /// The bright one of an ANSI color, for bold text. Other colors stay as
+    /// they are, as in xterm.
+    fn bright(self) -> Self {
+        let base = (0..8).find(|index| Self::ansi(*index) == self);
+        base.map_or(self, |index| Self::ansi(index + 8))
+    }
+
+    /// The 16 ANSI colors, using the standard bright palette for 8..=15. All
+    /// but black can be read on the background of the terminal.
     fn ansi(idx: u8) -> Self {
         const PALETTE: [Color; 16] = [
             Color::rgb(0x00, 0x00, 0x00), // black
-            Color::rgb(0xaa, 0x00, 0x00), // red
+            Color::rgb(0xd1, 0x3c, 0x3c), // red
             Color::rgb(0x00, 0xaa, 0x00), // green
             Color::rgb(0xaa, 0x55, 0x00), // yellow (brown on classic VGA)
-            Color::rgb(0x00, 0x33, 0xaa), // blue
-            Color::rgb(0xaa, 0x00, 0xaa), // magenta
+            Color::rgb(0x33, 0x77, 0xdd), // blue
+            Color::rgb(0xbb, 0x3f, 0xbb), // magenta
             Color::rgb(0x00, 0xaa, 0xaa), // cyan
             Color::rgb(0xaa, 0xaa, 0xaa), // white (light gray)
-            Color::rgb(0x55, 0x55, 0x55), // bright black (gray)
+            Color::rgb(0x77, 0x77, 0x77), // bright black (gray)
             Color::rgb(0xff, 0x55, 0x55), // bright red
             Color::rgb(0x55, 0xff, 0x55), // bright green
             Color::rgb(0xff, 0xff, 0x55), // bright yellow
@@ -450,15 +458,7 @@ impl vte::Perform for Screen {
                 let mut bg = self.bg;
                 let mut flags = 0u8;
                 if self.bold {
-                    // Bright variants of the base ANSI colors; 256/truecolor
-                    // colors are left as-is (xterm does the same).
-                    if fg.r < 128 && fg.g < 128 && fg.b < 128 {
-                        fg = Color::true24(
-                            fg.r.saturating_add(128),
-                            fg.g.saturating_add(128),
-                            fg.b.saturating_add(128),
-                        );
-                    }
+                    fg = fg.bright();
                     flags |= 1;
                 }
                 if self.underline {
@@ -1094,6 +1094,47 @@ mod tests {
         let text = |row: &[Cell]| row.iter().map(|cell| cell.ch).collect::<String>();
         let rows = screen.visible_rows();
         rows.iter().map(|row| text(row).trim_end().into()).collect()
+    }
+
+    fn color_after(codes: &str) -> Color {
+        let mut screen = Screen::new(10, 4);
+        let input = format!("\x1b[{codes}mx");
+        vte::Parser::new().advance(&mut screen, input.as_bytes());
+        screen.visible_rows()[0][0].fg
+    }
+
+    #[test]
+    fn bold_text_has_the_bright_color() {
+        for color in 0..8 {
+            let bright = color_after(&format!("{}", 90 + color));
+            assert_eq!(color_after(&format!("1;{}", 30 + color)), bright);
+        }
+        // Colors that a program mixed itself stay as they are.
+        let mixed = Color::rgb(10, 20, 30);
+        assert_eq!(color_after("1;38;2;10;20;30"), mixed);
+        assert_eq!(color_after("1;38;5;17"), color_after("38;5;17"));
+    }
+
+    #[test]
+    fn every_color_but_black_can_be_read() {
+        let brightness = |color: Color| {
+            let part = |value: u8| {
+                let value = f64::from(value) / 255.0;
+                match value <= 0.03928 {
+                    true => value / 12.92,
+                    false => ((value + 0.055) / 1.055).powf(2.4),
+                }
+            };
+            0.2126 * part(color.r) + 0.7152 * part(color.g) + 0.0722 * part(color.b)
+        };
+        let background = brightness(Cell::default().bg) + 0.05;
+        for code in (31..=37).chain(91..=97) {
+            let contrast = (brightness(color_after(&code.to_string())) + 0.05) / background;
+            assert!(
+                contrast >= 3.0,
+                "color {code} has a contrast of {contrast:.1}"
+            );
+        }
     }
 
     #[test]
