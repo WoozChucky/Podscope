@@ -8,9 +8,9 @@
 //! A front end keeps the model where its toolkit wants state to be, with a
 //! [`Runner`] beside it, and passes on the messages of the [`Inbox`]:
 //!
-//! 1. Call `update` with a message of the user or a batch from the inbox.
-//! 2. Give the context to [`Runner::run`], and do the requests it returns.
-//! 3. Draw.
+//! 1. Once, call [`Runner::start`].
+//! 2. Give messages of the user and batches of the inbox to [`Runner::step`].
+//! 3. Do the requests to the window that both return, then draw.
 //!
 //! Dropping the runner cancels the work of the part, except for changes that
 //! were started with [`Context::finish`].
@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
 use futures::channel::mpsc;
@@ -37,6 +37,10 @@ pub trait Model: 'static {
     fn start(&mut self, cx: &mut Context<Self>);
 
     fn update(&mut self, message: Self::Message, cx: &mut Context<Self>);
+
+    /// Brings what is derived from the state up to date. Called once after all
+    /// messages of a batch, before drawing.
+    fn settle(&mut self) {}
 }
 
 type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -46,6 +50,7 @@ enum Effect<M> {
     Start(&'static str, Work<M>),
     Stop(&'static str),
     Finish(Work<M>),
+    Save(Box<dyn FnOnce()>),
 }
 
 /// What an update wants to happen next.
@@ -108,6 +113,36 @@ impl<T: Model + ?Sized> Context<T> {
         })));
     }
 
+    /// Writes to the settings, in the order of the calls.
+    pub fn save(&mut self, write: impl FnOnce() + 'static) {
+        self.effects.push(Effect::Save(Box::new(write)));
+    }
+
+    /// Updates a part inside this one. Its messages come back through `wrap`,
+    /// and `ask` turns its requests into those of this part.
+    pub fn part<P: Model>(
+        &mut self,
+        wrap: fn(P::Message) -> T::Message,
+        ask: fn(P::Request) -> T::Request,
+        update: impl FnOnce(&mut Context<P>),
+    ) {
+        let mut inner = Context::default();
+        update(&mut inner);
+        let outer = move |work: Work<P::Message>| -> Work<T::Message> {
+            Box::new(move |out: Out<T::Message>| {
+                work(Out(Arc::new(move |message| out.send(wrap(message)))))
+            })
+        };
+        self.effects
+            .extend(inner.effects.into_iter().map(|effect| match effect {
+                Effect::Start(name, work) => Effect::Start(name, outer(work)),
+                Effect::Stop(name) => Effect::Stop(name),
+                Effect::Finish(work) => Effect::Finish(outer(work)),
+                Effect::Save(write) => Effect::Save(write),
+            }));
+        self.requests.extend(inner.requests.into_iter().map(ask));
+    }
+
     /// Asks the window for something.
     pub fn request(&mut self, request: T::Request) {
         self.requests.push(request);
@@ -128,6 +163,11 @@ impl<T: Model + ?Sized> Context<T> {
         self.effects.iter().filter(is_change).count()
     }
 
+    /// The requests so far, for a part to handle those of a part inside it.
+    pub(crate) fn requests_mut(&mut self) -> &mut Vec<T::Request> {
+        &mut self.requests
+    }
+
     /// Takes the requests to the window.
     pub fn take_requests(&mut self) -> Vec<T::Request> {
         std::mem::take(&mut self.requests)
@@ -135,7 +175,7 @@ impl<T: Model + ?Sized> Context<T> {
 }
 
 /// Where work sends its messages.
-pub struct Out<M>(mpsc::UnboundedSender<M>);
+pub struct Out<M>(Arc<dyn Fn(M) -> bool + Send + Sync>);
 
 impl<M> Clone for Out<M> {
     fn clone(&self) -> Self {
@@ -146,7 +186,7 @@ impl<M> Clone for Out<M> {
 impl<M> Out<M> {
     /// Returns whether the part is still there.
     pub fn send(&self, message: M) -> bool {
-        self.0.unbounded_send(message).is_ok()
+        (self.0)(message)
     }
 }
 
@@ -175,14 +215,38 @@ impl<M: Send + 'static> Runner<M> {
     pub fn new() -> (Self, Inbox<M>) {
         let (sender, receiver) = mpsc::unbounded();
         let runner = Self {
-            out: Out(sender),
+            out: Out(Arc::new(move |message| {
+                sender.unbounded_send(message).is_ok()
+            })),
             tasks: HashMap::new(),
         };
         (runner, Inbox(receiver))
     }
 
+    /// Starts the work of a new part.
+    pub fn start<T: Model<Message = M>>(&mut self, model: &mut T) -> Vec<T::Request> {
+        let mut cx = Context::default();
+        model.start(&mut cx);
+        model.settle();
+        self.run(cx)
+    }
+
+    /// Brings the part up to date with these messages.
+    pub fn step<T: Model<Message = M>>(
+        &mut self,
+        model: &mut T,
+        messages: impl IntoIterator<Item = M>,
+    ) -> Vec<T::Request> {
+        let mut cx = Context::default();
+        for message in messages {
+            model.update(message, &mut cx);
+        }
+        model.settle();
+        self.run(cx)
+    }
+
     /// Does what an update left in `cx` and returns the requests to the window.
-    pub fn run<T: Model<Message = M>>(&mut self, mut cx: Context<T>) -> Vec<T::Request> {
+    fn run<T: Model<Message = M>>(&mut self, mut cx: Context<T>) -> Vec<T::Request> {
         for effect in cx.effects.drain(..) {
             match effect {
                 Effect::Start(name, work) => {
@@ -196,6 +260,7 @@ impl<M: Send + 'static> Runner<M> {
                         task.abort();
                     }
                 }
+                Effect::Save(write) => write(),
                 Effect::Finish(work) => {
                     handle().spawn(work(self.out.clone()));
                 }
@@ -275,35 +340,18 @@ mod tests {
         }
     }
 
-    fn step(
-        model: &mut Counter,
-        runner: &mut Runner<Message>,
-        messages: Vec<Message>,
-    ) -> Vec<&'static str> {
-        let mut cx = Context::default();
-        for message in messages {
-            model.update(message, &mut cx);
-        }
-        runner.run(cx)
-    }
-
     #[test]
     fn work_comes_back_as_messages() {
         let (mut runner, mut inbox) = Runner::new();
-        let (mut model, mut cx) = (Counter::default(), Context::default());
-        model.start(&mut cx);
-        assert_eq!(cx.started(), ["count"]);
-        runner.run(cx);
+        let mut model = Counter::default();
+        runner.start(&mut model);
         while model.total < 6 {
             let batch = futures::executor::block_on(inbox.next_batch()).unwrap();
-            step(&mut model, &mut runner, batch);
+            runner.step(&mut model, batch);
         }
-        assert_eq!(
-            step(&mut model, &mut runner, vec![Message::Restart]),
-            ["restarted"]
-        );
+        assert_eq!(runner.step(&mut model, [Message::Restart]), ["restarted"]);
         let batch = futures::executor::block_on(inbox.next_batch()).unwrap();
-        step(&mut model, &mut runner, batch);
+        runner.step(&mut model, batch);
         assert_eq!(model.total, 106);
     }
 

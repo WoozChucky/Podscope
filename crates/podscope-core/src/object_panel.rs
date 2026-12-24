@@ -1,0 +1,507 @@
+//! What a page does with one object of its table: the details beside the table,
+//! the commands of the menu, and the dialogs they open.
+
+use anyhow::Result;
+use podscope_kube::portforward::{self, ForwardRequest};
+use podscope_kube::{manifest, related};
+
+use crate::actions::Action;
+use crate::dock::DockRequest;
+use crate::k8s::ClusterConn;
+use crate::model::{Context, Model};
+use crate::object_menu::{
+    self, fetch_values, first_port, kind_of, local_port, service_forward, Command, DetailTab,
+    Entry, Jump, ObjectRequest, ValueEntry, What,
+};
+use crate::rows::RowView;
+use crate::workspace::AskSeed;
+
+/// An outcome to show above the table: whether it is good news, and the text.
+pub type Status = Option<(bool, String)>;
+
+/// The YAML of an object in the editor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Editing {
+    pub row: RowView,
+    /// The text the editor starts with: the whole object, not the one shown in
+    /// the table.
+    pub initial: String,
+    pub error: Option<String>,
+    pub busy: bool,
+}
+
+impl Editing {
+    pub fn title(&self) -> String {
+        format!("Edit YAML — {}/{}", kind_of(&self.row), self.row.name)
+    }
+}
+
+/// The values of a ConfigMap or Secret. Those of a Secret are fetched when this
+/// opens, and hidden until asked for.
+#[derive(Clone, PartialEq)]
+pub struct Values {
+    pub secret: bool,
+    pub namespace: String,
+    pub name: String,
+    /// `None` while they are loading.
+    pub entries: Option<Result<Vec<ValueEntry>, String>>,
+}
+
+pub struct ObjectPanel {
+    conn: ClusterConn,
+    /// The dock and Ask AI are only in the main window.
+    main_window: bool,
+    pub status: Status,
+    /// The object whose details are open.
+    pub selected: Option<RowView>,
+    pub tab: DetailTab,
+    pub confirming: Option<(RowView, Action)>,
+    pub editing: Option<Editing>,
+    pub forwarding: Option<ForwardRequest>,
+    pub values: Option<Values>,
+    /// Counts the times the editor was asked for or cancelled, to tell the
+    /// outcome for the text in it from that for an earlier one.
+    edit_session: u32,
+    /// Counts the times values were asked for, so that late ones of another
+    /// object are not shown.
+    values_session: u32,
+}
+
+pub enum PanelMessage {
+    /// Open the details of an object.
+    Open(RowView),
+    CloseDetails,
+    SelectTab(DetailTab),
+    /// A command of the menu of an object of `group`/`kind`.
+    Run {
+        group: String,
+        kind: String,
+        row: RowView,
+        command: Command,
+    },
+    Status(Status),
+    PodFound(Result<(String, String)>),
+    Confirm(Action),
+    CancelConfirm,
+    /// The change is done, or has failed.
+    Changed(Result<String>),
+    EditorLoaded(u32, RowView, Result<String>),
+    ApplyEdit(String),
+    Edited(u32, Result<String>),
+    CancelEdit,
+    ForwardReady(Result<ForwardRequest>),
+    StartForward(ForwardRequest),
+    CancelForward,
+    ValuesLoaded(u32, Result<Vec<ValueEntry>, String>),
+    CloseValues,
+}
+
+#[derive(Clone, Debug)]
+pub enum PanelRequest {
+    Jump(Jump),
+    AskAi(AskSeed),
+    OpenDock(DockRequest),
+    /// Show only these namespaces in the whole cluster tab.
+    PickNamespaces(Vec<String>),
+    Copy(String),
+    OpenUrl(String),
+    /// Something changed in the cluster, so that the table should be read again.
+    Refresh,
+}
+
+fn describe(result: &Result<String>) -> (bool, String) {
+    match result {
+        Ok(text) => (true, text.clone()),
+        Err(e) => (false, format!("{e:#}")),
+    }
+}
+
+impl ObjectPanel {
+    pub fn new(conn: ClusterConn, main_window: bool) -> Self {
+        Self {
+            conn,
+            main_window,
+            status: None,
+            selected: None,
+            tab: DetailTab::default(),
+            confirming: None,
+            editing: None,
+            forwarding: None,
+            values: None,
+            edit_session: 0,
+            values_session: 0,
+        }
+    }
+
+    /// The menu of an object.
+    pub fn menu(&self, group: &str, kind: &str, row: &RowView) -> Vec<Entry> {
+        object_menu::entries(
+            &self.conn.context.name,
+            &self.conn.discovery,
+            group,
+            kind,
+            row,
+            self.main_window,
+        )
+    }
+
+    fn open(&mut self, row: RowView) {
+        self.status = None;
+        self.tab = DetailTab::Summary;
+        self.selected = Some(row);
+    }
+
+    fn command(
+        &mut self,
+        group: String,
+        kind: String,
+        row: RowView,
+        command: Command,
+        cx: &mut Context<Self>,
+    ) {
+        let (namespace, name) = (row.namespace.clone(), row.name.clone());
+        self.status = None;
+        match command {
+            Command::Details => self.open(row),
+            Command::Request(what) => self.dialog(ObjectRequest { row, what }, cx),
+            Command::Logs(container) => cx.request(PanelRequest::OpenDock(DockRequest::Logs {
+                namespace,
+                pod: name,
+                container,
+            })),
+            Command::Terminal(container) => {
+                cx.request(PanelRequest::OpenDock(DockRequest::Terminal {
+                    namespace,
+                    pod: name,
+                    container,
+                }));
+            }
+            Command::LogsOfOnePod => {
+                let client = self.conn.client.clone();
+                cx.start("pod of a workload", move |out| async move {
+                    let pod = related::one_pod_of(&client, &group, &kind, &row.object).await;
+                    out.send(PanelMessage::PodFound(pod.map(|pod| related::pod_id(&pod))));
+                });
+            }
+            Command::Events => cx.request(PanelRequest::OpenDock(DockRequest::Events {
+                namespace,
+                kind,
+                name,
+            })),
+            Command::Jump(jump) => cx.request(PanelRequest::Jump(jump)),
+            // Only the main window has a choice of namespaces.
+            Command::OnlyNamespace if !self.main_window => {}
+            Command::OnlyNamespace => {
+                self.status = Some((true, format!("Showing only namespace {name}.")));
+                cx.request(PanelRequest::PickNamespaces(vec![name]));
+            }
+            Command::Copy(text) => cx.request(PanelRequest::Copy(text)),
+            Command::OpenUrl(url) => cx.request(PanelRequest::OpenUrl(url)),
+            Command::AskAi(seed) => cx.request(PanelRequest::AskAi(seed)),
+        }
+    }
+
+    fn dialog(&mut self, request: ObjectRequest, cx: &mut Context<Self>) {
+        let ObjectRequest { row, what } = request;
+        let client = self.conn.client.clone();
+        match what {
+            What::Act(action) => self.confirming = Some((row, action)),
+            What::Values => {
+                let secret = kind_of(&row) == "Secret";
+                let (namespace, name) = (row.namespace, row.name);
+                self.values = Some(Values {
+                    secret,
+                    namespace: namespace.clone(),
+                    name: name.clone(),
+                    entries: None,
+                });
+                self.values_session += 1;
+                let session = self.values_session;
+                cx.start("values", move |out| async move {
+                    let values = fetch_values(&client, secret, &namespace, &name).await;
+                    out.send(PanelMessage::ValuesLoaded(session, values));
+                });
+            }
+            What::ForwardPod => {
+                let port = first_port(&row).unwrap_or(8080);
+                self.forwarding = Some(ForwardRequest {
+                    namespace: row.namespace,
+                    pod: row.name,
+                    local_port: local_port(port),
+                    pod_port: port,
+                });
+            }
+            What::ForwardService(index) => cx.start("pod of a service", move |out| async move {
+                let forward = service_forward(&client, &row, index).await;
+                out.send(PanelMessage::ForwardReady(forward));
+            }),
+            What::EditYaml => {
+                self.edit_session += 1;
+                let session = self.edit_session;
+                cx.start("yaml", move |out| async move {
+                    let yaml = manifest::fetch_yaml(&client, &row.object).await;
+                    out.send(PanelMessage::EditorLoaded(session, row, yaml));
+                });
+            }
+        }
+    }
+
+    fn confirm(&mut self, action: Action, cx: &mut Context<Self>) {
+        let Some((row, _)) = self.confirming.take() else {
+            return;
+        };
+        self.status = (action == Action::Drain).then(|| {
+            let text = format!("Draining node {}. This can take two minutes.", row.name);
+            (true, text)
+        });
+        let client = self.conn.client.clone();
+        cx.finish(
+            &self.conn.context.name,
+            async move { podscope_kube::actions::run_action_on(&client, &row.object, action).await },
+            describe,
+            PanelMessage::Changed,
+        );
+    }
+
+    fn start_forward(&mut self, forward: ForwardRequest, cx: &mut Context<Self>) {
+        self.forwarding = None;
+        let client = self.conn.client.clone();
+        let cluster = self.conn.context.name.clone();
+        let started = async move {
+            let ForwardRequest {
+                namespace,
+                pod,
+                local_port,
+                pod_port,
+            } = forward;
+            let info =
+                portforward::start(&client, &cluster, &namespace, &pod, local_port, pod_port)
+                    .await?;
+            Ok(format!(
+                "Forwarding 127.0.0.1:{} → {}/{}:{}",
+                info.local_port, info.namespace, info.pod, info.pod_port
+            ))
+        };
+        cx.finish(&self.conn.context.name, started, describe, |result| {
+            PanelMessage::Status(Some(describe(&result)))
+        });
+    }
+
+    fn edited(&mut self, session: u32, result: Result<String>, cx: &mut Context<Self>) {
+        let editing = self.editing.as_mut();
+        let editing = editing.filter(|_| self.edit_session == session);
+        match (result, editing) {
+            (Ok(text), editing) => {
+                if editing.is_some() {
+                    self.editing = None;
+                }
+                self.status = Some((true, text));
+                cx.request(PanelRequest::Refresh);
+            }
+            (Err(e), Some(editing)) => {
+                editing.busy = false;
+                editing.error = Some(format!("{e:#}"));
+            }
+            (Err(e), None) => self.status = Some((false, format!("{e:#}"))),
+        }
+    }
+}
+
+impl Model for ObjectPanel {
+    type Message = PanelMessage;
+    type Request = PanelRequest;
+
+    fn start(&mut self, _: &mut Context<Self>) {}
+
+    fn update(&mut self, message: PanelMessage, cx: &mut Context<Self>) {
+        match message {
+            PanelMessage::Open(row) => self.open(row),
+            PanelMessage::CloseDetails => self.selected = None,
+            PanelMessage::SelectTab(tab) => self.tab = tab,
+            PanelMessage::Run {
+                group,
+                kind,
+                row,
+                command,
+            } => self.command(group, kind, row, command, cx),
+            PanelMessage::Status(status) => self.status = status,
+            PanelMessage::PodFound(Ok((namespace, pod))) => {
+                cx.request(PanelRequest::OpenDock(DockRequest::Logs {
+                    namespace,
+                    pod,
+                    container: None,
+                }));
+            }
+            PanelMessage::PodFound(Err(e)) => self.status = Some((false, format!("{e:#}"))),
+            PanelMessage::Confirm(action) => self.confirm(action, cx),
+            PanelMessage::CancelConfirm => self.confirming = None,
+            PanelMessage::Changed(result) => {
+                self.status = Some(describe(&result));
+                cx.request(PanelRequest::Refresh);
+            }
+            // Another object was chosen in the meantime.
+            PanelMessage::EditorLoaded(session, ..) if session != self.edit_session => {}
+            PanelMessage::EditorLoaded(_, row, Ok(initial)) => {
+                self.editing = Some(Editing {
+                    row,
+                    initial,
+                    error: None,
+                    busy: false,
+                });
+            }
+            PanelMessage::EditorLoaded(_, _, Err(e)) => {
+                self.status = Some((false, format!("Could not load the object: {e:#}")));
+            }
+            PanelMessage::ApplyEdit(yaml) => {
+                let Some(editing) = &mut self.editing else {
+                    return;
+                };
+                editing.error = None;
+                editing.busy = true;
+                let session = self.edit_session;
+                let client = self.conn.client.clone();
+                cx.finish(
+                    &self.conn.context.name,
+                    async move { manifest::update(&client, &yaml, None).await },
+                    describe,
+                    move |result| PanelMessage::Edited(session, result),
+                );
+            }
+            PanelMessage::Edited(session, result) => self.edited(session, result, cx),
+            PanelMessage::CancelEdit => {
+                self.edit_session += 1;
+                self.editing = None;
+            }
+            PanelMessage::ForwardReady(Ok(forward)) => self.forwarding = Some(forward),
+            PanelMessage::ForwardReady(Err(e)) => self.status = Some((false, format!("{e:#}"))),
+            PanelMessage::StartForward(forward) => self.start_forward(forward, cx),
+            PanelMessage::CancelForward => self.forwarding = None,
+            PanelMessage::ValuesLoaded(session, entries) => {
+                let values = self.values.as_mut();
+                if let Some(values) = values.filter(|_| self.values_session == session) {
+                    values.entries = Some(entries);
+                }
+            }
+            PanelMessage::CloseValues => {
+                self.values = None;
+                cx.stop("values");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::test_support::{conn, row};
+
+    fn send(panel: &mut ObjectPanel, message: PanelMessage) -> Context<ObjectPanel> {
+        let mut cx = Context::default();
+        panel.update(message, &mut cx);
+        cx
+    }
+
+    fn run(panel: &mut ObjectPanel, command: Command) -> Context<ObjectPanel> {
+        let message = PanelMessage::Run {
+            group: String::new(),
+            kind: "Pod".into(),
+            row: row("shop", "web"),
+            command,
+        };
+        send(panel, message)
+    }
+
+    #[test]
+    fn an_action_asks_before_it_changes_anything() {
+        let mut panel = ObjectPanel::new(conn(), true);
+        let cx = run(&mut panel, Command::Request(What::Act(Action::Delete)));
+        assert_eq!(cx.changes(), 0);
+        assert!(panel.confirming.is_some());
+        assert_eq!(send(&mut panel, PanelMessage::CancelConfirm).changes(), 0);
+        // Nothing is left to confirm.
+        let cx = send(&mut panel, PanelMessage::Confirm(Action::Delete));
+        assert_eq!(cx.changes(), 0);
+
+        run(&mut panel, Command::Request(What::Act(Action::Delete)));
+        let cx = send(&mut panel, PanelMessage::Confirm(Action::Delete));
+        assert_eq!(cx.changes(), 1);
+        assert!(panel.confirming.is_none());
+        let mut cx = send(&mut panel, PanelMessage::Changed(Ok("Deleted.".into())));
+        assert_eq!(panel.status, Some((true, "Deleted.".into())));
+        assert!(matches!(cx.take_requests()[..], [PanelRequest::Refresh]));
+    }
+
+    #[test]
+    fn the_editor_ignores_what_belongs_to_an_earlier_text() {
+        let mut panel = ObjectPanel::new(conn(), true);
+        let edit = || Command::Request(What::EditYaml);
+        assert_eq!(run(&mut panel, edit()).started(), ["yaml"]);
+        run(&mut panel, edit());
+        let loaded =
+            |session| PanelMessage::EditorLoaded(session, row("shop", "web"), Ok("a".into()));
+        send(&mut panel, loaded(1));
+        assert!(panel.editing.is_none());
+        send(&mut panel, loaded(2));
+        assert_eq!(panel.editing.as_ref().unwrap().initial, "a");
+
+        let cx = send(&mut panel, PanelMessage::ApplyEdit("b".into()));
+        assert_eq!(cx.changes(), 1);
+        assert!(panel.editing.as_ref().unwrap().busy);
+        let failed = || Err(anyhow::anyhow!("no"));
+        send(&mut panel, PanelMessage::Edited(2, failed()));
+        let editing = panel.editing.clone().unwrap();
+        assert_eq!(
+            (editing.busy, editing.error.as_deref()),
+            (false, Some("no"))
+        );
+
+        // Cancelled while it was saved: the error goes above the table.
+        send(&mut panel, PanelMessage::CancelEdit);
+        send(&mut panel, PanelMessage::Edited(2, failed()));
+        assert_eq!(panel.status, Some((false, "no".into())));
+        assert!(panel.editing.is_none());
+    }
+
+    #[test]
+    fn late_values_of_another_object_are_not_shown() {
+        let mut panel = ObjectPanel::new(conn(), true);
+        let values = || Command::Request(What::Values);
+        run(&mut panel, values());
+        send(&mut panel, PanelMessage::CloseValues);
+        run(&mut panel, values());
+        send(&mut panel, PanelMessage::ValuesLoaded(1, Ok(Vec::new())));
+        assert!(panel.values.as_ref().unwrap().entries.is_none());
+        send(&mut panel, PanelMessage::ValuesLoaded(2, Ok(Vec::new())));
+        assert!(panel.values.as_ref().unwrap().entries.is_some());
+    }
+
+    #[test]
+    fn commands_that_need_the_window_are_requests() {
+        let mut panel = ObjectPanel::new(conn(), true);
+        let mut cx = run(&mut panel, Command::Logs(Some("app".into())));
+        match cx.take_requests().pop() {
+            Some(PanelRequest::OpenDock(DockRequest::Logs { pod, container, .. })) => {
+                assert_eq!((pod.as_str(), container.as_deref()), ("web", Some("app")));
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut cx = run(&mut panel, Command::Copy("web".into()));
+        assert!(matches!(&cx.take_requests()[..], [PanelRequest::Copy(text)] if text == "web"));
+    }
+
+    #[test]
+    fn a_pod_is_forwarded_from_its_first_port() {
+        let mut panel = ObjectPanel::new(conn(), true);
+        let mut pod = row("shop", "web");
+        pod.object["spec"] = json!({"containers": [{"ports": [{"containerPort": 80}]}]});
+        let request = ObjectRequest {
+            row: pod,
+            what: What::ForwardPod,
+        };
+        panel.dialog(request, &mut Context::default());
+        let forward = panel.forwarding.unwrap();
+        assert_eq!((forward.local_port, forward.pod_port), (8080, 80));
+    }
+}

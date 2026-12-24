@@ -26,10 +26,12 @@ pub mod navigation;
 pub mod node_view;
 pub mod notice;
 pub mod object_menu;
+pub mod object_panel;
 pub mod overview;
 pub mod page;
 pub mod palette;
 pub mod port_forward_view;
+pub mod resource_table;
 pub mod rows;
 pub mod terminal;
 pub mod terminal_session;
@@ -39,3 +41,6 @@ pub mod view_cache;
 pub mod watch;
 pub mod workspace;
 pub mod yaml;
+
+#[cfg(test)]
+mod test_support;
