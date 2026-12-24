@@ -6,7 +6,7 @@ use podscope_core::{actions, ansi, extensions, k8s, rows, terminal, updates};
 use podscope_integrations::{eso, flux, helm, helm_cli};
 use podscope_kube::discovery;
 use podscope_kube::portforward;
-use podscope_observability::{cost, metrics};
+use podscope_observability::cost;
 use podscope_settings as settings;
 use podscope_tools::{ai_tools, mcp_server};
 

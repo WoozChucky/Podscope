@@ -131,8 +131,8 @@ fn ClusterPageView(
         Page::Overview => rsx! {
             OverviewPage {
                 key: "{page_key}",
-                conn: ConnState::Connected { conn },
-                context: Some(context),
+                conn,
+                context,
                 on_navigate,
                 on_jump,
             }

@@ -24,6 +24,8 @@ use podscope_core::restart::restart_into;
 use podscope_core::workspace::{ConnState, Tab, ViewCloseAction};
 use podscope_settings::Theme;
 
+use crate::metrics_page::MetricsPage;
+use crate::overview::{Leave, OverviewPage};
 use crate::part::Part;
 use crate::resource_list::ResourceList;
 use crate::sidebar::Sidebar;
@@ -81,6 +83,8 @@ struct Open {
 /// What draws a page.
 enum PageView {
     Table(Entity<ResourceList>),
+    Overview(Entity<OverviewPage>),
+    Metrics(Entity<MetricsPage>),
     /// Only the web interface has it so far.
     Missing,
 }
@@ -176,7 +180,11 @@ impl Frame {
                         PageView::Table(list) => {
                             list.update(cx, |list, cx| list.send(M::Namespaces(namespaces), cx));
                         }
-                        PageView::Missing => {}
+                        PageView::Metrics(page) => {
+                            page.update(cx, |page, cx| page.show_namespaces(namespaces, cx));
+                        }
+                        // It is about the whole cluster.
+                        PageView::Overview(_) | PageView::Missing => {}
                     }
                 }
             }
@@ -209,11 +217,35 @@ impl Frame {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PageView {
+        if *page == Page::Overview {
+            return self.open_overview(conn, window, cx);
+        }
+        if *page == Page::Metrics {
+            let (conn, namespaces) = (conn.clone(), namespaces.to_vec());
+            return PageView::Metrics(cx.new(|cx| MetricsPage::new(conn, namespaces, cx)));
+        }
         if !is_table(page) {
             return PageView::Missing;
         }
         let (conn, page) = (conn.clone(), page.clone());
         PageView::Table(self.open_table(conn, page, namespaces.to_vec(), window, cx))
+    }
+
+    fn open_overview(
+        &self,
+        conn: &ClusterConn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PageView {
+        let tab = self.main.read(cx).model().tab();
+        let context = tab.map(|tab| tab.context.clone()).unwrap_or_default();
+        let page = cx.new(|cx| OverviewPage::new(conn.clone(), context, window, cx));
+        let leave = |this: &mut Self, _, to: &Leave, cx: &mut Context<Self>| match to {
+            Leave::Page(page) => this.send(W::ShowPage(page.clone()), cx),
+            Leave::Object(jump) => this.jump(jump.clone(), cx),
+        };
+        cx.subscribe(&page, leave).detach();
+        PageView::Overview(page)
     }
 
     fn open_table(
@@ -586,6 +618,8 @@ impl Frame {
         match (&self.open, tab) {
             (Some(open), _) => match &open.view {
                 PageView::Table(list) => list.clone().into_any_element(),
+                PageView::Overview(page) => page.clone().into_any_element(),
+                PageView::Metrics(page) => page.clone().into_any_element(),
                 PageView::Missing => self.missing(&open.page, cx),
             },
             (None, Some(tab)) if tab.connection().is_some() => {

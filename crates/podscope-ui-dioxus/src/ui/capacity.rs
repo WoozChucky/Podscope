@@ -1,205 +1,90 @@
 //! The part of the Overview about CPU, memory and pods: how much was in use
 //! over time, and how much of what the nodes offer is used and reserved.
 
-use std::collections::HashMap;
-
 use dioxus::prelude::*;
 use podscope_core::capacity_view::{
-    is_in, known_scope, latest_usage, load_history, missing_text, no_line_text, no_source_text,
-    node_groups, percent, pods_bar, points_of, resource_bars, sample_usage, usage_now, Bar, Mark,
-    Source, Tone, Unit, UsagePlot, ALL, HISTORY_EVERY, LIMITS_HINT, RANGES, REQUESTED_HINT,
-    SAMPLE_EVERY,
+    Bar, CapacityMessage as M, CapacityView, Mark, ResourceBars, TimeChart, Tone, UsageHistory,
+    OVERCOMMITTED, RANGES,
 };
-use podscope_core::charts::{Frame, HOUR};
-use podscope_observability::capacity::{self, NodeCapacity};
-use podscope_observability::cluster_history::{History, Points};
 
-use crate::k8s::ClusterConn;
-use crate::metrics::Usage;
 use crate::ui::loading::LoadingIndicator;
 
 #[component]
-pub fn CapacitySection(conn: ClusterConn, nodes: Vec<NodeCapacity>) -> Element {
-    let mut scope = use_signal(|| ALL.to_string());
-    let mut range = use_signal(|| HOUR);
-    let mut usage = use_signal(|| None::<HashMap<String, Usage>>);
-    let mut usage_error = use_signal(|| None::<String>);
-    let mut history = use_signal(|| None::<(Source, History)>);
-    let mut history_error = use_signal(|| None::<String>);
-    let mut loading = use_signal(|| true);
+pub fn CapacitySection(view: CapacityView, send: Callback<M>) -> Element {
     let hovered = use_signal(|| None::<i64>);
-    let mut utc_offset = use_signal(|| 0i64);
-    use_future(move || async move {
-        let minutes = document::eval("return new Date().getTimezoneOffset()").join::<i64>();
-        if let Ok(minutes) = minutes.await {
-            utc_offset.set(-minutes * 60);
-        }
-    });
-
-    let targets: Vec<_> = nodes
-        .iter()
-        .map(|node| (node.name.clone(), node.addresses.clone()))
-        .collect();
-    let mut current_targets = use_signal(|| targets.clone());
-    use_effect(use_reactive!(|targets| current_targets.set(targets)));
-
-    let client = conn.client.clone();
-    let cache = conn.cache.clone();
-    use_future(move || {
-        let (client, cache) = (client.clone(), cache.clone());
-        async move {
-            loop {
-                match sample_usage(&client, &cache).await {
-                    Ok((current, samples)) => {
-                        let shows_samples = matches!(&*history.peek(), Some((Source::Samples, _)));
-                        if shows_samples {
-                            history.set(Some((Source::Samples, samples)));
-                        }
-                        usage.set(Some(current));
-                        usage_error.set(None);
-                    }
-                    Err(e) => usage_error.set(Some(e)),
-                }
-                tokio::time::sleep(SAMPLE_EVERY).await;
-            }
-        }
-    });
-
-    let client = conn.client.clone();
-    let cache = conn.cache.clone();
-    // Starts over when another time range is chosen.
-    use_resource(move || {
-        let (client, cache) = (client.clone(), cache.clone());
-        let seconds = range();
-        async move {
-            loading.set(true);
-            loop {
-                let targets = current_targets.peek().clone();
-                match load_history(&client, &cache, &targets, seconds).await {
-                    Ok(found) => {
-                        history.set(Some(found));
-                        history_error.set(None);
-                    }
-                    Err(e) => history_error.set(Some(e)),
-                }
-                loading.set(false);
-                tokio::time::sleep(HISTORY_EVERY).await;
-            }
-        }
-    });
-
-    let chosen = known_scope(&nodes, scope());
-    let shown: Vec<&NodeCapacity> = nodes.iter().filter(|n| is_in(n, &chosen)).collect();
-    let sum = capacity::total(shown.iter().copied());
-    let groups = node_groups(&nodes);
-
-    let history = history.read();
-    let source = history.as_ref().map(|(source, _)| *source);
-    let found = history.as_ref().map(|(_, history)| history);
-    let cpu = points_of(found, &shown, |n| &n.cpu);
-    let memory = points_of(found, &shown, |n| &n.memory);
-    let no_source = source
-        .filter(|_| cpu.is_empty() && memory.is_empty())
-        .and_then(|source| no_source_text(source, usage_error.read().as_deref()));
-    let frame = found.map(|history| Frame::new(history, utc_offset()));
-
-    let usage = usage.read();
-    let now = usage.as_ref().and_then(|usage| usage_now(usage, &shown));
-    let missing = usage.as_ref().and_then(|usage| missing_text(usage, &shown));
-    let (cpu_now, memory_now) = latest_usage(now, &cpu, &memory);
-    let no_usage = (cpu_now.is_none() && memory_now.is_none())
-        .then(|| usage_error.read().clone())
-        .flatten();
-
+    let chosen = &view.chosen;
     rsx! {
         div { class: "ov-section-title", "Usage and capacity" }
         div { class: "cap-filters",
-            if source != Some(Source::Samples) {
+            if view.has_ranges {
                 select {
                     class: "ctx-select",
                     aria_label: "Time range",
                     onchange: move |ev| {
                         if let Ok(seconds) = ev.value().parse() {
-                            range.set(seconds);
+                            send.call(M::Range(seconds));
                         }
                     },
                     for (seconds, label) in RANGES {
-                        option { key: "{seconds}", value: "{seconds}", selected: seconds == range(), "{label}" }
+                        option { key: "{seconds}", value: "{seconds}", selected: seconds == view.range, "{label}" }
                     }
                 }
             }
-            if nodes.len() > 1 {
+            if view.nodes.len() > 1 {
                 select {
                     class: "ctx-select",
                     aria_label: "Nodes",
-                    onchange: move |ev| scope.set(ev.value()),
-                    for (value, label) in groups {
-                        option { key: "{value}", value, selected: chosen == value, "{label}" }
+                    onchange: move |ev| send.call(M::Scope(ev.value())),
+                    for (value, label) in &view.groups {
+                        option { key: "{value}", value: *value, selected: chosen == value, "{label}" }
                     }
                     optgroup { label: "One node",
-                        for node in &nodes {
-                            option { key: "{node.name}", value: "{node.name}", selected: chosen == node.name, "{node.name}" }
+                        for node in &view.nodes {
+                            option { key: "{node}", value: "{node}", selected: chosen == node, "{node}" }
                         }
                     }
                 }
             }
-            span { class: "cap-source",
-                if no_source.is_none() {
-                    {source.map_or("", Source::text)}
-                }
-            }
+            span { class: "cap-source", "{view.source_text}" }
         }
         div { class: "cap-cards",
-            div { class: if loading() && frame.is_some() { "overview-card cap-loading" } else { "overview-card" },
+            div { class: if view.is_outdated { "overview-card cap-loading" } else { "overview-card" },
                 h3 { "Usage over time" }
-                if let Some(error) = history_error() {
-                    div { class: "cap-note", role: "status", "The history could not be loaded: {error}" }
+                if let Some(error) = &view.history_error {
+                    div { class: "cap-note", role: "status", "{error}" }
                 }
-                if let Some(text) = no_source {
-                    div { class: "cap-note", "{text}" }
-                } else if let (Some(source), Some(frame)) = (source, frame) {
-                    UsageChart { label: "CPU", unit: Unit::Cores, points: cpu, frame, hovered, source }
-                    UsageChart { label: "Memory", unit: Unit::Bytes, points: memory, frame, hovered, source }
-                } else if loading() {
-                    LoadingIndicator { message: "Loading history…".to_string() }
+                match view.history {
+                    UsageHistory::NoSource(text) => rsx! {
+                        div { class: "cap-note", "{text}" }
+                    },
+                    UsageHistory::Charts(charts) => rsx! {
+                        for chart in charts {
+                            UsageChart { key: "{chart.label}", chart, hovered }
+                        }
+                    },
+                    UsageHistory::Loading(text) => rsx! {
+                        LoadingIndicator { message: text.to_string() }
+                    },
+                    UsageHistory::Unknown => rsx! {},
                 }
             }
             div { class: "overview-card",
                 h3 { "Share of what the nodes offer" }
-                Resource {
-                    label: "CPU",
-                    unit: Unit::Cores,
-                    used: cpu_now,
-                    requested: sum.requests.cpu,
-                    limits: sum.limits.cpu,
-                    allocatable: sum.allocatable.cpu,
-                    capacity: sum.capacity.cpu,
-                }
-                Resource {
-                    label: "Memory",
-                    unit: Unit::Bytes,
-                    used: memory_now,
-                    requested: sum.requests.memory,
-                    limits: sum.limits.memory,
-                    allocatable: sum.allocatable.memory,
-                    capacity: sum.capacity.memory,
+                for (label, bars) in view.resources {
+                    Resource { key: "{label}", label, bars }
                 }
                 div { class: "cap-resource",
                     div { class: "cap-head",
                         span { class: "cap-name", "Pods" }
-                        span { class: "cap-total", "of {sum.allocatable.pods}" }
+                        span { class: "cap-total", "of {view.pods_total}" }
                     }
-                    Meter {
-                        label: "Scheduled",
-                        hint: "Pods on these nodes that have not finished",
-                        bar: pods_bar(sum.requests.pods, sum.allocatable.pods),
-                    }
+                    Meter { bar: view.pods }
                 }
-                if let Some(missing) = missing {
+                if let Some(missing) = &view.missing {
                     div { class: "cap-note", "{missing}" }
                 }
-                if let Some(error) = no_usage {
-                    div { class: "cap-note", "Current usage is not available: {error}" }
+                if let Some(error) = &view.no_usage {
+                    div { class: "cap-note", "{error}" }
                 }
             }
         }
@@ -209,16 +94,7 @@ pub fn CapacitySection(conn: ClusterConn, nodes: Vec<NodeCapacity>) -> Element {
 // --------------------------------------------------------------- bars ---
 
 #[component]
-fn Resource(
-    label: &'static str,
-    unit: Unit,
-    used: Option<f64>,
-    requested: f64,
-    limits: f64,
-    allocatable: f64,
-    capacity: f64,
-) -> Element {
-    let bars = resource_bars(unit, used, requested, limits, allocatable, capacity);
+fn Resource(label: &'static str, bars: ResourceBars) -> Element {
     rsx! {
         div { class: "cap-resource",
             div { class: "cap-head",
@@ -232,13 +108,13 @@ fn Resource(
                     span {
                         class: "cap-flag",
                         title: "{risk}",
-                        "⚠ Overcommitted"
+                        "{OVERCOMMITTED}"
                     }
                 }
             }
-            Meter { label: "In use", hint: "What the nodes use now", bar: bars.used }
-            Meter { label: "Requested", hint: REQUESTED_HINT, bar: bars.requested }
-            Meter { label: "Limits", hint: LIMITS_HINT, bar: bars.limits }
+            Meter { bar: bars.used }
+            Meter { bar: bars.requested }
+            Meter { bar: bars.limits }
         }
     }
 }
@@ -254,13 +130,13 @@ fn tone_class(tone: Tone) -> &'static str {
 
 /// One bar. What goes beyond the whole is said by the number and a broken end.
 #[component]
-fn Meter(label: &'static str, hint: &'static str, bar: Bar) -> Element {
-    let width = bar.share.unwrap_or_default().clamp(0.0, 1.0) * 100.0;
-    let percent = bar.share.map(percent).unwrap_or_default();
+fn Meter(bar: Bar) -> Element {
+    let width = bar.fill() * 100.0;
+    let percent = bar.percent();
     let tone = tone_class(bar.tone);
     rsx! {
-        div { class: "cap-meter", title: "{hint}",
-            span { class: "cap-label", "{label}" }
+        div { class: "cap-meter", title: "{bar.hint}",
+            span { class: "cap-label", "{bar.label}" }
             span { class: "cap-track", "aria-hidden": "true",
                 if width > 0.0 {
                     span { class: "cap-fill {tone}", style: "width: {width:.2}%;" }
@@ -276,17 +152,12 @@ fn Meter(label: &'static str, hint: &'static str, bar: Bar) -> Element {
 
 #[component]
 fn UsageChart(
-    label: &'static str,
-    unit: Unit,
-    points: Points,
-    frame: Frame,
+    chart: TimeChart,
     /// The moment under the pointer, the same in all charts.
     hovered: Signal<Option<i64>>,
-    source: Source,
 ) -> Element {
-    let plot = UsagePlot::new(label, unit, &points, &frame);
-    if plot.runs.is_empty() {
-        let note = no_line_text(source);
+    let (label, plot) = (chart.label, &chart.plot);
+    if let Some(note) = chart.note() {
         return rsx! {
             div { class: "cap-chart",
                 div { class: "cap-chart-head", span { class: "cap-name", "{label}" } }
@@ -307,14 +178,13 @@ fn UsageChart(
             (format!("{from:.2},100 {line} {to:.2},100"), line)
         })
         .collect();
-    let marked = hovered().and_then(|at| plot.mark(unit, &points, &frame, at));
+    let marked = hovered().and_then(|at| chart.mark(at));
     let marked = marked.map(|Mark { x, y, value, time }| {
         let side = if x > 50.0 { "left" } else { "right" };
         (x, y, side, value, time)
     });
-    let width = 100.0 * frame.step as f64 / (frame.end - frame.start).max(1) as f64;
-    let spots: Vec<(i64, f64)> = points.iter().map(|p| (p.0, frame.x(p.0))).collect();
-    let keyed = points.clone();
+    let width = chart.spot_width();
+    let keyed = chart.clone();
     rsx! {
         div { class: "cap-chart",
             div { class: "cap-chart-head",
@@ -331,7 +201,7 @@ fn UsageChart(
                 onmouseleave: move |_| hovered.set(None),
                 onblur: move |_| hovered.set(None),
                 onkeydown: move |ev: KeyboardEvent| {
-                    if let Some(to) = frame.moved(&keyed, hovered(), &ev.key()) {
+                    if let Some(to) = keyed.moved(hovered(), &ev.key()) {
                         ev.prevent_default();
                         hovered.set(to);
                     }
@@ -350,7 +220,7 @@ fn UsageChart(
                         polyline { points: "{line}", vector_effect: "non-scaling-stroke" }
                     }
                 }
-                for (at, x) in spots {
+                for (at, x) in chart.spots() {
                     div {
                         key: "{at}",
                         class: "cap-spot",
@@ -368,7 +238,7 @@ fn UsageChart(
                 }
             }
             div { class: "cap-times", "aria-hidden": "true",
-                for (x, text) in frame.ticks() {
+                for (x, text) in chart.frame.ticks() {
                     span { key: "{text}", style: "left: {x:.2}%;", "{text}" }
                 }
             }

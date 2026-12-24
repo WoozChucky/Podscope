@@ -18,8 +18,8 @@ use podscope_core::rows::RowView;
 use podscope_kube::summary::{Card, Condition, Content, Field, State, Tone};
 use podscope_settings::{load_panel_width, save_panel_width, PanelKind};
 
-use crate::frame::not_yet;
 use crate::object_menu::{Table, Target};
+use crate::object_metrics::ObjectMetrics;
 use crate::part::Part;
 use crate::theme::colors;
 use crate::widgets::{class_color, column, dot, hint, loading, row, selectable};
@@ -31,6 +31,8 @@ pub struct ObjectDetails {
     yaml: Entity<EditorState>,
     /// The events, once their tab was opened.
     events: Option<Entity<Part<ObjectEvents>>>,
+    /// Only while their tab is open.
+    metrics: Option<Entity<ObjectMetrics>>,
     show_annotations: bool,
     width: u16,
     /// Where the mouse and the edge were when it was taken.
@@ -63,6 +65,7 @@ impl ObjectDetails {
             table,
             yaml: yaml::editor(text.unwrap_or_default(), true, window, cx),
             events: None,
+            metrics: None,
             show_annotations: false,
             width: load_panel_width(PanelKind::Details),
             drag: None,
@@ -492,6 +495,19 @@ impl ObjectDetails {
             .into_any_element()
     }
 
+    fn metrics(&mut self, row: &RowView, kind: &str, cx: &mut Context<Self>) -> AnyElement {
+        let (conn, table) = (&self.conn, &self.table);
+        let metrics = self.metrics.get_or_insert_with(|| {
+            cx.new(|cx| ObjectMetrics::new(conn, table.clone(), kind, row, cx))
+        });
+        metrics.clone().into_any_element()
+    }
+
+    #[cfg(test)]
+    pub fn open_metrics(&self) -> Option<Entity<ObjectMetrics>> {
+        self.metrics.clone()
+    }
+
     fn resize_handle(&self, cx: &Context<Self>) -> impl IntoElement {
         let p = colors(cx);
         let (min, max) = PanelKind::Details.bounds();
@@ -558,7 +574,7 @@ impl ObjectDetails {
 }
 
 /// A small title in capitals.
-fn caption(text: &str, cx: &App) -> Div {
+pub fn caption(text: &str, cx: &App) -> Div {
     div()
         .text_size(px(11.0))
         .font_weight(FontWeight::MEDIUM)
@@ -571,7 +587,7 @@ fn section(title: &str, cx: &App) -> Div {
     column().flex_none().mb(px(18.0)).child(title)
 }
 
-fn dimmed(text: impl Into<SharedString>, cx: &App) -> Div {
+pub fn dimmed(text: impl Into<SharedString>, cx: &App) -> Div {
     let text: SharedString = text.into();
     div()
         .px(px(4.0))
@@ -731,19 +747,23 @@ impl Render for ObjectDetails {
         let summary = (tab == DetailTab::Summary)
             .then(|| SummaryPage::new(&group, &kind, &row.object, model.facts(&row)));
         let target = Target::new(&self.table, row.clone(), cx);
-        let body = match (tab, summary) {
-            (DetailTab::Summary, Some(summary)) => {
-                let parts = self.summary(summary, cx);
+        if tab != DetailTab::Metrics {
+            self.metrics = None;
+        }
+        let body = match tab {
+            DetailTab::Summary => {
+                let parts = summary.map(|summary| self.summary(summary, cx));
+                let parts = parts.into_iter().flatten();
                 column().children(parts).into_any_element()
             }
-            (DetailTab::Yaml, _) => Editor::new(&self.yaml)
+            DetailTab::Yaml => Editor::new(&self.yaml)
                 .readonly(true)
                 .aria_label("YAML")
                 .h(relative(1.0))
                 .bg(rgba(p.bg_code))
                 .into_any_element(),
-            (DetailTab::Events, _) => self.events(&row, &kind, cx),
-            _ => dimmed(not_yet("Metrics"), cx).into_any_element(),
+            DetailTab::Events => self.events(&row, &kind, cx),
+            DetailTab::Metrics => self.metrics(&row, &kind, cx),
         };
         let panel = column()
             .id("details")

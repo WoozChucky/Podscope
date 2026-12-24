@@ -3,106 +3,51 @@
 //! issues (Warnings) card — node problems plus the warning events that
 //! still matter.
 
-use std::time::Duration;
-
 use dioxus::prelude::*;
-use kube::Client;
-use podscope_core::overview::fetch_snapshot;
+use podscope_core::overview::{Loaded, Overview, OverviewMessage as M, Warnings};
 
-use crate::app::{ConnState, Page};
+use crate::app::Page;
+use crate::k8s::ClusterConn;
+use crate::part::use_part;
 use crate::ui::capacity::CapacitySection;
 use crate::ui::loading::LoadingIndicator;
 use crate::ui::object_menu::Jump;
 
 #[component]
 pub fn OverviewPage(
-    conn: ConnState,
-    context: Option<String>,
+    conn: ClusterConn,
+    context: String,
     on_navigate: EventHandler<Page>,
     on_jump: EventHandler<Jump>,
 ) -> Element {
-    let cache = match &conn {
-        ConnState::Connected { conn } => Some(conn.cache.clone()),
-        _ => None,
-    };
-    let issue_discovery = match &conn {
-        ConnState::Connected { conn } => conn.discovery.clone(),
-        _ => crate::discovery::DiscoveryCache::default(),
-    };
-    let initial_cache = cache.clone();
-    let mut snapshot = use_signal(move || initial_cache.and_then(|cache| cache.overview()));
-    let mut fresh = use_signal(|| false);
+    let overview = use_part(|| Overview::new(conn, context), |_, ()| {});
     let mut warnings = use_signal(|| None::<std::rc::Rc<MountedData>>);
-    let mut error = use_signal(|| None::<String>);
-
-    // Hold the client in a signal so the polling closure captures only a
-    // Copy handle (use_future closures must be FnMut).
-    let client = use_signal(|| connected_client(&conn));
-
-    // Refresh the snapshot every 10s while the page is mounted.
-    use_future(move || {
-        let cache = cache.clone();
-        async move {
-            let Some(client) = client.read().clone() else {
-                return;
-            };
-            loop {
-                match fetch_snapshot(&client).await {
-                    Ok(s) => {
-                        if let Some(cache) = &cache {
-                            cache.set_overview(s.clone());
-                        }
-                        snapshot.set(Some(s));
-                        fresh.set(true);
-                        error.set(None);
-                    }
-                    Err(e) => {
-                        fresh.set(false);
-                        error.set(Some(format!("{e:#}")));
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(10)).await;
-            }
+    use_future(move || async move {
+        let minutes = document::eval("return new Date().getTimezoneOffset()").join::<i64>();
+        if let Ok(minutes) = minutes.await {
+            overview.send(M::UtcOffset(-minutes * 60));
         }
     });
-
-    let version = match &conn {
-        ConnState::Connected { conn } => conn.version.clone(),
-        _ => None,
-    }
-    .unwrap_or_else(|| "-".into());
-    let server = match &conn {
-        ConnState::Connected { conn } => conn.server.clone(),
-        _ => "-".into(),
-    };
-    let context_label = context.unwrap_or_else(|| "-".into());
-    let error_text = error.read().clone();
-    let has_error = error_text.is_some();
-    let has_snapshot = snapshot.read().is_some();
-    let s = snapshot.read().clone().unwrap_or_default();
-    let show_cached = has_snapshot && !fresh();
-    let control_plane = s.capacity.iter().filter(|n| n.is_control_plane).count();
+    let state = overview.read();
 
     rsx! {
         div { class: "page",
             div { class: "page-toolbar",
                 h2 { "Overview" }
-                if show_cached {
-                    span { class: "toolbar-meta", role: "status",
-                        if has_error { "Showing cached data · Refresh failed" } else { "Showing cached data · Refreshing…" }
-                    }
+                if let Some(text) = state.stale_text() {
+                    span { class: "toolbar-meta", role: "status", "{text}" }
                 }
             }
-            if let Some(err) = error_text {
+            if let Some(err) = &state.error {
                 div { class: "page-error", "{err}" }
             }
 
             // Status chips: a critical
             // "Warnings" chip with the count while issues exist, otherwise
             // a success "No issues" chip. Hidden until the first snapshot.
-            if let Some(issues) = &s.issues {
+            if let Some(count) = state.issue_count() {
                 div { class: "ov-chips",
-                    if issues.is_empty() {
+                    if count == 0 {
                         span {
                             class: "chip chip-success",
                             span { class: "chip-label", "No issues" }
@@ -118,106 +63,50 @@ pub fn OverviewPage(
                                 }
                             },
                             span { class: "chip-label", "Warnings" }
-                            span { class: "chip-value", "{issues.len()}" }
+                            span { class: "chip-value", "{count}" }
                         }
                     }
                 }
             }
 
             div { class: "page-body",
-                if let ConnState::Connected { conn } = &conn {
-                    if !s.capacity.is_empty() {
-                        CapacitySection { conn: conn.clone(), nodes: s.capacity.clone() }
+                if let Some(view) = state.capacity() {
+                    CapacitySection {
+                        view: view.clone(),
+                        send: move |message| overview.send(M::Capacity(message)),
                     }
                 }
                 div { class: "overview-grid",
                     div { class: "overview-card",
                         h3 { "Cluster" }
-                        div { class: "kv",
-                            span { class: "k", "Context" }
-                            span { class: "v", "{context_label}" }
-                        }
-                        div { class: "kv",
-                            span { class: "k", "API server" }
-                            span { class: "v", "{server}" }
-                        }
-                        div { class: "kv",
-                            span { class: "k", "Version" }
-                            span { class: "v", "{version}" }
-                        }
+                        {facts(state.cluster())}
                     }
                     div { class: "overview-card",
                         h3 { "Pods" }
-                        if has_snapshot {
-                            div { class: "kv",
-                                span { class: "k", "Running" }
-                                span { class: "v", "{s.pods_running}" }
-                            }
-                            div { class: "kv",
-                                span { class: "k", "Pending" }
-                                span { class: "v", "{s.pods_pending}" }
-                            }
-                            div { class: "kv",
-                                span { class: "k", "Failed" }
-                                span { class: "v", "{s.pods_failed}" }
-                            }
-                            div { class: "kv",
-                                span { class: "k", "Other" }
-                                span { class: "v", "{s.pods_other}" }
-                            }
-                        } else if has_error {
-                            div { class: "dim", "Unavailable" }
-                        } else {
-                            LoadingIndicator { message: "Loading pods…".to_string() }
-                        }
+                        {loaded(state.pods(), facts)}
                     }
                     div { class: "overview-card",
                         h3 { "Nodes" }
-                        if has_snapshot {
-                            div { class: "kv",
-                                span { class: "k", "Total" }
-                                span { class: "v", "{s.nodes_total}" }
-                            }
-                            div { class: "kv",
-                                span { class: "k", "Ready" }
-                                span { class: "v", "{s.nodes_ready}" }
-                            }
-                            if control_plane > 0 {
-                                div { class: "kv",
-                                    span { class: "k", "Control plane" }
-                                    span { class: "v", "{control_plane}" }
-                                }
-                                div { class: "kv",
-                                    span { class: "k", "Workers" }
-                                    span { class: "v", "{s.nodes_total - control_plane}" }
-                                }
-                            }
-                        } else if has_error {
-                            div { class: "dim", "Unavailable" }
-                        } else {
-                            LoadingIndicator { message: "Loading nodes…".to_string() }
-                        }
+                        {loaded(state.nodes(), facts)}
                     }
                 }
 
                 div { class: "ov-section-title", "Resources" }
-                if !has_snapshot && !has_error {
-                    LoadingIndicator { message: "Loading resource counts…".to_string() }
-                } else if !has_snapshot {
-                    div { class: "dim", "Resource counts unavailable" }
-                }
+                {loaded(state.counts(), |_| rsx! {})}
                 div { class: "ov-cards",
-                    for (page, count) in s.counts {
-                        {
-                            let title = page.title();
-                            rsx! {
-                                button {
-                                    key: "{title}",
-                                    class: "ov-card",
-                                    title: "Open {title}",
-                                    onclick: move |_| on_navigate.call(page.clone()),
-                                    span { class: "ov-count", "{count}" }
-                                    span { class: "ov-label", "{title}" }
+                    if let Loaded::Known(counts) = state.counts() {
+                        for (page, count) in counts.iter().cloned() {
+                            {
+                                let title = page.title();
+                                rsx! {
+                                    button {
+                                        key: "{title}",
+                                        class: "ov-card",
+                                        title: "Open {title}",
+                                        onclick: move |_| on_navigate.call(page.clone()),
+                                        span { class: "ov-count", "{count}" }
+                                        span { class: "ov-label", "{title}" }
+                                    }
                                 }
                             }
                         }
@@ -231,36 +120,31 @@ pub fn OverviewPage(
                     class: "ov-section-title",
                     onmounted: move |ev| warnings.set(Some(ev.data())),
                     "Warnings"
-                    if let Some(issues) = &s.issues {
-                        if !issues.is_empty() {
-                            span { class: "ov-warn-badge", "{issues.len()}" }
-                        }
+                    if let Some(count) = state.issue_count().filter(|count| *count > 0) {
+                        span { class: "ov-warn-badge", "{count}" }
                     }
                 }
                 div { class: "ov-warnings",
-                    match &s.issues {
-                        None if has_error => rsx! {
-                            div { class: "ov-warn-empty", "Could not check for warnings" }
+                    match state.warnings() {
+                        Warnings::Unknown(text) => rsx! {
+                            div { class: "ov-warn-empty", "{text}" }
                         },
-                        None => rsx! {
-                            LoadingIndicator { message: "Checking for warnings…".to_string() }
+                        Warnings::Loading(text) => rsx! {
+                            LoadingIndicator { message: text.to_string() }
                         },
-                        Some(issues) if issues.is_empty() && s.issues_failed => rsx! {
+                        Warnings::Failed(text, hint) => rsx! {
                             div { class: "ov-warn-empty",
-                                div { class: "ov-warn-state err", "Could not check for warnings" }
-                                div {
-                                    class: "ov-warn-state-hint",
-                                    "The events or the nodes of the cluster could not be loaded"
-                                }
+                                div { class: "ov-warn-state err", "{text}" }
+                                div { class: "ov-warn-state-hint", "{hint}" }
                             }
                         },
-                        Some(issues) if issues.is_empty() => rsx! {
+                        Warnings::None(text, hint) => rsx! {
                             div { class: "ov-warn-empty",
-                                div { class: "ov-warn-state ok", "✓ No issues found" }
-                                div { class: "ov-warn-state-hint", "Everything is fine in the Cluster" }
+                                div { class: "ov-warn-state ok", "{text}" }
+                                div { class: "ov-warn-state-hint", "{hint}" }
                             }
                         },
-                        Some(issues) => rsx! {
+                        Warnings::Some(issues) => rsx! {
                             table { class: "ev-table ov-issues",
                                 thead {
                                     tr {
@@ -273,38 +157,21 @@ pub fn OverviewPage(
                                 tbody {
                                     for issue in issues {
                                         {
-                                            let msg = if issue.message.is_empty() {
-                                                "<unknown>".to_string()
-                                            } else {
-                                                issue.message.clone()
-                                            };
-                                            let age = issue.age();
-                                            let obj_kind = issue.object_kind.clone();
-                                            let obj_name = issue.name.clone();
-                                            let obj_ns = issue.namespace.clone();
-                                            let type_ = issue.kind.clone();
-                                            // Kinds that no page lists cannot be opened.
-                                            let jump = Jump::to_object(
-                                                &issue.object_group,
-                                                &obj_kind,
-                                                &obj_ns,
-                                                &obj_name,
-                                                &issue_discovery,
-                                            );
+                                            let jump = issue.jump;
                                             rsx! {
                                                 tr {
-                                                    key: "{type_}/{obj_kind}/{obj_ns}/{obj_name}/{msg}",
+                                                    key: "{issue.key}",
                                                     class: if jump.is_some() { "clickable" },
-                                                    title: if jump.is_some() { "Open {obj_kind} {obj_name}" } else { "{obj_kind} {obj_name}" },
+                                                    title: "{issue.hint}",
                                                     onclick: move |_| {
                                                         if let Some(jump) = jump.clone() {
-                                                            on_jump.call(jump.with_events());
+                                                            on_jump.call(jump);
                                                         }
                                                     },
-                                                    td { class: "wi-msg", "{msg}" }
-                                                    td { class: "wi-obj", "{obj_name}" }
-                                                    td { class: "wi-type", "{type_}" }
-                                                    td { class: "wi-age", "{age}" }
+                                                    td { class: "wi-msg", "{issue.message}" }
+                                                    td { class: "wi-obj", "{issue.object}" }
+                                                    td { class: "wi-type", "{issue.kind}" }
+                                                    td { class: "wi-age", "{issue.age}" }
                                                 }
                                             }
                                         }
@@ -319,9 +186,26 @@ pub fn OverviewPage(
     }
 }
 
-fn connected_client(conn: &ConnState) -> Option<Client> {
-    match conn {
-        ConnState::Connected { conn } => Some(conn.client.clone()),
-        _ => None,
+fn facts(facts: Vec<(&'static str, String)>) -> Element {
+    rsx! {
+        for (label, value) in facts {
+            div { class: "kv",
+                span { class: "k", "{label}" }
+                span { class: "v", "{value}" }
+            }
+        }
+    }
+}
+
+/// Draws what is known, or says why it is not there.
+fn loaded<T>(value: Loaded<T>, draw: impl FnOnce(T) -> Element) -> Element {
+    match value {
+        Loaded::Known(value) => draw(value),
+        Loaded::Loading(text) => rsx! {
+            LoadingIndicator { message: text.to_string() }
+        },
+        Loaded::Unknown(text) => rsx! {
+            div { class: "dim", "{text}" }
+        },
     }
 }

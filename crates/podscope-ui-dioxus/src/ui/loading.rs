@@ -1,6 +1,7 @@
 //! Shared accessible loading indicator for asynchronous page content.
 
 use dioxus::prelude::*;
+use podscope_core::charts::Note;
 
 #[component]
 pub fn LoadingIndicator(message: String) -> Element {
@@ -15,13 +16,13 @@ pub fn LoadingIndicator(message: String) -> Element {
 /// Says why numbers are missing. Quietly, if the cluster just has no such
 /// source: that is no error.
 #[component]
-pub fn NoNumbers(error: String, text: String) -> Element {
-    let class = if podscope_observability::is_absent(&error) {
-        "dim node-resource-hint"
-    } else {
+pub fn NoNumbers(note: Note) -> Element {
+    let class = if note.is_error {
         "drawer-tab-error"
+    } else {
+        "dim node-resource-hint"
     };
     rsx! {
-        div { class, "{text}" }
+        div { class, "{note.text}" }
     }
 }
