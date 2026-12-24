@@ -1,8 +1,14 @@
-//! What the port forwarding page and its form show.
+//! The port forwarding page and its form.
+
+use std::time::Duration;
 
 use anyhow::Result;
 use kube::Client;
 use podscope_kube::portforward::{self, ForwardInfo, ForwardRequest};
+
+use crate::k8s::ClusterConn;
+use crate::model::{Context, Model};
+use crate::object_panel::{describe, Status};
 
 /// Checks what the user typed into the form. The error says what to correct.
 pub fn forward_request(
@@ -59,9 +65,226 @@ pub fn browser_url(address: &str) -> String {
     format!("http://{address}/")
 }
 
+// ---------------------------------------------------------------- page ---
+
+/// Shown instead of the table while there is nothing in it.
+pub const NOTHING_FORWARDED: &str = "No active port forwards";
+pub const NOTHING_FORWARDED_HINT: &str =
+    "Forward a local port to a pod to reach it from this machine.";
+
+/// The columns of the table. A button to stop comes after them.
+pub const COLUMNS: [&str; 5] = ["Cluster", "Namespace", "Pod", "Local address", "Pod port"];
+
+pub const ADD_HINT: &str = "Forward a local port to a pod";
+pub const STOP_HINT: &str = "Stop this forward and close the local port";
+
+/// What can be done with a forward.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ForwardCommand {
+    OpenInBrowser,
+    CopyAddress,
+    Stop,
+}
+
+impl ForwardCommand {
+    /// The menu of a forward, with `None` for a line between entries.
+    pub const MENU: [Option<Self>; 4] = [
+        Some(Self::OpenInBrowser),
+        Some(Self::CopyAddress),
+        None,
+        Some(Self::Stop),
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenInBrowser => "Open in Browser",
+            Self::CopyAddress => "Copy Address",
+            Self::Stop => "Stop",
+        }
+    }
+}
+
+/// The forwards of all clusters, and the form for another one to a pod of this
+/// cluster.
+pub struct PortForwards {
+    conn: ClusterConn,
+    namespaces: Vec<String>,
+    forwards: Vec<ForwardInfo>,
+    /// Whether the form is open.
+    pub adding: bool,
+    pub status: Status,
+}
+
+pub enum ForwardsMessage {
+    Namespaces(Vec<String>),
+    Listed(Vec<ForwardInfo>),
+    OpenForm,
+    CloseForm,
+    Start(ForwardRequest),
+    Started(Result<String>),
+    Run(ForwardInfo, ForwardCommand),
+    Status(Status),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ForwardsRequest {
+    OpenUrl(String),
+    Copy(String),
+}
+
+impl PortForwards {
+    pub fn new(conn: ClusterConn, namespaces: Vec<String>) -> Self {
+        Self {
+            conn,
+            namespaces,
+            forwards: Vec::new(),
+            adding: false,
+            status: None,
+        }
+    }
+
+    pub fn forwards(&self) -> &[ForwardInfo] {
+        &self.forwards
+    }
+
+    pub fn count_text(&self) -> String {
+        format!("{} active", self.forwards.len())
+    }
+
+    /// What the form has as the namespace when it opens.
+    pub fn first_namespace(&self) -> String {
+        self.namespaces.first().cloned().unwrap_or_default()
+    }
+
+    /// Lists the forwards now and every two seconds from then on, because they
+    /// can also be started elsewhere.
+    fn follow(&self, cx: &mut Context<Self>) {
+        cx.start("forwards", |out| async move {
+            while out.send(ForwardsMessage::Listed(portforward::list())) {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+    }
+
+    fn start_forward(&mut self, request: ForwardRequest, cx: &mut Context<Self>) {
+        self.adding = false;
+        let client = self.conn.client.clone();
+        let cluster = self.conn.context.name.clone();
+        cx.finish(
+            &self.conn.context.name,
+            async move { start(&client, &cluster, &request).await },
+            describe,
+            ForwardsMessage::Started,
+        );
+    }
+
+    fn run(&self, forward: ForwardInfo, command: ForwardCommand, cx: &mut Context<Self>) {
+        let address = local_address(&forward);
+        match command {
+            ForwardCommand::OpenInBrowser => {
+                cx.request(ForwardsRequest::OpenUrl(browser_url(&address)));
+            }
+            ForwardCommand::CopyAddress => cx.request(ForwardsRequest::Copy(address)),
+            ForwardCommand::Stop => {
+                cx.save(move || portforward::stop(forward.id));
+                self.follow(cx);
+            }
+        }
+    }
+}
+
+impl Model for PortForwards {
+    type Message = ForwardsMessage;
+    type Request = ForwardsRequest;
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        self.follow(cx);
+    }
+
+    fn update(&mut self, message: ForwardsMessage, cx: &mut Context<Self>) {
+        use ForwardsMessage as M;
+        match message {
+            M::Namespaces(namespaces) => self.namespaces = namespaces,
+            M::Listed(forwards) => self.forwards = forwards,
+            M::OpenForm => {
+                self.status = None;
+                self.adding = true;
+            }
+            M::CloseForm => self.adding = false,
+            M::Start(request) => self.start_forward(request, cx),
+            M::Started(result) => {
+                self.status = Some(describe(&result));
+                self.follow(cx);
+            }
+            M::Run(forward, command) => self.run(forward, command, cx),
+            M::Status(status) => self.status = status,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::conn;
+
+    fn forward(id: u64) -> ForwardInfo {
+        ForwardInfo {
+            id,
+            cluster: "test".into(),
+            namespace: "shop".into(),
+            pod: "web".into(),
+            local_port: 8080,
+            pod_port: 80,
+        }
+    }
+
+    fn send(page: &mut PortForwards, message: ForwardsMessage) -> Context<PortForwards> {
+        let mut cx = Context::default();
+        page.update(message, &mut cx);
+        cx
+    }
+
+    #[test]
+    fn a_forward_is_started_from_the_form() {
+        let mut page = PortForwards::new(conn(), vec!["shop".into(), "flux".into()]);
+        assert_eq!(page.first_namespace(), "shop");
+        page.status = Some((false, "an earlier problem".into()));
+        send(&mut page, ForwardsMessage::OpenForm);
+        assert!(page.adding && page.status.is_none());
+
+        let request = forward_request("shop", "web", "8080", "80").ok().unwrap();
+        let cx = send(&mut page, ForwardsMessage::Start(request));
+        assert_eq!(cx.changes(), 1);
+        assert!(!page.adding);
+
+        // The list is read again at once.
+        let cx = send(&mut page, ForwardsMessage::Started(Ok("Forwarding".into())));
+        assert_eq!(cx.started(), ["forwards"]);
+        assert_eq!(page.status, Some((true, "Forwarding".into())));
+        let failed = Err(anyhow::anyhow!("no such pod"));
+        send(&mut page, ForwardsMessage::Started(failed));
+        assert_eq!(page.status, Some((false, "no such pod".into())));
+    }
+
+    #[test]
+    fn the_menu_of_a_forward_does_what_it_says() {
+        let mut page = PortForwards::new(conn(), Vec::new());
+        send(&mut page, ForwardsMessage::Listed(vec![forward(1)]));
+        assert_eq!(page.count_text(), "1 active");
+        let mut run = |command| {
+            // No forward of this test program has this number.
+            send(&mut page, ForwardsMessage::Run(forward(u64::MAX), command))
+        };
+        assert_eq!(
+            run(ForwardCommand::OpenInBrowser).take_requests(),
+            [ForwardsRequest::OpenUrl("http://127.0.0.1:8080/".into())]
+        );
+        assert_eq!(
+            run(ForwardCommand::CopyAddress).take_requests(),
+            [ForwardsRequest::Copy("127.0.0.1:8080".into())]
+        );
+        assert_eq!(run(ForwardCommand::Stop).started(), ["forwards"]);
+    }
 
     #[test]
     fn a_form_is_checked_from_top_to_bottom() {
@@ -102,14 +325,7 @@ mod tests {
 
     #[test]
     fn a_forward_is_named_by_both_ends() {
-        let info = ForwardInfo {
-            id: 1,
-            cluster: "test".into(),
-            namespace: "shop".into(),
-            pod: "web".into(),
-            local_port: 8080,
-            pod_port: 80,
-        };
+        let info = forward(1);
         assert_eq!(
             started_text(&info),
             "Forwarding 127.0.0.1:8080 → shop/web:80"

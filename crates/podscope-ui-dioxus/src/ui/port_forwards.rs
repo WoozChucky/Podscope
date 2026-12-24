@@ -2,14 +2,17 @@
 //! add new ones. Also hosts [`PortForwardModal`], the shared form used by this
 //! page and by the pod drawer's "Port Forward" action.
 
-use std::time::Duration;
-
 use dioxus::prelude::*;
-use podscope_core::port_forward_view::{browser_url, forward_request, local_address, start};
+use podscope_core::port_forward_view::{
+    forward_request, local_address, ForwardCommand, ForwardsMessage as M, ForwardsRequest,
+    PortForwards, ADD_HINT, COLUMNS, NOTHING_FORWARDED, NOTHING_FORWARDED_HINT, STOP_HINT,
+};
 
+use crate::app::Page;
 use crate::k8s::ClusterConn;
-use crate::portforward::{self, ForwardRequest};
-use crate::ui::context_menu::{ctx_menu_event, use_menu_ctx, MenuItem};
+use crate::part::{use_part, Part};
+use crate::portforward::{ForwardInfo, ForwardRequest};
+use crate::ui::context_menu::{ctx_menu_event, use_menu_ctx, MenuItem, MenuState};
 use crate::ui::object_menu;
 
 /// Modal form collecting namespace / pod / local port / pod port. Only calls
@@ -122,156 +125,112 @@ pub fn PortForwardModal(
 /// "Port Forwards" navigator page: active tunnels + add form.
 #[component]
 pub fn PortForwardsPage(conn: ClusterConn, ns_filter: Vec<String>) -> Element {
-    let mut forwards = use_signal(Vec::new);
-    let mut show_add = use_signal(|| false);
+    let page = use_part(
+        || PortForwards::new(conn, ns_filter.clone()),
+        |page, request| {
+            let done = match request {
+                ForwardsRequest::Copy(text) => object_menu::copy(text, false),
+                ForwardsRequest::OpenUrl(url) => object_menu::open_in_browser(&url),
+            };
+            if let Err(e) = done {
+                page.send(M::Status(Some((false, e))));
+            }
+        },
+    );
+    use_effect(use_reactive((&ns_filter,), move |(namespaces,)| {
+        page.send(M::Namespaces(namespaces));
+    }));
     let menu = use_menu_ctx();
-    let mut status = use_signal(|| None::<(bool, String)>);
-
-    // Refresh the registry view every 2s; the snapshot is a cheap locked Vec
-    // clone. The task is cancelled automatically on unmount.
-    let _poll = use_future(move || async move {
-        loop {
-            forwards.set(portforward::list());
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    });
-
-    let open_add = move |_| {
-        status.set(None);
-        show_add.set(true);
-    };
-
-    // Apply starts the forward in a spawned task; the client is cloned inside
-    // the closure body (handlers are FnMut, so non-Copy captures must not be
-    // moved out).
-    let on_apply = {
-        let client = conn.client.clone();
-        let cluster = conn.context.name.clone();
-        move |req: ForwardRequest| {
-            show_add.set(false);
-            let client = client.clone();
-            let cluster = cluster.clone();
-            spawn(async move {
-                match start(&client, &cluster, &req).await {
-                    Ok(message) => {
-                        status.set(Some((true, message)));
-                        forwards.set(portforward::list());
-                    }
-                    Err(e) => status.set(Some((false, format!("{e:#}")))),
-                }
-            });
-        }
-    };
-
-    // A single selected namespace pre-fills the add form.
-    let default_ns = ns_filter.first().cloned().unwrap_or_default();
-    let forwards_value = forwards.read().clone();
-    let show_add_value = show_add();
-    let status_value = status.read().clone();
+    let state = page.read();
 
     rsx! {
         div { class: "page",
             div { class: "page-toolbar",
-                h2 { "Port Forwards" }
-                span { class: "toolbar-meta", "{forwards_value.len()} active" }
+                h2 { {Page::PortForwards.title()} }
+                span { class: "toolbar-meta", {state.count_text()} }
                 div { class: "toolbar-spacer" }
                 button {
                     class: "btn primary",
-                    title: "Forward a local port to a pod",
-                    onclick: open_add,
+                    title: ADD_HINT,
+                    onclick: move |_| page.send(M::OpenForm),
                     "+ Add"
                 }
             }
-            if let Some((ok, msg)) = status_value {
+            if let Some((ok, msg)) = &state.status {
                 div {
-                    class: if ok { "page-status ok" } else { "page-status err" },
+                    class: if *ok { "page-status ok" } else { "page-status err" },
                     "{msg}"
                 }
             }
             div { class: "page-body",
-                if forwards_value.is_empty() {
+                if state.forwards().is_empty() {
                     div { class: "page-placeholder",
                         div { class: "placeholder-icon", "⇆" }
-                        div { "No active port forwards" }
-                        div { class: "dim", "Forward a local port to a pod to reach it from this machine." }
+                        div { {NOTHING_FORWARDED} }
+                        div { class: "dim", {NOTHING_FORWARDED_HINT} }
                     }
                 } else {
                     table { class: "res-table",
                         thead {
                             tr {
-                                th { "Cluster" }
-                                th { "Namespace" }
-                                th { "Pod" }
-                                th { "Local address" }
-                                th { "Pod port" }
+                                for column in COLUMNS {
+                                    th { {column} }
+                                }
                                 th { "" }
                             }
                         }
                         tbody {
-                            {forwards_value.iter().map(|f| {
-                                let stop = {
-                                    let id = f.id;
-                                    move |_| {
-                                        portforward::stop(id);
-                                        forwards.set(portforward::list());
-                                    }
-                                };
-                                let oncontextmenu = {
-                                    let (id, address) = (f.id, local_address(f));
-                                    move |ev: MouseEvent| {
-                                        let open = browser_url(&address);
-                                        let copy = address.clone();
-                                        ctx_menu_event(ev, menu, vec![
-                                            MenuItem::action("Open in Browser", Callback::new(move |()| {
-                                                if let Err(e) = webbrowser::open(&open) {
-                                                    status.set(Some((false, format!("Could not open {open}: {e}"))));
-                                                }
-                                            })),
-                                            MenuItem::action("Copy Address", Callback::new(move |()| {
-                                                if let Err(e) = object_menu::copy(copy.clone(), false) {
-                                                    status.set(Some((false, e)));
-                                                }
-                                            })),
-                                            MenuItem::separator(),
-                                            MenuItem::action("Stop", Callback::new(move |()| {
-                                                portforward::stop(id);
-                                                forwards.set(portforward::list());
-                                            })),
-                                        ]);
-                                    }
-                                };
-                                rsx! {
-                                    tr {
-                                        key: "{f.id}",
-                                        oncontextmenu,
-                                        td { "{f.cluster}" }
-                                        td { span { class: "dim", "{f.namespace}" } }
-                                        td { "{f.pod}" }
-                                        td { span { class: "mono", {local_address(f)} } }
-                                        td { "{f.pod_port}" }
-                                        td {
-                                            button {
-                                                class: "btn danger",
-                                                title: "Stop this forward and close the local port",
-                                                onclick: stop,
-                                                "Stop"
-                                            }
-                                        }
-                                    }
-                                }
-                            })}
+                            for forward in state.forwards() {
+                                {forward_row(forward, page, menu)}
+                            }
                         }
                     }
                 }
             }
-            if show_add_value {
+            if state.adding {
                 PortForwardModal {
-                    init_namespace: default_ns.clone(),
+                    init_namespace: state.first_namespace(),
                     init_pod: String::new(),
                     init_local_port: String::new(),
                     init_pod_port: String::new(),
-                    on_apply,
-                    on_cancel: move |_| show_add.set(false),
+                    on_apply: move |request| page.send(M::Start(request)),
+                    on_cancel: move |_| page.send(M::CloseForm),
+                }
+            }
+        }
+    }
+}
+
+fn forward_row(forward: &ForwardInfo, page: Part<PortForwards>, menu: MenuState) -> Element {
+    let run = {
+        let forward = forward.clone();
+        move |command| page.send(M::Run(forward.clone(), command))
+    };
+    let stop = run.clone();
+    rsx! {
+        tr {
+            key: "{forward.id}",
+            oncontextmenu: move |ev: MouseEvent| {
+                let item = |command: Option<ForwardCommand>| match command {
+                    Some(command) => {
+                        let run = run.clone();
+                        MenuItem::action(command.label(), Callback::new(move |()| run(command)))
+                    }
+                    None => MenuItem::separator(),
+                };
+                ctx_menu_event(ev, menu, ForwardCommand::MENU.into_iter().map(item).collect());
+            },
+            td { "{forward.cluster}" }
+            td { span { class: "dim", "{forward.namespace}" } }
+            td { "{forward.pod}" }
+            td { span { class: "mono", {local_address(forward)} } }
+            td { "{forward.pod_port}" }
+            td {
+                button {
+                    class: "btn danger",
+                    title: STOP_HINT,
+                    onclick: move |_| stop(ForwardCommand::Stop),
+                    {ForwardCommand::Stop.label()}
                 }
             }
         }

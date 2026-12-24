@@ -1,10 +1,19 @@
 //! What the Flux pages show.
 
+use std::time::Duration;
+
 use kube::Client;
-use podscope_integrations::flux::{self, ActivityRow, FluxKind, KindCounts};
+use podscope_integrations::flux::{
+    self, ActivityRow, FluxKind, FluxSnapshot, FluxView, KindCounts,
+};
 use podscope_integrations::VersionCache;
 
+use crate::k8s::ClusterConn;
+use crate::model::{Context, Model};
 use crate::rows::RowView;
+
+/// Stands for Flux on pages without anything to list.
+pub const ICON: &str = "⧉";
 
 /// Shown instead of a page when the cluster has no Flux CRDs.
 pub const NOT_INSTALLED: &str = "Flux is not installed on this cluster";
@@ -61,8 +70,113 @@ pub fn visible_rows(rows: &[RowView], namespaces: &[String], filter: &str) -> Ve
 
 // ------------------------------------------------------------ dashboard ---
 
+/// The heading of the dashboard, and what it is about.
+pub const TITLE: &str = "Flux";
+pub const SUBTITLE: &str = "GitOps reconciliation status";
+pub const LOADING: &str = "Loading Flux status…";
+
+pub const ATTENTION_COLUMNS: [&str; 4] = ["Kind", "Namespace", "Name", "Message"];
+pub const NO_ATTENTION: &str = "Nothing needs attention";
+pub const ACTIVITY_COLUMNS: [&str; 4] = ["Age", "Type", "Object", "Message"];
+pub const NO_ACTIVITY: &str = "No recent Flux activity";
+
+/// Whether Flux does its work: numbers, what fails, and recent events.
+pub struct FluxDashboard {
+    conn: ClusterConn,
+    snapshot: Option<FluxSnapshot>,
+    /// Why the last attempt failed.
+    error: Option<String>,
+}
+
+/// What the dashboard has to show.
+pub enum FluxStatus<'a> {
+    Loading,
+    /// Why there is nothing to show yet.
+    Failed(String),
+    NotInstalled,
+    Known(&'a FluxSnapshot),
+}
+
+/// A number that leads to the page with the objects it counts.
+pub struct FluxCard {
+    pub count: String,
+    pub label: &'static str,
+    pub view: FluxView,
+}
+
+impl FluxDashboard {
+    pub fn new(conn: ClusterConn) -> Self {
+        Self {
+            conn,
+            snapshot: None,
+            error: None,
+        }
+    }
+
+    /// An error only counts until there is something better to show.
+    pub fn status(&self) -> FluxStatus<'_> {
+        match (&self.snapshot, &self.error) {
+            (Some(snapshot), _) if snapshot.installed => FluxStatus::Known(snapshot),
+            (Some(_), _) => FluxStatus::NotInstalled,
+            (None, Some(e)) => FluxStatus::Failed(format!("Flux status could not be read: {e}")),
+            (None, None) => FluxStatus::Loading,
+        }
+    }
+}
+
+impl Model for FluxDashboard {
+    type Message = anyhow::Result<FluxSnapshot>;
+    type Request = ();
+
+    /// Looks now and every ten seconds from then on.
+    fn start(&mut self, cx: &mut Context<Self>) {
+        let client = self.conn.client.clone();
+        let versions = self.conn.integration_versions.clone();
+        cx.start("status", move |out| async move {
+            while out.send(flux::snapshot(&client, &versions).await) {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+    }
+
+    fn update(&mut self, message: Self::Message, _: &mut Context<Self>) {
+        match message {
+            Ok(snapshot) => {
+                self.snapshot = Some(snapshot);
+                self.error = None;
+            }
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+    }
+}
+
+pub fn cards(snapshot: &FluxSnapshot) -> [FluxCard; 3] {
+    let card = |counts, label, view| FluxCard {
+        count: counts_text(counts),
+        label,
+        view,
+    };
+    [
+        card(
+            &snapshot.kustomizations,
+            "Kustomizations ready",
+            FluxView::Kustomizations,
+        ),
+        card(
+            &snapshot.helm_releases,
+            "Helm Releases ready",
+            FluxView::HelmReleases,
+        ),
+        card(
+            &snapshot.sources,
+            "Sources ready",
+            FluxView::GitRepositories,
+        ),
+    ]
+}
+
 /// How many objects are ready, as "ready/total".
-pub fn counts_text(counts: &KindCounts) -> String {
+fn counts_text(counts: &KindCounts) -> String {
     format!("{}/{}", counts.ready, counts.total)
 }
 
@@ -126,6 +240,40 @@ mod tests {
         let fresh = [row("flux", "web", "Failed"), row("shop", "web", "Ready")];
         assert_eq!(find_again(&old, &fresh).as_ref(), Some(&fresh[1]));
         assert_eq!(find_again(&old, &fresh[..1]), None);
+    }
+
+    fn snapshot(installed: bool) -> FluxSnapshot {
+        FluxSnapshot {
+            installed,
+            kustomizations: KindCounts { ready: 1, total: 2 },
+            helm_releases: KindCounts::default(),
+            sources: KindCounts::default(),
+            attention: Vec::new(),
+            activity: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_error_is_only_shown_until_there_is_a_status() {
+        let mut page = FluxDashboard::new(crate::test_support::conn());
+        let send = |page: &mut FluxDashboard, message| {
+            page.update(message, &mut Context::default());
+        };
+        assert!(matches!(page.status(), FluxStatus::Loading));
+        send(&mut page, Err(anyhow::anyhow!("timeout")));
+        let FluxStatus::Failed(text) = page.status() else {
+            panic!("the error is shown");
+        };
+        assert_eq!(text, "Flux status could not be read: timeout");
+        send(&mut page, Ok(snapshot(true)));
+        send(&mut page, Err(anyhow::anyhow!("timeout")));
+        let FluxStatus::Known(known) = page.status() else {
+            panic!("the status stays");
+        };
+        let counts = cards(known).map(|card| card.count);
+        assert_eq!(counts, ["1/2", "0/0", "0/0"]);
+        send(&mut page, Ok(snapshot(false)));
+        assert!(matches!(page.status(), FluxStatus::NotInstalled));
     }
 
     #[test]

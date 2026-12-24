@@ -11,6 +11,7 @@ use crate::model::{Context, Model};
 use crate::object_details::facts;
 use crate::object_menu::{kind_of, JumpTo};
 use crate::object_panel::{ObjectPanel, PanelMessage, PanelRequest};
+use crate::page::Page;
 use crate::rows::RowView;
 use crate::{eso_view, flux_view};
 
@@ -25,8 +26,8 @@ pub enum Source {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Listed {
     /// `None` when it is unknown what there is, so that earlier rows can stay.
-    rows: Option<Vec<RowView>>,
-    not_installed: bool,
+    pub rows: Option<Vec<RowView>>,
+    pub not_installed: bool,
     problem: Option<String>,
     /// Whether the problem is only with some of the kinds of the page.
     partial: bool,
@@ -37,6 +38,29 @@ impl Source {
         match self {
             Self::Flux(view) => view.title(),
             Self::ExternalSecrets(view) => view.title(),
+        }
+    }
+
+    pub fn page(self) -> Page {
+        match self {
+            Self::Flux(view) => Page::Flux(view),
+            Self::ExternalSecrets(view) => Page::ExternalSecrets(view),
+        }
+    }
+
+    /// Stands for the page when it has nothing to list.
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Flux(_) => flux_view::ICON,
+            Self::ExternalSecrets(_) => eso_view::ICON,
+        }
+    }
+
+    /// What the page says when the cluster has none of its kinds, and what to do.
+    pub fn not_installed(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Flux(_) => (flux_view::NOT_INSTALLED, flux_view::NOT_INSTALLED_HINT),
+            Self::ExternalSecrets(_) => (eso_view::NOT_INSTALLED, eso_view::NOT_INSTALLED_HINT),
         }
     }
 
@@ -158,6 +182,10 @@ impl IntegrationTable {
     pub fn problem(&self) -> Option<(bool, &str)> {
         let problem = self.problem.as_deref()?;
         Some((self.partial, problem))
+    }
+
+    pub fn loading_text(&self) -> Option<String> {
+        (!self.loaded).then(|| format!("Loading {}…", self.source.title()))
     }
 
     pub fn empty_text(&self) -> Option<String> {
@@ -293,7 +321,12 @@ mod tests {
         let source = Source::Flux(FluxView::Kustomizations);
         let mut table = IntegrationTable::new(conn(), source, Vec::new(), true);
         assert_eq!(table.empty_text(), None);
+        assert_eq!(
+            table.loading_text().as_deref(),
+            Some("Loading Kustomizations…")
+        );
         send(&mut table, listed(vec![of_kind("Kustomization", "apps")]));
+        assert_eq!(table.loading_text(), None);
         send(
             &mut table,
             IntegrationMessage::Listed(Listed {

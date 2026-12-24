@@ -7,7 +7,7 @@ use dioxus::prelude::*;
 use podscope_core::integration_table::{IntegrationMessage as M, IntegrationTable, Source};
 use podscope_core::object_panel::PanelMessage;
 
-use crate::app::{AskSeed, Page};
+use crate::app::AskSeed;
 use crate::k8s::ClusterConn;
 use crate::part::{use_part, Part};
 use crate::rows::RowView;
@@ -18,7 +18,29 @@ use crate::ui::object_menu::{
     panel_dialogs, row_menu, use_jumps, Jump, NamespacePicker, PanelHost,
 };
 use crate::ui::resource_list::{render_cell, use_main_window};
-use crate::ui::{eso_pages, flux_pages};
+
+/// Placeholder shown when the cluster has none of the kinds of the page.
+pub fn not_installed(title: &str, source: Source) -> Element {
+    let (text, hint) = source.not_installed();
+    rsx! {
+        div { class: "page",
+            div { class: "page-toolbar",
+                h2 { "{title}" }
+            }
+            div { class: "page-body",
+                div { class: "page-placeholder",
+                    div { class: "placeholder-icon", {source.icon()} }
+                    div { {text} }
+                    div {
+                        class: "dim",
+                        style: "margin-top: 8px; max-width: 520px;",
+                        {hint}
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[component]
 pub fn IntegrationListPage(
@@ -49,26 +71,17 @@ pub fn IntegrationListPage(
     use_effect(use_reactive((&ns_filter,), move |(namespaces,)| {
         table.send(M::Namespaces(namespaces));
     }));
-    let page = match source {
-        Source::Flux(view) => Page::Flux(view),
-        Source::ExternalSecrets(view) => Page::ExternalSecrets(view),
-    };
-    use_jumps(pane_key, page, move |jump| table.send(M::Arrive(jump)));
+    use_jumps(pane_key, source.page(), move |jump| {
+        table.send(M::Arrive(jump))
+    });
     let send = use_callback(move |message| table.send(M::Panel(message)));
     let menu = use_menu_ctx();
 
     let title = source.title();
     let state = table.read();
     if state.not_installed {
-        return match source {
-            Source::Flux(_) => flux_pages::not_installed(title),
-            Source::ExternalSecrets(_) => eso_pages::not_installed(title),
-        };
+        return not_installed(title, source);
     }
-    let icon = match source {
-        Source::Flux(_) => "⧉",
-        Source::ExternalSecrets(_) => "☁",
-    };
     let panel = &state.panel;
     let details = panel.selected.clone().map(|row| {
         let kind = state.kind(&row);
@@ -112,10 +125,10 @@ pub fn IntegrationListPage(
                 div { class: if *ok { "page-status ok" } else { "page-status err" }, "{text}" }
             }
             div { class: "page-body",
-                if !state.loaded {
+                if let Some(text) = state.loading_text() {
                     div { class: "page-placeholder",
                         div { class: "spinner" }
-                        div { "Loading {title}…" }
+                        div { "{text}" }
                     }
                 } else {
                     table { class: "res-table",
@@ -136,7 +149,7 @@ pub fn IntegrationListPage(
                     }
                     if let Some(text) = state.empty_text() {
                         div { class: "page-placeholder",
-                            div { class: "placeholder-icon", {icon} }
+                            div { class: "placeholder-icon", {source.icon()} }
                             div { "{text}" }
                         }
                     }

@@ -50,6 +50,10 @@ pub fn use_jumps(pane_key: String, page: Page, mut on_arrival: impl FnMut(JumpTo
 #[derive(Clone, Copy, PartialEq)]
 pub struct NamespacePicker(pub Callback<Vec<String>>);
 
+pub fn open_in_browser(url: &str) -> Result<(), String> {
+    webbrowser::open(url).map_err(|e| format!("Could not open {url}: {e}"))
+}
+
 /// Where the requests of a panel go.
 #[derive(Clone, Copy)]
 pub struct PanelHost {
@@ -72,9 +76,7 @@ impl PanelHost {
                 }
             }
             PanelRequest::Copy(text) => copy(text, false)?,
-            PanelRequest::OpenUrl(url) => {
-                webbrowser::open(&url).map_err(|e| format!("Could not open {url}: {e}"))?;
-            }
+            PanelRequest::OpenUrl(url) => open_in_browser(&url)?,
             // The table takes these itself.
             PanelRequest::Refresh => {}
         }

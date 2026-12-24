@@ -2,93 +2,52 @@
 //! stores, operator events, managed Secrets) and list pages for the
 //! operator's kinds.
 
-use std::time::Duration;
-
 use dioxus::prelude::*;
 use podscope_core::eso_view::{
     self, activity_note, attention_note, figure_text, hidden_events_text, managed_secrets_note,
-    open_url, stores_note, used_by_text, used_text, GETTING_STARTED, SHOWN_EVENTS,
+    open_url, shown_events, stores_note, used_by_text, used_text, EsoDashboard, EsoStatus,
+    GETTING_STARTED,
 };
+use podscope_core::integration_table::Source;
 
-use crate::eso::dashboard::{
-    self, Activity, Attention, Dashboard, Figure, ManagedSecret, Snapshot, StoreRow,
-};
+use crate::eso::dashboard::{Activity, Attention, Dashboard, Figure, ManagedSecret, StoreRow};
 use crate::eso::EsoView;
 use crate::k8s::ClusterConn;
+use crate::part::use_part;
+use crate::ui::integration_list::not_installed;
 use crate::ui::loading::LoadingIndicator;
 use crate::ui::resource_list::render_cell;
-
-/// Placeholder shown when the cluster has no External Secrets CRDs.
-pub fn not_installed(title: &str) -> Element {
-    rsx! {
-        div { class: "page",
-            div { class: "page-toolbar",
-                h2 { "{title}" }
-            }
-            div { class: "page-body",
-                div { class: "page-placeholder",
-                    div { class: "placeholder-icon", "☁" }
-                    div { {eso_view::NOT_INSTALLED} }
-                    div {
-                        class: "dim",
-                        style: "margin-top: 8px; max-width: 520px;",
-                        {eso_view::NOT_INSTALLED_HINT}
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ------------------------------------------------------------- dashboard ---
 
 /// Figures by health, what needs attention, the stores and their use, recent
 /// operator events and the managed Secrets.
 #[component]
 pub fn EsoDashboardPage(conn: ClusterConn, on_navigate: EventHandler<EsoView>) -> Element {
-    let mut snapshot = use_signal(|| None::<Snapshot>);
-    let mut refresh_error = use_signal(|| None::<String>);
-
-    let client = use_signal(|| conn.client.clone());
-    let versions = use_signal(|| conn.integration_versions.clone());
-    use_future(move || async move {
-        let client = client.read().clone();
-        let versions = versions.read().clone();
-        loop {
-            match dashboard::snapshot(&client, &versions).await {
-                // Older figures say more than none.
-                Snapshot::Unreachable(error) => refresh_error.set(Some(error)),
-                current => {
-                    snapshot.set(Some(current));
-                    refresh_error.set(None);
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(10)).await;
+    let page = use_part(|| EsoDashboard::new(conn), |_, ()| {});
+    let state = page.read();
+    let content = match state.status() {
+        EsoStatus::NotInstalled => {
+            let source = Source::ExternalSecrets(EsoView::Dashboard);
+            return not_installed(source.title(), source);
         }
-    });
-
-    let error = refresh_error();
-    let content = match &*snapshot.read() {
-        Some(Snapshot::NotInstalled) => return not_installed(EsoView::Dashboard.title()),
-        Some(Snapshot::NotAllowed) => not_allowed(),
-        Some(Snapshot::Empty) => nothing_created(),
-        Some(Snapshot::Figures(dashboard)) => figures_view(dashboard, on_navigate),
-        None | Some(Snapshot::Unreachable(_)) if error.is_some() => rsx! {
-            div { class: "page-placeholder", "The status of External Secrets could not be loaded" }
+        EsoStatus::NotAllowed => not_allowed(),
+        EsoStatus::Unused => nothing_created(),
+        EsoStatus::Known(dashboard) => figures_view(dashboard, on_navigate),
+        EsoStatus::Failed => rsx! {
+            div { class: "page-placeholder", {eso_view::NOT_LOADED} }
         },
-        None | Some(Snapshot::Unreachable(_)) => rsx! {
-            LoadingIndicator { message: "Loading External Secrets status…".to_string() }
+        EsoStatus::Loading => rsx! {
+            LoadingIndicator { message: eso_view::LOADING }
         },
     };
     rsx! {
         div { class: "page",
             div { class: "page-toolbar",
                 h2 { {EsoView::Dashboard.title()} }
-                if error.is_some() && snapshot.read().is_some() {
-                    span { class: "toolbar-meta", role: "status", "Refresh failed · Showing earlier status" }
+                if let Some(text) = state.stale_text() {
+                    span { class: "toolbar-meta", role: "status", {text} }
                 }
             }
-            if let Some(error) = error {
+            if let Some(error) = &state.error {
                 div { class: "page-error", "{error}" }
             }
             div { class: "page-body", {content} }
@@ -115,7 +74,7 @@ fn nothing_created() -> Element {
                 {eso_view::NOTHING_CREATED_HINT}
             }
             button { class: "btn-link", onclick: move |_| open_url(GETTING_STARTED),
-                "Open the getting started guide"
+                {eso_view::OPEN_GUIDE}
             }
         }
     }
@@ -194,11 +153,9 @@ fn attention_table(rows: &[Attention], on_navigate: EventHandler<EsoView>) -> El
         table { class: "res-table",
             thead {
                 tr {
-                    th { "Status" }
-                    th { "Kind" }
-                    th { "Namespace" }
-                    th { "Name" }
-                    th { "Message" }
+                    for column in eso_view::ATTENTION_COLUMNS {
+                        th { {column} }
+                    }
                 }
             }
             tbody {
@@ -228,12 +185,9 @@ fn stores_table(rows: &[StoreRow], on_navigate: EventHandler<EsoView>) -> Elemen
         table { class: "res-table",
             thead {
                 tr {
-                    th { "Status" }
-                    th { "Kind" }
-                    th { "Namespace" }
-                    th { "Name" }
-                    th { "Provider" }
-                    th { "External secrets" }
+                    for column in eso_view::STORE_COLUMNS {
+                        th { {column} }
+                    }
                 }
             }
             tbody {
@@ -259,16 +213,13 @@ fn activity_table(rows: &[Activity], on_navigate: EventHandler<EsoView>) -> Elem
         table { class: "res-table",
             thead {
                 tr {
-                    th { "Reason" }
-                    th { "Object" }
-                    th { "Namespace" }
-                    th { "Count" }
-                    th { "Last seen" }
-                    th { "Message" }
+                    for column in eso_view::EVENT_COLUMNS {
+                        th { {column} }
+                    }
                 }
             }
             tbody {
-                for row in rows.iter().take(SHOWN_EVENTS) {
+                for row in shown_events(rows) {
                     tr {
                         key: "{row.kind}/{row.namespace}/{row.name}/{row.reason}",
                         onclick: {
@@ -303,10 +254,9 @@ fn managed_secrets_table(rows: &[ManagedSecret], on_navigate: EventHandler<EsoVi
         table { class: "res-table",
             thead {
                 tr {
-                    th { "Referenced by a pod" }
-                    th { "Namespace" }
-                    th { "Secret" }
-                    th { "External secret" }
+                    for column in eso_view::SECRET_COLUMNS {
+                        th { {column} }
+                    }
                 }
             }
             tbody {
