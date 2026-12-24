@@ -167,10 +167,14 @@ impl SearchState {
 }
 
 /// The match to jump to for `idx`, starting over after the last of `count`,
-/// which must not be 0. Going back from the first match gives `usize::MAX`,
-/// which is the last match only when `count` is a power of two.
+/// which must not be 0.
 pub fn wrap_match(idx: usize, count: usize) -> usize {
     idx.rem_euclid(count)
+}
+
+/// The match before `idx`, starting over before the first of `count`.
+pub fn previous_match(idx: usize, count: usize) -> usize {
+    idx.checked_sub(1).unwrap_or(count.saturating_sub(1))
 }
 
 /// Scroll position that puts a match towards the top of the viewport, with
@@ -869,6 +873,7 @@ mod tests {
     #[test]
     fn match_navigation_wraps_and_leaves_lines_above() {
         assert_eq!((wrap_match(1, 3), wrap_match(3, 3)), (1, 0));
+        assert_eq!((previous_match(2, 3), previous_match(0, 3)), (1, 2));
         assert_eq!(match_scroll_top(100, 20.0, 600.0), 1790.0);
         assert_eq!(match_scroll_top(1, 20.0, 600.0), 0.0);
     }

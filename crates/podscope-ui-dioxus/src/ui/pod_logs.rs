@@ -411,6 +411,7 @@ pub fn PodLogs(
     let matches = st.matches.clone();
     let n_matches = matches.len();
     let active_idx = st.active_index(active());
+    let match_count = st.matches.len();
     let count_text = st.count_text(active_idx);
     // The active match's offsets — layout_line marks its pieces.
     let active_match = if n_matches == 0 {
@@ -516,7 +517,7 @@ pub fn PodLogs(
                             if ev.key() == Key::Enter {
                                 ev.prevent_default();
                                 if ev.modifiers().shift() {
-                                    goto_match(search, active, follow, scroll_top, viewport_h, view_data, active_idx.wrapping_sub(1));
+                                    goto_match(search, active, follow, scroll_top, viewport_h, view_data, logs::previous_match(active_idx, match_count));
                                 } else {
                                     goto_match(search, active, follow, scroll_top, viewport_h, view_data, active_idx + 1);
                                 }
@@ -532,7 +533,7 @@ pub fn PodLogs(
                             class: "logs-search-nav",
                             title: "Previous match (Shift+Enter)",
                             disabled: n_matches == 0,
-                            onclick: move |_| goto_match(search, active, follow, scroll_top, viewport_h, view_data, active_idx.wrapping_sub(1)),
+                            onclick: move |_| goto_match(search, active, follow, scroll_top, viewport_h, view_data, logs::previous_match(active_idx, match_count)),
                             "‹"
                         }
                         button {

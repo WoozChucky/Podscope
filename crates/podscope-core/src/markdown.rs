@@ -33,14 +33,14 @@ pub fn parse_inline(s: &str) -> Vec<Inline> {
             }
         }
         let Some((marker, kind, pos)) = best else {
-            out.push(Inline::Text(rest.to_string()));
+            push_text(&mut out, rest);
             break;
         };
         if pos > 0 {
-            out.push(Inline::Text(rest[..pos].to_string()));
+            push_text(&mut out, &rest[..pos]);
         }
         let after = &rest[pos + marker.len()..];
-        // Find the closing marker; when absent the rest is literal.
+        // Find the closing marker. Without one, this one is just text.
         let close = match kind {
             Kind::Bold => after.find("**"),
             Kind::Code => after.find('`'),
@@ -57,12 +57,36 @@ pub fn parse_inline(s: &str) -> Vec<Inline> {
                 rest = &after[end + marker.len()..];
             }
             None => {
-                out.push(Inline::Text(rest.to_string()));
-                break;
+                push_text(&mut out, marker);
+                rest = after;
             }
         }
     }
     out
+}
+
+/// Adds text, to the last piece if that is text too.
+fn push_text(out: &mut Vec<Inline>, more: &str) {
+    if let Some(Inline::Text(text)) = out.last_mut() {
+        text.push_str(more);
+    } else {
+        out.push(Inline::Text(more.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod unclosed_marker_tests {
+    use super::{parse_inline, Inline};
+
+    #[test]
+    fn a_marker_without_an_end_is_text() {
+        let text = |s: &str| Inline::Text(s.to_string());
+        assert_eq!(parse_inline("2 * 3"), [text("2 * 3")]);
+        assert_eq!(
+            parse_inline("2 * 3 `x`"),
+            [text("2 * 3 "), Inline::Code("x".into())]
+        );
+    }
 }
 
 #[derive(Clone, Copy)]
