@@ -8,6 +8,8 @@ use std::time::Duration;
 use keyboard_types::{Code, Key, Modifiers};
 use podscope_ai as ai;
 
+use crate::ask_ai::Around;
+use crate::background_prompts::{PromptForm, PromptFormMessage};
 use crate::clusters::{self, AddKubeconfig, ClusterCommand, RemoveTarget};
 use crate::discovery::{self, NavEntry};
 use crate::dock::{Dock, DockMenuAction, DockRequest, DockTab};
@@ -53,6 +55,7 @@ pub enum Dialog {
     BackgroundPrompts {
         shortcuts: Vec<PromptShortcut>,
         has_provider: bool,
+        form: PromptForm,
     },
 }
 
@@ -225,6 +228,8 @@ pub enum WindowMessage {
     AskAbout(AskSeed),
     AiRuns(usize),
     BackgroundPrompts(Box<AiSettings>),
+    /// Something in the dialog for them.
+    InPrompts(PromptFormMessage),
     RunPrompt(String),
     /// Runs the prompt with this id.
     RunSavedPrompt(String),
@@ -301,6 +306,22 @@ impl MainWindow {
             (dock_tab.clone(), tab.and_then(Tab::connection).cloned())
         });
         panes.collect()
+    }
+
+    /// What the Ask AI panel has to know.
+    pub fn around_ask(&self) -> Around {
+        let tab = self.tab().cloned();
+        let conn = self.connection().cloned();
+        let (context, namespaces, nav_history) = tab
+            .map(|tab| (tab.context, tab.namespaces, tab.nav_history))
+            .unwrap_or_default();
+        Around {
+            conn,
+            context,
+            namespaces,
+            nav_history,
+            ask: self.ask.clone(),
+        }
     }
 
     /// The name a cluster is shown with.
@@ -1153,7 +1174,15 @@ impl Model for MainWindow {
                 self.dialog = Some(Dialog::BackgroundPrompts {
                     has_provider: ai::is_configured(&ai),
                     shortcuts: ai.prompt_shortcuts,
+                    form: PromptForm::default(),
                 });
+            }
+            M::InPrompts(message) => {
+                if let Some(Dialog::BackgroundPrompts { form, .. }) = &mut self.dialog {
+                    if let Some(next) = form.update(message) {
+                        self.update(next, cx);
+                    }
+                }
             }
             M::RunSavedPrompt(id) => {
                 let prompt = self.prompts.iter().find(|prompt| prompt.id == id);

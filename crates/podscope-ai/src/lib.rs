@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use futures::StreamExt;
+pub use reqwest::Client as HttpClient;
 use serde_json::{json, Value};
 
 use crate::settings::AiSettings;
@@ -359,8 +360,8 @@ impl ContentBlocks {
 
 /// The shared HTTP client. Streaming responses must not hit a global timeout,
 /// so only the connect phase is bounded.
-pub fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+pub fn http_client() -> HttpClient {
+    HttpClient::builder()
         .connect_timeout(Duration::from_secs(15))
         .build()
         .expect("reqwest client")

@@ -760,23 +760,17 @@ fn ClusterDialog(window: Part<MainWindow>, dialog: Dialog) -> Element {
         Dialog::BackgroundPrompts {
             shortcuts,
             has_provider,
-        } => {
-            let problem = main.prompt_problem(has_provider);
-            rsx! {
-                BackgroundPromptModal {
-                    shortcuts,
-                    commands: main.prompts.clone(),
-                    enabled: problem.is_none(),
-                    disabled_reason: problem.unwrap_or_default(),
-                    on_run: move |prompt| window.send(M::RunPrompt(prompt)),
-                    on_save_command: move |(id, label, prompt, pin)| {
-                        window.send(M::SavePrompt { id, label, prompt, pin })
-                    },
-                    on_delete_command: move |id| window.send(M::DeletePrompt(id)),
-                    on_cancel: move |_| window.send(M::CloseDialog),
-                }
+            form,
+        } => rsx! {
+            BackgroundPromptModal {
+                form,
+                shortcuts,
+                commands: main.prompts.clone(),
+                problem: main.prompt_problem(has_provider),
+                on_change: move |message| window.send(M::InPrompts(message)),
+                on_cancel: move |_| window.send(M::CloseDialog),
             }
-        }
+        },
     }
 }
 
@@ -924,14 +918,7 @@ pub fn App() -> Element {
                 }
                 if main.ask.was_opened {
                     AiChatDrawer {
-                        open: main.ask.is_open,
-                        conn,
-                        context: dock_context,
-                        namespaces: tab.map(|tab| tab.namespaces.clone()).unwrap_or_default(),
-                        nav_history: tab.map(|tab| tab.nav_history.clone()).unwrap_or_default(),
-                        seed: main.ask.seed.clone(),
-                        background_request: main.ask.background.clone(),
-                        prompt_shortcut_request: main.ask.show_prompts,
+                        around: main.around_ask(),
                         on_close: move |_| window.send(M::CloseAsk),
                     }
                 }

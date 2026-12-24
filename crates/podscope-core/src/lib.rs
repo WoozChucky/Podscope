@@ -7,6 +7,8 @@ use podscope_settings as settings;
 
 pub mod actions;
 pub mod ansi;
+pub mod ask_ai;
+pub mod background_prompts;
 pub mod capacity_view;
 pub mod charts;
 pub mod chat;

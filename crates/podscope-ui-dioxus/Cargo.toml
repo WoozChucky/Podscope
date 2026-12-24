@@ -44,7 +44,6 @@ vte = "0.15"
 # keyboard_types::Key is used in the terminal key encoder's public signature;
 # same version dioxus-html re-exports through its keyboard events.
 keyboard-types = "0.7"
-arboard = { version = "3.7.0", default-features = false }
 webbrowser = "1.2"
 rfd = "0.18.0"
 regex = "1.13.2"

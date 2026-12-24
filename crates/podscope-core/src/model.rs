@@ -45,12 +45,14 @@ pub trait Model: 'static {
 
 type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
 type Work<M> = Box<dyn FnOnce(Out<M>) -> Job + Send>;
+/// Something that is over at once.
+type Write<M> = Box<dyn FnOnce(&Out<M>)>;
 
 enum Effect<M> {
     Start(&'static str, u64, Work<M>),
     Stop(&'static str, u64),
     Finish(Work<M>),
-    Save(Box<dyn FnOnce()>),
+    Save(Write<M>),
 }
 
 /// What an update wants to happen next.
@@ -133,7 +135,15 @@ impl<T: Model + ?Sized> Context<T> {
     /// Writes to the settings, or does something else that is over at once, in
     /// the order of the calls.
     pub fn save(&mut self, write: impl FnOnce() + 'static) {
-        self.effects.push(Effect::Save(Box::new(write)));
+        self.effects.push(Effect::Save(Box::new(|_| write())));
+    }
+
+    /// Like [`Context::save`], for something that can fail or has a result. It
+    /// comes back as a message.
+    pub fn save_then(&mut self, write: impl FnOnce() -> T::Message + 'static) {
+        self.effects.push(Effect::Save(Box::new(|out| {
+            out.send(write());
+        })));
     }
 
     /// Updates a part inside this one. Its messages come back through `wrap`,
@@ -146,17 +156,20 @@ impl<T: Model + ?Sized> Context<T> {
     ) {
         let mut inner = Context::default();
         update(&mut inner);
+        let inner_out = move |out: Out<T::Message>| -> Out<P::Message> {
+            Out(Arc::new(move |message| out.send(wrap(message))))
+        };
         let outer = move |work: Work<P::Message>| -> Work<T::Message> {
-            Box::new(move |out: Out<T::Message>| {
-                work(Out(Arc::new(move |message| out.send(wrap(message)))))
-            })
+            Box::new(move |out| work(inner_out(out)))
         };
         self.effects
             .extend(inner.effects.into_iter().map(|effect| match effect {
                 Effect::Start(name, id, work) => Effect::Start(name, id, outer(work)),
                 Effect::Stop(name, id) => Effect::Stop(name, id),
                 Effect::Finish(work) => Effect::Finish(outer(work)),
-                Effect::Save(write) => Effect::Save(write),
+                Effect::Save(write) => {
+                    Effect::Save(Box::new(move |out| write(&inner_out(out.clone()))))
+                }
             }));
         self.requests.extend(inner.requests.into_iter().map(ask));
     }
@@ -278,7 +291,7 @@ impl<M: Send + 'static> Runner<M> {
                         task.abort();
                     }
                 }
-                Effect::Save(write) => write(),
+                Effect::Save(write) => write(&self.out),
                 Effect::Finish(work) => {
                     handle().spawn(work(self.out.clone()));
                 }
@@ -371,6 +384,34 @@ mod tests {
         let batch = futures::executor::block_on(inbox.next_batch()).unwrap();
         runner.step(&mut model, batch);
         assert_eq!(model.total, 106);
+    }
+
+    #[test]
+    fn what_was_saved_comes_back_as_a_message_also_from_a_part_inside() {
+        struct Outer(Counter);
+        impl Model for Outer {
+            type Message = Message;
+            type Request = &'static str;
+
+            fn start(&mut self, _: &mut Context<Self>) {}
+
+            fn update(&mut self, message: Message, cx: &mut Context<Self>) {
+                let update = |cx: &mut Context<Counter>| self.0.update(message, cx);
+                cx.part(|message| message, |request| request, update);
+            }
+        }
+        let (mut runner, mut inbox) = Runner::new();
+        let mut cx = Context::<Outer>::default();
+        cx.part(
+            |message| message,
+            |request| request,
+            |cx: &mut Context<Counter>| cx.save_then(|| Message::Count(7)),
+        );
+        runner.run(cx);
+        let mut outer = Outer(Counter::default());
+        let batch = futures::executor::block_on(inbox.next_batch()).unwrap();
+        runner.step(&mut outer, batch);
+        assert_eq!(outer.0.total, 7);
     }
 
     #[test]

@@ -1,337 +1,60 @@
-//! The "Ask AI" chat drawer: profiles with the user's own API key
-//! (OpenAI-compatible / Anthropic), Ask and Agent modes, the read-only kube + cost tool loop, the
-//! seeded per-resource commands, and per-context conversation persistence.
+//! The "Ask AI" chat drawer and its dialogs, drawn from
+//! [`podscope_core::ask_ai`].
 
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use dioxus::html::events::{MountedEvent, ScrollBehavior};
 use dioxus::html::geometry::PixelsVector2D;
 use dioxus::prelude::*;
-use podscope_core::chat::{
-    self, Conversation, ExternalSearchConfirmation, Msg, ToolCallAcc, TurnCtx, MAX_TOOL_ROUNDS,
-};
-use serde_json::{json, Value};
+use podscope_core::ask_ai::settings_form::{self, FieldView, SettingsMessage};
+use podscope_core::ask_ai::{Around, AskAi, AskMessage as M, Real};
+use podscope_core::background_prompts::{self, PromptForm, PromptFormMessage};
+use podscope_core::chat::{self, Msg};
+use podscope_core::clipboard;
 
-use crate::ai::{self, AiEvent, ChatMode, ProviderKind};
-use crate::app::{AskAiRequest, AskResource};
-use crate::k8s::ClusterConn;
-use crate::settings::{self, AiSettings, PromptShortcut};
+use crate::ai::ProviderKind;
+use crate::part::{use_part, Part};
+use crate::settings::{BackgroundPrompt, PanelKind, PromptShortcut};
 use crate::ui::markdown::Markdown;
+use crate::ui::resizable_panel::ResizablePanel;
 use crate::ui::shell::AssistantIcon;
 use crate::ui::text_box::TextBox;
 
-/// Change the saved AI settings and show the result.
-fn change_ai_settings(mut shown: Signal<AiSettings>, change: impl FnOnce(&mut AiSettings)) {
-    shown.set(chat::change_ai_settings(change));
+/// A text for a [`TextBox`] that the core keeps too, and can change.
+fn use_shared_text(in_core: Memo<String>) -> Signal<String> {
+    let mut text = use_signal(|| in_core.peek().clone());
+    use_effect(move || {
+        let in_core = in_core();
+        if *text.peek() != in_core {
+            text.set(in_core);
+        }
+    });
+    text
 }
-
-// ------------------------------------------------------------------- turn ---
-
-fn answer_external_search(
-    mut sender: Signal<Option<tokio::sync::oneshot::Sender<bool>>>,
-    mut request: Signal<Option<ExternalSearchConfirmation>>,
-    approved: bool,
-) {
-    if let Some(sender) = sender.write().take() {
-        let _ = sender.send(approved);
-    }
-    request.set(None);
-}
-
-/// Run one user turn: stream the reply, execute any tool calls, feed the
-/// results back, repeat until the model stops calling tools. Updates the
-/// conversation, stream-text, busy and cancel signals as it goes and
-/// persists the wire history at the end.
-#[allow(clippy::too_many_arguments)]
-async fn send_turn(
-    turn: TurnCtx,
-    user_text: String,
-    instruction: Option<String>,
-    mut conv: Signal<Conversation>,
-    mut stream_text: Signal<String>,
-    mut busy: Signal<bool>,
-    mut cancel: Signal<Option<Arc<AtomicBool>>>,
-    mut external_confirmation: Signal<Option<ExternalSearchConfirmation>>,
-    mut confirmation_sender: Signal<Option<tokio::sync::oneshot::Sender<bool>>>,
-    session: Signal<u64>,
-    allow_internet_search: bool,
-) {
-    // The signals show another conversation once the session has changed, so
-    // this turn must not touch them any more.
-    let own_session = *session.peek();
-    let left = move || *session.peek() != own_session;
-
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    cancel.set(Some(cancel_flag.clone()));
-    busy.set(true);
-
-    chat::record_user_message(&mut conv.write(), &user_text, instruction.as_deref());
-
-    let sett = &turn.settings;
-    let resolved = ai::resolve(sett);
-    let Some(model) = resolved.models.first().cloned() else {
-        let mut c = conv.write();
-        c.0.push(chat::no_provider_error());
-        busy.set(false);
-        cancel.set(None);
-        return;
-    };
-
-    let run_id = ai::register_run(
-        &turn.cluster_id,
-        &user_text,
-        sett.chat_mode,
-        cancel_flag.clone(),
-    );
-    let http = ai::http_client();
-    let tools = chat::chat_tools(sett.chat_mode, allow_internet_search);
-
-    let mut rounds = 0usize;
-    loop {
-        if cancel_flag.load(Ordering::Relaxed) {
-            break;
-        }
-        rounds += 1;
-        if rounds > MAX_TOOL_ROUNDS {
-            let mut c = conv.write();
-            c.0.push(chat::tool_rounds_error());
-            break;
-        }
-
-        // The directive + implicit context are rebuilt every round (the
-        // user may have navigated while the agent was working).
-        let messages = turn.request_messages(&resolved, conv.read().1.clone());
-
-        // Stream one assistant response, collecting text + tool calls.
-        let acc = Arc::new(Mutex::new(Vec::<ToolCallAcc>::new()));
-        let acc_in = acc.clone();
-        let mut provider_content = None;
-        let mut cut_off = false;
-        let stream_in = stream_text;
-        let stream_result = ai::stream_chat(
-            &http,
-            &resolved,
-            &model,
-            &messages,
-            &tools,
-            &cancel_flag,
-            |ev| match ev {
-                AiEvent::Content(blocks) => provider_content = Some(blocks),
-                AiEvent::CutOff => cut_off = true,
-                AiEvent::Text(t) if !left() => {
-                    let mut s = stream_in;
-                    s.set(s() + &t);
-                }
-                AiEvent::ToolCallDelta {
-                    index,
-                    id,
-                    name,
-                    arguments,
-                } => {
-                    if let Ok(mut v) = acc_in.lock() {
-                        chat::add_tool_call_delta(&mut v, index, id, name, &arguments);
-                    }
-                }
-                AiEvent::Text(_) | AiEvent::Done => {}
-            },
-        )
-        .await;
-
-        if left() {
-            ai::finish_run(run_id);
-            return;
-        }
-
-        let text_acc = stream_text();
-        stream_text.set(String::new());
-
-        if let Err(e) = stream_result {
-            let mut c = conv.write();
-            c.0.push(Msg::Error {
-                text: format!("{e:#}"),
-            });
-            break;
-        }
-
-        let calls = acc
-            .lock()
-            .map(|v| chat::finished_tool_calls(&v, cut_off))
-            .unwrap_or_default();
-
-        // Finalise the assistant turn in both views.
-        chat::record_reply(
-            &mut conv.write(),
-            text_acc,
-            &calls,
-            provider_content,
-            cut_off,
-        );
-
-        if calls.is_empty() || cancel_flag.load(Ordering::Relaxed) {
-            break;
-        }
-
-        // Execute tool calls in order. External web search pauses for explicit
-        // user confirmation before any query leaves this machine.
-        for call in &calls {
-            if cancel_flag.load(Ordering::Relaxed) {
-                break;
-            }
-            let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
-            let result = if call.name == "internet_search" {
-                match chat::internet_search_query(&args, allow_internet_search) {
-                    Ok(query) => {
-                        let (sender, receiver) = tokio::sync::oneshot::channel();
-                        external_confirmation.set(Some(ExternalSearchConfirmation {
-                            query: query.to_string(),
-                        }));
-                        confirmation_sender.set(Some(sender));
-                        let approved = chat::wait_for_search_answer(receiver, &cancel_flag).await;
-                        if left() {
-                            ai::finish_run(run_id);
-                            return;
-                        }
-                        confirmation_sender.set(None);
-                        external_confirmation.set(None);
-                        chat::answered_internet_search(&args, approved).await
-                    }
-                    Err(e) => Err(e),
-                }
-            } else {
-                crate::ai_tools::dispatch_read_only(
-                    &turn.client,
-                    &turn.discovery,
-                    &turn.integration_versions,
-                    &call.name,
-                    &args,
-                )
-                .await
-            };
-            if left() {
-                ai::finish_run(run_id);
-                return;
-            }
-            chat::record_tool_result(&mut conv.write(), call, result);
-        }
-    }
-
-    chat::answer_open_calls(&mut conv.write().1);
-    chat::save_conversation(&turn.cluster_id, &conv.read().1);
-    ai::finish_run(run_id);
-    busy.set(false);
-    cancel.set(None);
-}
-
-// ---------------------------------------------------------------- component ---
 
 /// The Ask AI drawer. Docked to the right of
-/// the main area. It stays mounted while hidden (`open: false`) so an
+/// the main area. It stays mounted while hidden, so an
 /// in-flight reply survives closing the drawer.
 #[component]
-pub fn AiChatDrawer(
-    open: bool,
-    conn: Option<ClusterConn>,
-    context: String,
-    namespaces: Vec<String>,
-    nav_history: Vec<String>,
-    seed: Option<AskAiRequest>,
-    background_request: Option<AskAiRequest>,
-    prompt_shortcut_request: u64,
-    on_close: EventHandler<()>,
-) -> Element {
-    // Conversation: render view + the wire history that goes back to the API.
-    let mut conv = use_signal(Conversation::default);
-    let mut stream_text = use_signal(String::new);
-    let mut busy = use_signal(|| false);
-    let mut cancel = use_signal(|| None::<Arc<AtomicBool>>);
-    // Changes when the conversation on screen is replaced.
-    let mut session = use_signal(|| 0u64);
-    let external_confirmation = use_signal(|| None::<ExternalSearchConfirmation>);
-    let confirmation_sender = use_signal(|| None::<tokio::sync::oneshot::Sender<bool>>);
-    let mut input = use_signal(String::new);
-    // The attached resource chip (from a seeded command) + its one-shot
-    // instruction, sent as a system message right after the next user turn.
-    let mut chip = use_signal(|| None::<AskResource>);
-    let mut instruction = use_signal(|| None::<String>);
-    let sett = use_signal(settings::load_ai);
-    let mut show_settings = use_signal(|| false);
-    let mut show_what = use_signal(|| false);
-    let mut show_prompts = use_signal(|| false);
-    let mut show_save_prompt = use_signal(|| false);
-    let mut prompt_label = use_signal(String::new);
-    // Guards against re-applying the same seed on every render.
-    let mut last_seed = use_signal(|| 0u64);
-    let mut last_background_request = use_signal(|| 0u64);
-    // The context whose conversation is currently loaded.
-    let mut loaded_for = use_signal(String::new);
+pub fn AiChatDrawer(around: Around, on_close: EventHandler<()>) -> Element {
+    let first = around.clone();
+    let chat = use_part(|| AskAi::new(Arc::new(Real::default()), first), |_, ()| {});
+    use_effect(use_reactive((&around,), move |(around,)| {
+        chat.send(M::Around(Box::new(around)));
+    }));
+    let draft = use_memo(move || chat.read().draft().to_string());
+    let input = use_shared_text(draft);
 
     // Scroll-container handle for the auto-scroll effect (pod-logs pattern).
     let mut view_data = use_signal(|| None::<Rc<MountedData>>);
     let on_view_mount = move |ev: MountedEvent| {
         view_data.set(Some(ev.data()));
     };
-
-    // Stop the reply that is being written and cut it off from the signals.
-    let mut end_session = move || {
-        session += 1;
-        if let Some(flag) = cancel.take() {
-            flag.store(true, Ordering::Relaxed);
-        }
-        busy.set(false);
-        answer_external_search(confirmation_sender, external_confirmation, false);
-        stream_text.set(String::new());
-    };
-
-    // Switching cluster tabs swaps the conversation; an in-flight reply
-    // belongs to the previous context, so it ends here. `use_reactive` turns
-    // the (non-reactive) context prop into an effect dependency so the
-    // effect re-runs when the front tab changes.
-    use_effect(use_reactive((&context,), move |(ctx,)| {
-        if *loaded_for.peek() != ctx {
-            if *busy.peek() {
-                let wire = chat::interrupted_history(conv.peek().1.clone(), &stream_text.peek());
-                chat::save_conversation(&loaded_for.peek(), &wire);
-            }
-            end_session();
-            conv.set(chat::load_conversation(&ctx));
-            input.set(String::new());
-            chip.set(None);
-            instruction.set(None);
-            loaded_for.set(ctx);
-        }
-    }));
-
-    // A freshly seeded command pre-fills the input, attaches its resource
-    // chip and keeps its instruction for the next send. Reactive on the
-    // seed prop so re-running the same command (a new id) re-seeds.
-    use_effect(use_reactive((&seed,), move |(s,)| {
-        if let Some(s) = s {
-            if s.id > last_seed() {
-                last_seed.set(s.id);
-                input.set(s.message.clone());
-                if let Some(r) = s.resource.clone() {
-                    chip.set(Some(r));
-                }
-                instruction.set(s.instruction.clone());
-            }
-        }
-    }));
-
-    use_effect(use_reactive(
-        (&prompt_shortcut_request,),
-        move |(request,)| {
-            if request > 0 {
-                show_prompts.set(true);
-            }
-        },
-    ));
-
     // Keep the newest message in view.
+    let newest = use_memo(move || chat.read().newest());
     use_effect(move || {
-        let _ = busy();
-        let _ = stream_text.read().len();
+        newest.read();
         let Some(data) = view_data.read().clone() else {
             return;
         };
@@ -347,219 +70,120 @@ pub fn AiChatDrawer(
         });
     });
 
-    let set_mode = move |mode: ChatMode| change_ai_settings(sett, |s| s.chat_mode = mode);
-    let on_stop = move || {
-        if let Some(flag) = cancel() {
-            flag.store(true, Ordering::Relaxed);
-        }
-    };
-    let ctx_for_clear = context.clone();
-    let on_clear = move |_| {
-        end_session();
-        conv.set(Conversation::default());
-        chat::save_conversation(&ctx_for_clear, &[]);
-    };
-    let start_save_prompt = move |_| {
-        if input.read().trim().is_empty() {
-            return;
-        }
-        prompt_label.set(String::new());
-        show_prompts.set(false);
-        show_save_prompt.set(true);
-    };
-    let cancel_save_prompt = move |_| show_save_prompt.set(false);
-    let save_prompt = {
-        move |_| {
-            let label = prompt_label.read().trim().to_string();
-            let prompt = input.read().trim().to_string();
-            if !chat::can_save_prompt(&label, &prompt) {
-                return;
-            }
-            change_ai_settings(sett, |s| {
-                chat::add_prompt_shortcut(&mut s.prompt_shortcuts, label, prompt)
-            });
-            show_save_prompt.set(false);
-        }
-    };
-
-    // The two send paths (Enter in the textarea, the send button) each need
-    // their own owned copy of the non-Copy turn inputs.
-    let send_args = SendArgs {
-        conn: conn.clone(),
-        context: context.clone(),
-        namespaces: namespaces.clone(),
-        nav_history: nav_history.clone(),
-    };
-    let sa_enter = send_args.clone();
-    let sa_button = send_args.clone();
-    let background_send = send_args.clone();
-    use_effect(use_reactive((&background_request,), move |(request,)| {
-        if let Some(request) = request {
-            if request.id > last_background_request() {
-                last_background_request.set(request.id);
-                input.set(request.message.clone());
-                chip.set(request.resource.clone());
-                instruction.set(request.instruction.clone());
-                background_send.send(
-                    input,
-                    busy,
-                    instruction,
-                    chip,
-                    sett,
-                    conv,
-                    stream_text,
-                    cancel,
-                    external_confirmation,
-                    confirmation_sender,
-                    session,
-                    false,
-                );
-            }
-        }
-    }));
-
-    let open_cls = if open {
+    let model = chat.read();
+    let open_cls = if model.is_open() {
         "chat-drawer"
     } else {
         "chat-drawer chat-hidden"
     };
-    let busy_value = busy();
-    let conv_msgs = conv.read().0.clone();
-    let streaming = stream_text();
-    let chip_value = chip.read().clone();
-    let mode = sett.read().chat_mode;
-    let configured = ai::is_configured(&sett.read());
-    let show_settings_value = show_settings();
-    let show_what_value = show_what();
-    let external_confirmation_value = external_confirmation.read().clone();
-    let connected = conn.is_some();
-    let input_value = input();
-    let prompt_shortcuts = sett.read().prompt_shortcuts.clone();
-    let welcome = chat::welcome_text(configured);
-    let pinging_label = chat::send_label(busy_value);
-
-    // "What the AI can see" disclosure, precomputed (no printf in rsx).
-    let what_namespaces = chat::seen_namespaces(&namespaces);
-    let what_resource = chat::seen_resource(chip_value.as_ref());
-    let what_pages = chat::seen_pages(&nav_history);
+    let busy = model.is_busy();
+    let configured = model.is_configured();
+    let connected = model.is_connected();
+    let shortcuts = model.prompts();
 
     rsx! {
-        crate::ui::resizable_panel::ResizablePanel { kind: crate::settings::PanelKind::Ai, class: open_cls.to_string(),
+        ResizablePanel { kind: PanelKind::Ai, class: open_cls.to_string(),
             div { class: "chat-header",
                 div { class: "chat-title",
                     AssistantIcon { size: 17 }
-                    span { "Podscope AI" }
+                    span { {chat::TITLE} }
                 }
                 div { class: "chat-mode",
-                    button {
-                        class: if mode == ChatMode::Ask { "chat-mode-btn active" } else { "chat-mode-btn" },
-                        title: "Conversational help about your cluster",
-                        onclick: move |_| set_mode(ChatMode::Ask),
-                        "Ask"
-                    }
-                    button {
-                        class: if mode == ChatMode::Agent { "chat-mode-btn active" } else { "chat-mode-btn" },
-                        title: ChatMode::agent_tooltip(),
-                        onclick: move |_| set_mode(ChatMode::Agent),
-                        "Agent"
+                    for mode in chat::MODES {
+                        button {
+                            class: if mode == model.mode() { "chat-mode-btn active" } else { "chat-mode-btn" },
+                            title: chat::mode_label(mode).1,
+                            onclick: move |_| chat.send(M::Mode(mode)),
+                            {chat::mode_label(mode).0}
+                        }
                     }
                 }
                 div { class: "toolbar-spacer" }
                 button {
                     class: "chat-icon-btn",
-                    title: "What the AI can see",
-                    onclick: move |_| show_what.toggle(),
+                    title: chat::SEEN_TITLE,
+                    onclick: move |_| chat.send(M::ToggleSeen),
                     "ⓘ"
                 }
                 button {
                     class: "chat-icon-btn",
-                    title: "AI settings",
-                    onclick: move |_| show_settings.set(true),
+                    title: chat::SETTINGS_TIP,
+                    onclick: move |_| chat.send(M::OpenSettings),
                     "⚙"
                 }
                 button {
                     class: "chat-icon-btn",
-                    title: "New chat",
-                    disabled: busy_value,
-                    onclick: on_clear,
+                    title: chat::NEW_CHAT_TIP,
+                    disabled: busy,
+                    onclick: move |_| chat.send(M::NewChat),
                     "✚"
                 }
                 button {
                     class: "chat-icon-btn",
-                    title: "Close",
+                    title: chat::CLOSE_TIP,
                     onclick: move |_| on_close.call(()),
                     "✕"
                 }
             }
-            if show_what_value {
+            if model.shows_seen {
                 div { class: "chat-what",
-                    div { class: "chat-what-title", "What the AI can see" }
-                    div { class: "chat-what-row",
-                        span { class: "chat-what-k", "Cluster" }
-                        span { "{context}" }
-                    }
-                    div { class: "chat-what-row",
-                        span { class: "chat-what-k", "Namespaces" }
-                        span { "{what_namespaces}" }
-                    }
-                    div { class: "chat-what-row",
-                        span { class: "chat-what-k", "Resource" }
-                        span { "{what_resource}" }
-                    }
-                    div { class: "chat-what-row",
-                        span { class: "chat-what-k", "Recent pages" }
-                        span { "{what_pages}" }
+                    div { class: "chat-what-title", {chat::SEEN_TITLE} }
+                    for (name, value) in model.seen() {
+                        div { class: "chat-what-row",
+                            span { class: "chat-what-k", "{name}" }
+                            span { "{value}" }
+                        }
                     }
                     div { class: "chat-what-note",
                         {chat::TOOLS_NOTE}
                     }
                 }
             }
-            if let Some(request) = external_confirmation_value {
-                div { class: "modal-backdrop", onclick: move |_| answer_external_search(confirmation_sender, external_confirmation, false) }
+            if let Some(query) = model.search_question() {
+                div { class: "modal-backdrop", onclick: move |_| chat.send(M::AnswerSearch(false)) }
                 div { class: "modal external-search-confirmation",
                     div { class: "modal-title", {chat::SEARCH_TITLE} }
                     div { class: "modal-text",
                         {chat::SEARCH_NOTE}
                     }
-                    div { class: "external-search-query", "{request.query}" }
+                    div { class: "external-search-query", "{query}" }
                     div { class: "modal-buttons",
                         button {
                             class: "btn",
-                            onclick: move |_| answer_external_search(confirmation_sender, external_confirmation, false),
-                            "Don't search"
+                            onclick: move |_| chat.send(M::AnswerSearch(false)),
+                            {chat::DO_NOT_SEARCH}
                         }
                         button {
                             class: "btn primary",
-                            onclick: move |_| answer_external_search(confirmation_sender, external_confirmation, true),
-                            "Search the web"
+                            onclick: move |_| chat.send(M::AnswerSearch(true)),
+                            {chat::SEARCH}
                         }
                     }
                 }
             }
             div { class: "chat-scroll", onmounted: on_view_mount,
-                if conv_msgs.is_empty() && !busy_value {
+                if model.is_empty() {
                     div { class: "chat-welcome",
                         div { class: "chat-welcome-icon", AssistantIcon { size: 44 } }
-                        div { class: "chat-welcome-text", "{welcome}" }
+                        div { class: "chat-welcome-text", {chat::welcome_text(configured)} }
                         if !configured {
                             button {
                                 class: "btn primary",
-                                onclick: move |_| show_settings.set(true),
-                                "Configure AI provider"
+                                onclick: move |_| chat.send(M::OpenSettings),
+                                {chat::CONFIGURE}
                             }
                         }
                     }
                 }
-                for m in conv_msgs {
-                    {render_msg(&m)}
+                for m in model.messages() {
+                    {render_msg(m)}
                 }
-                if busy_value {
+                if busy {
                     div { class: "chat-msg chat-assistant",
-                        if streaming.is_empty() {
-                            div { class: "chat-thinking", "Thinking…" }
+                        if model.streamed().is_empty() {
+                            div { class: "chat-thinking", {chat::THINKING} }
                         } else {
-                            Markdown { text: streaming }
+                            Markdown { text: model.streamed().to_string() }
                         }
                     }
                 }
@@ -570,7 +194,7 @@ pub fn AiChatDrawer(
                         {chat::DISCONNECTED_NOTE}
                     }
                 }
-                if let Some(c) = chip_value.as_ref() {
+                if let Some(c) = model.resource() {
                     div { class: "chat-chip",
                         span { class: "chat-chip-kind", "{c.kind}" }
                         span { class: "chat-chip-name", "{c.name}" }
@@ -579,8 +203,8 @@ pub fn AiChatDrawer(
                         }
                         button {
                             class: "chat-chip-x",
-                            title: "Detach resource",
-                            onclick: move |_| chip.set(None),
+                            title: chat::DETACH_TIP,
+                            onclick: move |_| chat.send(M::DetachResource),
                             "✕"
                         }
                     }
@@ -588,61 +212,26 @@ pub fn AiChatDrawer(
                 div { class: "chat-prompt-tools",
                     button {
                         class: "chat-prompt-toggle",
-                        title: "Insert a saved prompt",
-                        disabled: prompt_shortcuts.is_empty(),
-                        onclick: move |_| show_prompts.set(!show_prompts()),
-                        "Prompts"
-                        if !prompt_shortcuts.is_empty() {
-                            span { class: "chat-prompt-count", "{prompt_shortcuts.len()}" }
+                        title: chat::PROMPTS_TIP,
+                        disabled: shortcuts.is_empty(),
+                        onclick: move |_| chat.send(M::TogglePrompts),
+                        {chat::PROMPTS}
+                        if !shortcuts.is_empty() {
+                            span { class: "chat-prompt-count", "{shortcuts.len()}" }
                         }
                     }
                     button {
                         class: "chat-prompt-save",
-                        title: "Save the current draft as a prompt shortcut",
-                        disabled: input_value.trim().is_empty() || busy_value,
-                        onclick: start_save_prompt,
-                        "Save draft"
+                        title: chat::SAVE_DRAFT_TIP,
+                        disabled: !model.can_name_draft(),
+                        onclick: move |_| chat.send(M::NameDraft),
+                        {chat::SAVE_DRAFT}
                     }
-                    if show_prompts() {
+                    if model.shows_prompts {
                         div { class: "chat-prompt-menu",
-                            div { class: "chat-prompt-menu-title", "Saved prompt shortcuts" }
-                            for shortcut in prompt_shortcuts.clone() {
-                                {
-                                    let label = shortcut.label.clone();
-                                    let prompt = shortcut.prompt.clone();
-                                    let remove_label = shortcut.label.clone();
-                                    let remove_prompt = shortcut.prompt.clone();
-                                    rsx! {
-                                        div { key: "{label}", class: "chat-prompt-entry",
-                                            button {
-                                                class: "chat-prompt-select",
-                                                title: "{prompt}",
-                                                onclick: move |_| {
-                                                    input.set(prompt.clone());
-                                                    show_prompts.set(false);
-                                                },
-                                                span { class: "chat-prompt-label", "{label}" }
-                                                span { class: "chat-prompt-preview", "{prompt}" }
-                                            }
-                                            button {
-                                                class: "chat-prompt-remove",
-                                                title: "Remove prompt shortcut",
-                                                onclick: {
-                                                    move |_| {
-                                                        change_ai_settings(sett, |s| {
-                                                            chat::remove_prompt_shortcut(
-                                                                &mut s.prompt_shortcuts,
-                                                                &remove_label,
-                                                                &remove_prompt,
-                                                            );
-                                                        });
-                                                    }
-                                                },
-                                                "✕"
-                                            }
-                                        }
-                                    }
-                                }
+                            div { class: "chat-prompt-menu-title", {chat::PROMPTS_TITLE} }
+                            for shortcut in shortcuts.iter().cloned() {
+                                PromptEntry { key: "{shortcut.label}", chat, shortcut }
                             }
                         }
                     }
@@ -650,38 +239,19 @@ pub fn AiChatDrawer(
                 div { class: "chat-input-row",
                     TextBox {
                         text: input,
-                        label: "Message",
+                        label: chat::INPUT_LABEL,
                         class: "chat-textarea",
-                        placeholder: "Ask anything",
+                        placeholder: chat::INPUT_PLACEHOLDER,
                         disabled: !connected,
-                        on_enter: move |_| {
-                            sa_enter.send(
-                                input, busy, instruction, chip, sett,
-                                conv, stream_text, cancel,
-                                external_confirmation, confirmation_sender, session,
-                                open,
-                            );
-                        },
+                        on_input: move |text| chat.send(M::Draft(text)),
+                        on_enter: move |_| chat.send(M::Send),
                     }
                     button {
                         class: "chat-send",
-                        title: "{pinging_label}",
-                        disabled: !chat::send_enabled(connected, &input_value, busy_value),
-                        onclick: {
-                            move |_| {
-                                if busy_value {
-                                    on_stop();
-                                } else {
-                                    sa_button.send(
-                                        input, busy, instruction, chip, sett,
-                                        conv, stream_text, cancel,
-                                        external_confirmation, confirmation_sender, session,
-                                        open,
-                                    );
-                                }
-                            }
-                        },
-                        if busy_value { "■" } else { "➤" }
+                        title: chat::send_label(busy),
+                        disabled: !model.can_send_or_stop(),
+                        onclick: move |_| chat.send(if busy { M::Stop } else { M::Send }),
+                        if busy { "■" } else { "➤" }
                     }
                 }
                 div { class: "chat-disclaimer",
@@ -689,46 +259,64 @@ pub fn AiChatDrawer(
                 }
             }
         }
-        if show_save_prompt() {
-            div { class: "modal-backdrop", onclick: cancel_save_prompt }
+        if let Some(name) = &model.naming {
+            div { class: "modal-backdrop", onclick: move |_| chat.send(M::DoNotSaveDraft) }
             div { class: "modal prompt-shortcut-modal",
-                div { class: "modal-title", "Save prompt shortcut" }
+                div { class: "modal-title", {chat::SAVE_PROMPT_TITLE} }
                 div { class: "ai-field",
-                    label { "Shortcut name" }
+                    label { {chat::PROMPT_NAME_LABEL} }
                     input {
                         class: "ai-input",
-                        value: "{prompt_label()}",
-                        placeholder: "e.g. Investigate this workload",
+                        value: "{name}",
+                        placeholder: chat::PROMPT_NAME_PLACEHOLDER,
                         autofocus: true,
-                        oninput: move |ev: FormEvent| prompt_label.set(ev.value()),
+                        oninput: move |ev: FormEvent| chat.send(M::TypeName(ev.value())),
                     }
                 }
                 div { class: "modal-text prompt-shortcut-preview",
-                    "This saves the current draft so you can insert it into another conversation."
-                    pre { "{input_value}" }
+                    {chat::SAVE_PROMPT_NOTE}
+                    pre { {model.draft()} }
                 }
                 div { class: "modal-buttons",
-                    button { class: "btn", onclick: cancel_save_prompt, "Cancel" }
+                    button {
+                        class: "btn",
+                        onclick: move |_| chat.send(M::DoNotSaveDraft),
+                        "Cancel"
+                    }
                     button {
                         class: "btn primary",
-                        disabled: !chat::can_save_prompt(&prompt_label(), &input_value),
-                        onclick: save_prompt,
-                        "Save shortcut"
+                        disabled: !model.can_save_draft(),
+                        onclick: move |_| chat.send(M::SaveDraft),
+                        {chat::SAVE_PROMPT}
                     }
                 }
             }
         }
-        if show_settings_value {
-            SettingsModal {
-                initial: sett(),
-                on_close: move |_| show_settings.set(false),
-                on_save: {
-                    let mut sett = sett;
-                    move |s: AiSettings| {
-                        sett.set(s);
-                        show_settings.set(false);
-                    }
-                },
+        if model.form.is_some() {
+            SettingsModal { chat }
+        }
+    }
+}
+
+/// A saved prompt in the menu.
+#[component]
+fn PromptEntry(chat: Part<AskAi>, shortcut: PromptShortcut) -> Element {
+    let prompt = shortcut.prompt.clone();
+    let removed = shortcut.clone();
+    rsx! {
+        div { class: "chat-prompt-entry",
+            button {
+                class: "chat-prompt-select",
+                title: "{shortcut.prompt}",
+                onclick: move |_| chat.send(M::InsertPrompt(prompt.clone())),
+                span { class: "chat-prompt-label", "{shortcut.label}" }
+                span { class: "chat-prompt-preview", "{shortcut.prompt}" }
+            }
+            button {
+                class: "chat-prompt-remove",
+                title: chat::REMOVE_PROMPT_TIP,
+                onclick: move |_| chat.send(M::RemovePrompt(removed.clone())),
+                "✕"
             }
         }
     }
@@ -738,208 +326,107 @@ pub fn AiChatDrawer(
 /// hidden Ask AI host, so progress and cancellation appear in Processes.
 #[component]
 pub fn BackgroundPromptModal(
+    form: PromptForm,
     shortcuts: Vec<PromptShortcut>,
-    commands: Vec<settings::BackgroundPrompt>,
-    enabled: bool,
-    disabled_reason: String,
-    on_run: EventHandler<String>,
-    on_save_command: EventHandler<(Option<String>, String, String, bool)>,
-    on_delete_command: EventHandler<String>,
+    commands: Vec<BackgroundPrompt>,
+    /// Why nothing can run now.
+    problem: Option<&'static str>,
+    on_change: EventHandler<PromptFormMessage>,
     on_cancel: EventHandler<()>,
 ) -> Element {
-    let mut prompt = use_signal(String::new);
-    let mut label = use_signal(String::new);
-    let mut selected_id = use_signal(|| None::<String>);
+    use background_prompts as text;
+    use PromptFormMessage as P;
+    let in_core = use_memo(use_reactive((&form.prompt,), |(prompt,)| prompt));
+    let prompt = use_shared_text(in_core);
     let select_shortcuts = shortcuts.clone();
-    let mut prompt_from_select = prompt;
     let selected_prompt = move |ev: FormEvent| {
-        if let Ok(index) = ev.value().parse::<usize>() {
-            if let Some(shortcut) = select_shortcuts.get(index) {
-                prompt_from_select.set(shortcut.prompt.clone());
-                label.set(shortcut.label.clone());
-                selected_id.set(None);
-            }
+        let place = ev.value().parse::<usize>().ok();
+        if let Some(shortcut) = place.and_then(|place| select_shortcuts.get(place)) {
+            on_change.call(P::Insert(shortcut.clone()));
         }
     };
     let select_commands = commands.clone();
     let load_command = move |ev: FormEvent| {
-        if let Some(command) = select_commands.iter().find(|item| item.id == ev.value()) {
-            selected_id.set(Some(command.id.clone()));
-            label.set(command.label.clone());
-            prompt.set(command.prompt.clone());
-        } else {
-            selected_id.set(None);
-        }
+        let mut commands = select_commands.iter();
+        let command = commands.find(|item| item.id == ev.value());
+        on_change.call(P::Choose(command.cloned()));
     };
-    let save = {
-        let prompt = prompt;
-        let label = label;
-        let selected_id = selected_id;
-        move |pin: bool| {
-            on_save_command.call((
-                selected_id.read().clone(),
-                label.read().trim().to_string(),
-                prompt.read().trim().to_string(),
-                pin,
-            ));
-        }
-    };
-    let run = {
-        let prompt = prompt;
-        move |_| on_run.call(prompt.read().trim().to_string())
-    };
-    let prompt_value = prompt.read().clone();
-    let label_value = label.read().clone();
-    let selected_id_value = selected_id.read().clone().unwrap_or_default();
+    let selected_id = form.id.clone().unwrap_or_default();
     rsx! {
         div { class: "modal-backdrop", onclick: move |_| on_cancel.call(()) }
         div { class: "modal background-prompt-modal",
-            div { class: "modal-title", "Ask AI: Run Prompt in Background" }
-            div { class: "modal-text",
-                "The answer will appear in Background Processes. You can stop the run from the status bar."
-            }
+            div { class: "modal-title", {text::TITLE} }
+            div { class: "modal-text", {text::NOTE} }
             if !commands.is_empty() {
-                label { class: "background-prompt-label", "Saved background commands" }
+                label { class: "background-prompt-label", {text::COMMANDS_LABEL} }
                 select {
                     class: "background-prompt-select",
-                    value: "{selected_id_value}",
+                    value: "{selected_id}",
                     onchange: load_command,
-                    option { value: "", "Choose a command to edit…" }
+                    option { value: "", {text::NO_COMMAND} }
                     for command in commands.iter() {
                         option { value: "{command.id}", "{command.label}" }
                     }
                 }
             }
             if !shortcuts.is_empty() {
-                label { class: "background-prompt-label", "Insert a saved Ask AI prompt" }
+                label { class: "background-prompt-label", {text::SHORTCUTS_LABEL} }
                 select {
                     class: "background-prompt-select",
                     value: "",
                     onchange: selected_prompt,
-                    option { value: "", "Choose a prompt…" }
+                    option { value: "", {text::NO_SHORTCUT} }
                     for (index, shortcut) in shortcuts.iter().enumerate() {
                         option { value: "{index}", "{shortcut.label}" }
                     }
                 }
             }
-            label { class: "background-prompt-label", "Command name" }
+            label { class: "background-prompt-label", {text::NAME_LABEL} }
             input {
                 class: "background-prompt-select",
-                placeholder: "e.g. Check cluster health",
-                value: "{label_value}",
-                oninput: move |ev: FormEvent| label.set(ev.value()),
+                placeholder: text::NAME_PLACEHOLDER,
+                value: "{form.label}",
+                oninput: move |ev: FormEvent| on_change.call(P::Label(ev.value())),
             }
             TextBox {
                 text: prompt,
-                label: "Prompt",
+                label: text::PROMPT_LABEL,
                 class: "background-prompt-textarea",
-                placeholder: "What should the AI investigate?",
+                placeholder: text::PROMPT_PLACEHOLDER,
+                on_input: move |text| on_change.call(P::Prompt(text)),
             }
-            if !enabled {
-                div { class: "dialog-error", "{disabled_reason}" }
+            if let Some(problem) = problem {
+                div { class: "dialog-error", "{problem}" }
             }
             div { class: "modal-buttons background-prompt-actions",
-                if let Some(id) = selected_id.read().clone() {
+                if form.id.is_some() {
                     button {
                         class: "btn",
-                        onclick: {
-                            let mut selected_id = selected_id;
-                            let mut label = label;
-                            let mut prompt = prompt;
-                            move |_| {
-                                on_delete_command.call(id.clone());
-                                selected_id.set(None);
-                                label.set(String::new());
-                                prompt.set(String::new());
-                            }
-                        },
-                        "Delete command"
+                        onclick: move |_| on_change.call(P::Delete),
+                        {text::DELETE}
                     }
                 }
                 button {
                     class: "btn",
-                    disabled: !chat::can_save_prompt(&label_value, &prompt_value),
-                    onclick: move |_| save(false),
-                    "Save command"
+                    disabled: !form.can_save(),
+                    onclick: move |_| on_change.call(P::Save { pin: false }),
+                    {text::SAVE}
                 }
                 button {
                     class: "btn",
-                    disabled: !chat::can_save_prompt(&label_value, &prompt_value),
-                    onclick: move |_| save(true),
-                    "Save & Pin"
+                    disabled: !form.can_save(),
+                    onclick: move |_| on_change.call(P::Save { pin: true }),
+                    {text::SAVE_AND_PIN}
                 }
                 button { class: "btn", onclick: move |_| on_cancel.call(()), "Cancel" }
                 button {
                     class: "btn primary",
-                    disabled: !enabled || prompt_value.trim().is_empty(),
-                    onclick: run,
-                    "Run in Background"
+                    disabled: !form.can_run(problem),
+                    onclick: move |_| on_change.call(P::Run),
+                    {text::RUN}
                 }
             }
         }
-    }
-}
-
-/// The non-Copy inputs a send needs, cloned once per render so both send
-/// paths (Enter, button) can own a copy.
-#[derive(Clone)]
-struct SendArgs {
-    conn: Option<ClusterConn>,
-    context: String,
-    namespaces: Vec<String>,
-    nav_history: Vec<String>,
-}
-
-impl SendArgs {
-    #[allow(clippy::too_many_arguments)]
-    fn send(
-        &self,
-        mut input: Signal<String>,
-        busy: Signal<bool>,
-        mut instruction: Signal<Option<String>>,
-        chip: Signal<Option<AskResource>>,
-        sett: Signal<AiSettings>,
-        conv: Signal<Conversation>,
-        stream_text: Signal<String>,
-        cancel: Signal<Option<Arc<AtomicBool>>>,
-        external_confirmation: Signal<Option<ExternalSearchConfirmation>>,
-        confirmation_sender: Signal<Option<tokio::sync::oneshot::Sender<bool>>>,
-        session: Signal<u64>,
-        allow_internet_search: bool,
-    ) {
-        let text = input.read().trim().to_string();
-        if text.is_empty() || busy() {
-            return;
-        }
-        let Some(conn) = self.conn.clone() else {
-            return;
-        };
-        input.set(String::new());
-        let instr = instruction.take();
-        let resource = chip.read().clone().map(|c| (c.kind, c.name, c.namespace));
-        let turn = TurnCtx {
-            client: conn.client,
-            discovery: conn.discovery,
-            integration_versions: conn.integration_versions,
-            settings: sett.read().clone(),
-            cluster_id: self.context.clone(),
-            namespaces: self.namespaces.clone(),
-            nav_history: self.nav_history.clone(),
-            resource,
-        };
-        spawn(send_turn(
-            turn,
-            text,
-            instr,
-            conv,
-            stream_text,
-            busy,
-            cancel,
-            external_confirmation,
-            confirmation_sender,
-            session,
-            allow_internet_search,
-        ));
     }
 }
 
@@ -948,7 +435,7 @@ fn render_msg(m: &Msg) -> Element {
     match m {
         Msg::User { text } => rsx! {
             div { class: "chat-msg chat-user",
-                div { class: "chat-role", "You" }
+                div { class: "chat-role", {chat::USER} }
                 div { class: "chat-bubble", "{text}" }
                 CopyButton { text: text.clone() }
             }
@@ -961,7 +448,7 @@ fn render_msg(m: &Msg) -> Element {
         },
         Msg::ToolCall { name, args } => rsx! {
             details { class: "chat-tool",
-                summary { "⚙ {name}" }
+                summary { {chat::call_title(name)} }
                 if chat::has_arguments(args) {
                     pre { class: "chat-tool-body", "{args}" }
                 }
@@ -973,10 +460,9 @@ fn render_msg(m: &Msg) -> Element {
             } else {
                 "chat-tool chat-tool-err"
             };
-            let mark = chat::result_mark(*ok);
             rsx! {
                 details { class: "{cls}",
-                    summary { "{mark} {name}" }
+                    summary { {chat::result_title(name, *ok)} }
                     pre { class: "chat-tool-body", "{detail}" }
                 }
             }
@@ -988,9 +474,8 @@ fn render_msg(m: &Msg) -> Element {
 }
 
 /// Hover-revealed copy button for a chat message; the tooltip flips to
-/// "Copied" for a moment. Uses the native Win32 clipboard via
-/// arboard (the WebView's own clipboard API needs a permission prompt we'd
-/// rather not deal with).
+/// "Copied" for a moment. Uses the native clipboard (the WebView's own
+/// clipboard API needs a permission prompt we'd rather not deal with).
 #[component]
 fn CopyButton(text: String) -> Element {
     let mut copied = use_signal(|| false);
@@ -998,14 +483,10 @@ fn CopyButton(text: String) -> Element {
         button {
             class: "chat-copy",
             title: {
-                if copied() { "Copied" } else { "Copy message" }
+                if copied() { chat::COPIED } else { chat::COPY_TIP }
             },
             onclick: move |_| {
-                let ok = match arboard::Clipboard::new() {
-                    Ok(mut cb) => cb.set_text(text.clone()).is_ok(),
-                    Err(_) => false,
-                };
-                if ok {
+                if clipboard::copy(text.clone(), false).is_ok() {
                     copied.set(true);
                     spawn(async move {
                         tokio::time::sleep(tokio::time::Duration::from_millis(1500))
@@ -1014,384 +495,163 @@ fn CopyButton(text: String) -> Element {
                     });
                 }
             },
-            "Copy"
+            {chat::COPY}
         }
     }
 }
 
 // ---------------------------------------------------------- settings modal ---
 
-/// One labelled text input in the settings modal.
+/// One labelled input of the settings modal.
 #[component]
-fn AiField(
-    label: String,
-    value: String,
-    placeholder: String,
-    secret: bool,
-    on_change: EventHandler<String>,
-) -> Element {
+fn AiField(view: FieldView, on_change: EventHandler<SettingsMessage>) -> Element {
+    let field = view.field;
+    let text = use_signal(|| view.value.clone());
+    let is_long = view.is_long();
+    let on_input = move |value| on_change.call(SettingsMessage::Type(field, value));
     rsx! {
         div { class: "ai-field",
-            label { "{label}" }
-            input {
-                class: "ai-input",
-                r#type: if secret { "password" } else { "text" },
-                placeholder: "{placeholder}",
-                value: "{value}",
-                oninput: move |ev: FormEvent| on_change.call(ev.value()),
+            label { "{view.label}" }
+            if is_long {
+                TextBox {
+                    text,
+                    label: view.label,
+                    class: "ai-input ai-textarea",
+                    placeholder: view.placeholder,
+                    rows: 3,
+                    on_input,
+                }
+            } else {
+                input {
+                    class: "ai-input",
+                    r#type: if view.is_secret() { "password" } else { "text" },
+                    placeholder: "{view.placeholder}",
+                    value: "{view.value}",
+                    oninput: move |ev: FormEvent| on_input(ev.value()),
+                }
             }
         }
     }
 }
 
-/// One labelled textarea (the custom system prompt).
+/// The AI settings modal.
 #[component]
-fn AiTextArea(
-    label: String,
-    value: String,
-    placeholder: String,
-    on_change: EventHandler<String>,
-) -> Element {
-    let text = use_signal(|| value);
-    rsx! {
-        div { class: "ai-field",
-            label { "{label}" }
-            TextBox {
-                text,
-                label: label.clone(),
-                class: "ai-input ai-textarea",
-                placeholder,
-                rows: 3,
-                on_input: on_change,
-            }
-        }
-    }
-}
-
-/// The AI settings modal. Edits a draft copy; Save persists it, the keys in
-/// Windows Credential Manager and the rest in settings.json, and hands the
-/// result back; "Test connection" runs the ping.
-#[component]
-fn SettingsModal(
-    initial: AiSettings,
-    on_close: EventHandler<()>,
-    on_save: EventHandler<AiSettings>,
-) -> Element {
-    let before = initial.clone();
-    let mut draft = use_signal(move || initial.clone());
-    let mut ping = use_signal(|| None::<(bool, String)>);
-    let mut pinging = use_signal(|| false);
-    let mut cli_confirm = use_signal(|| false);
-    let mut cli_status = use_signal(|| None::<(bool, String)>);
+fn SettingsModal(chat: Part<AskAi>) -> Element {
+    use settings_form as text;
+    use SettingsMessage as S;
+    let model = chat.read();
+    let Some(form) = &model.form else {
+        return rsx! {};
+    };
     let mcp_config = crate::mcp_server::client_config_json();
-
-    let request_cli_launch = move |_| {
-        cli_status.set(None);
-        cli_confirm.set(true);
-    };
-    let launch_cli = move |_| {
-        let executable = draft.read().ai_cli_executable.clone();
-        let result = crate::ai_cli::launch_in_terminal(&executable);
-        cli_status.set(Some(chat::cli_launch_message(result)));
-        cli_confirm.set(false);
-    };
-
-    let on_ping = {
-        move |_| {
-            if pinging() {
-                return;
-            }
-            pinging.set(true);
-            ping.set(None);
-            let s = draft.read().clone();
-            spawn(async move {
-                let result = chat::check_connection(&s).await;
-                pinging.set(false);
-                ping.set(Some(result));
-            });
-        }
-    };
-
-    let on_save_click = {
-        move |_| {
-            let draft = draft.read().clone();
-            match chat::save_draft(&before, draft) {
-                Ok(saved) => on_save.call(saved),
-                Err(e) => ping.set(Some((false, e))),
-            }
-        }
-    };
-
-    let d = draft();
-    let provider = d.provider;
-    let provider_value = match provider {
+    let on_change = use_callback(move |message| chat.send(M::Settings(message)));
+    let provider = form.provider();
+    let value = |provider| match provider {
         ProviderKind::Anthropic => "anthropic",
         ProviderKind::OpenAiCompatible => "openai",
     };
-    let ping_value = ping();
-    let pinging_value = pinging();
-    let cli_confirm_value = cli_confirm();
-    let cli_status_value = cli_status();
-
     rsx! {
-        div { class: "modal-backdrop", onclick: move |_| on_close.call(()) }
+        div { class: "modal-backdrop", onclick: move |_| chat.send(M::CloseSettings) }
         div { class: "modal ai-modal",
-            div { class: "modal-title", "AI settings" }
+            div { class: "modal-title", {text::TITLE} }
             div { class: "modal-text",
                 {chat::KEYS_NOTE}
             }
             div { class: "ai-field",
-                label { "Provider" }
+                label { {text::PROVIDER_LABEL} }
                 select {
                     class: "ai-input",
-                    value: "{provider_value}",
+                    value: value(provider),
                     onchange: move |ev: FormEvent| {
-                        draft.write().provider = match ev.value().as_str() {
+                        on_change.call(S::Provider(match ev.value().as_str() {
                             "anthropic" => ProviderKind::Anthropic,
                             _ => ProviderKind::OpenAiCompatible,
-                        };
-                        ping.set(None);
+                        }));
                     },
-                    option {
-                        value: "openai",
-                        selected: provider == ProviderKind::OpenAiCompatible,
-                        {chat::provider_label(ProviderKind::OpenAiCompatible)}
-                    }
-                    option {
-                        value: "anthropic",
-                        selected: provider == ProviderKind::Anthropic,
-                        {chat::provider_label(ProviderKind::Anthropic)}
+                    for item in chat::PROVIDERS {
+                        option {
+                            value: value(item),
+                            selected: provider == item,
+                            {chat::provider_label(item)}
+                        }
                     }
                 }
             }
-            if provider == ProviderKind::OpenAiCompatible {
-                AiField {
-                    label: "Base URL".to_string(),
-                    value: d.openai.base_url.clone(),
-                    placeholder: "https://api.openai.com/v1".to_string(),
-                    secret: false,
-                    on_change: {
-                        let mut draft = draft;
-                        let mut ping = ping;
-                        move |v: String| {
-                            draft.write().openai.base_url = v;
-                            ping.set(None);
-                        }
-                    },
-                }
-                AiField {
-                    label: "API key".to_string(),
-                    value: d.openai.api_key.clone(),
-                    placeholder: "sk-…".to_string(),
-                    secret: true,
-                    on_change: {
-                        let mut draft = draft;
-                        let mut ping = ping;
-                        move |v: String| {
-                            draft.write().openai.api_key = v;
-                            ping.set(None);
-                        }
-                    },
-                }
-                AiField {
-                    label: "Model IDs (comma-separated)".to_string(),
-                    value: d.openai.model_ids.clone(),
-                    placeholder: "gpt-4o-mini, o3-mini".to_string(),
-                    secret: false,
-                    on_change: {
-                        let mut draft = draft;
-                        let mut ping = ping;
-                        move |v: String| {
-                            draft.write().openai.model_ids = v;
-                            ping.set(None);
-                        }
-                    },
-                }
-                details { class: "ai-advanced",
-                    summary { "Advanced" }
-                    AiField {
-                        label: "Temperature".to_string(),
-                        value: chat::number_text(d.openai.temperature),
-                        placeholder: "provider default".to_string(),
-                        secret: false,
-                        on_change: {
-                            let mut draft = draft;
-                            move |v: String| {
-                                draft.write().openai.temperature = chat::parse_number(&v);
-                            }
-                        },
-                    }
-                    AiField {
-                        label: "Max output tokens".to_string(),
-                        value: chat::number_text(d.openai.max_output_tokens),
-                        placeholder: "provider default".to_string(),
-                        secret: false,
-                        on_change: {
-                            let mut draft = draft;
-                            move |v: String| {
-                                draft.write().openai.max_output_tokens = chat::parse_number(&v);
-                            }
-                        },
-                    }
-                    AiField {
-                        label: "Context window (tokens)".to_string(),
-                        value: chat::number_text(d.openai.context_window),
-                        placeholder: "provider default".to_string(),
-                        secret: false,
-                        on_change: {
-                            let mut draft = draft;
-                            move |v: String| {
-                                draft.write().openai.context_window = chat::parse_number(&v);
-                            }
-                        },
-                    }
-                    AiTextArea {
-                        label: "System prompt".to_string(),
-                        value: d.openai.system_prompt.clone(),
-                        placeholder: "empty = the built-in directive".to_string(),
-                        on_change: {
-                            let mut draft = draft;
-                            move |v: String| {
-                                draft.write().openai.system_prompt = v;
-                            }
-                        },
-                    }
-                }
+            // The fields of another provider are other fields.
+            for view in form.fields() {
+                AiField { key: "{provider:?}-{view.field:?}", view, on_change }
             }
-            if provider == ProviderKind::Anthropic {
-                AiField {
-                    label: "API key".to_string(),
-                    value: d.anthropic.api_key.clone(),
-                    placeholder: "sk-ant-…".to_string(),
-                    secret: true,
-                    on_change: {
-                        let mut draft = draft;
-                        let mut ping = ping;
-                        move |v: String| {
-                            draft.write().anthropic.api_key = v;
-                            ping.set(None);
-                        }
-                    },
-                }
-                AiField {
-                    label: "Model".to_string(),
-                    value: d.anthropic.model.clone(),
-                    placeholder: settings::ANTHROPIC_MODEL.to_string(),
-                    secret: false,
-                    on_change: {
-                        let mut draft = draft;
-                        let mut ping = ping;
-                        move |v: String| {
-                            draft.write().anthropic.model = v;
-                            ping.set(None);
-                        }
-                    },
-                }
-                details { class: "ai-advanced",
-                    summary { "Advanced" }
-                    AiField {
-                        label: "Temperature".to_string(),
-                        value: chat::number_text(d.anthropic.temperature),
-                        placeholder: "leave empty; current models reject it".to_string(),
-                        secret: false,
-                        on_change: {
-                            let mut draft = draft;
-                            move |v: String| {
-                                draft.write().anthropic.temperature = chat::parse_number(&v);
-                            }
-                        },
-                    }
-                    AiField {
-                        label: "Max output tokens".to_string(),
-                        value: chat::number_text(d.anthropic.max_output_tokens),
-                        placeholder: "provider default".to_string(),
-                        secret: false,
-                        on_change: {
-                            let mut draft = draft;
-                            move |v: String| {
-                                draft.write().anthropic.max_output_tokens = chat::parse_number(&v);
-                            }
-                        },
-                    }
-                    AiTextArea {
-                        label: "System prompt".to_string(),
-                        value: d.anthropic.system_prompt.clone(),
-                        placeholder: "empty = the built-in directive".to_string(),
-                        on_change: {
-                            let mut draft = draft;
-                            move |v: String| {
-                                draft.write().anthropic.system_prompt = v;
-                            }
-                        },
+            for provider in [provider] {
+                details { key: "{provider:?}", class: "ai-advanced",
+                    summary { {text::ADVANCED} }
+                    for view in form.advanced_fields() {
+                        AiField { key: "{provider:?}-{view.field:?}", view, on_change }
                     }
                 }
             }
             details { class: "ai-advanced ai-cli-setup",
-                summary { "Launch an AI CLI in Windows Terminal" }
+                summary { {text::CLI_TITLE} }
                 div { class: "modal-text",
                     {chat::CLI_NOTE}
                 }
-                AiField {
-                    label: "AI CLI executable".to_string(),
-                    value: d.ai_cli_executable.clone(),
-                    placeholder: "claude.exe or full path".to_string(),
-                    secret: false,
-                    on_change: {
-                        let mut draft = draft;
-                        let mut cli_confirm = cli_confirm;
-                        let mut cli_status = cli_status;
-                        move |value: String| {
-                            draft.write().ai_cli_executable = value;
-                            cli_confirm.set(false);
-                            cli_status.set(None);
-                        }
-                    },
-                }
-                if cli_confirm_value {
+                AiField { view: form.cli_field(), on_change }
+                if form.asks_to_launch {
                     div { class: "ai-cli-confirm",
-                        "Launch {d.ai_cli_executable.trim()} in Windows Terminal?"
+                        {form.launch_question()}
                     }
                     div { class: "ai-cli-actions",
-                        button { class: "btn", onclick: move |_| cli_confirm.set(false), "Cancel" }
+                        button {
+                            class: "btn",
+                            onclick: move |_| on_change.call(S::DoNotLaunch),
+                            "Cancel"
+                        }
                         button {
                             class: "btn primary",
-                            disabled: d.ai_cli_executable.trim().is_empty(),
-                            onclick: launch_cli,
-                            "Confirm launch"
+                            disabled: !form.can_launch(),
+                            onclick: move |_| on_change.call(S::Launch),
+                            {text::CLI_CONFIRM}
                         }
                     }
                 } else {
                     button {
                         class: "btn ai-cli-launch",
-                        disabled: d.ai_cli_executable.trim().is_empty(),
-                        onclick: request_cli_launch,
-                        "Open in Windows Terminal…"
+                        disabled: !form.can_launch(),
+                        onclick: move |_| on_change.call(S::AskToLaunch),
+                        {text::CLI_OPEN}
                     }
                 }
-                if let Some((ok, message)) = cli_status_value {
-                    div { class: if ok { "ai-ping ok" } else { "ai-ping err" }, "{message}" }
+                if let Some((ok, message)) = &form.launched {
+                    div { class: if *ok { "ai-ping ok" } else { "ai-ping err" }, "{message}" }
                 }
             }
             div { class: "ai-mcp-setup",
-                div { class: "ai-mcp-title", "MCP server — read-only" }
+                div { class: "ai-mcp-title", {text::MCP_TITLE} }
                 div { class: "modal-text",
                     {chat::MCP_NOTE}
                 }
                 pre { class: "ai-mcp-config", "{mcp_config}" }
                 div { class: "ai-mcp-copy", CopyButton { text: mcp_config.clone() } }
             }
-            if let Some((ok, msg)) = ping_value {
-                div { class: if ok { "ai-ping ok" } else { "ai-ping err" }, "{msg}" }
+            if let Some((ok, message)) = &form.outcome {
+                div { class: if *ok { "ai-ping ok" } else { "ai-ping err" }, "{message}" }
             }
             div { class: "modal-buttons",
-                button { class: "btn", onclick: move |_| on_close.call(()), "Cancel" }
                 button {
                     class: "btn",
-                    disabled: pinging_value,
-                    onclick: on_ping,
-                    if pinging_value { "Testing…" } else { "Test connection" }
+                    onclick: move |_| chat.send(M::CloseSettings),
+                    "Cancel"
                 }
-                button { class: "btn primary", onclick: on_save_click, "Save" }
+                button {
+                    class: "btn",
+                    disabled: form.is_checking,
+                    onclick: move |_| on_change.call(S::Check),
+                    {form.check_label()}
+                }
+                button {
+                    class: "btn primary",
+                    onclick: move |_| on_change.call(S::Save),
+                    "Save"
+                }
             }
         }
     }

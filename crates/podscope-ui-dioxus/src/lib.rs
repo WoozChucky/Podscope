@@ -1,6 +1,6 @@
 //! Podscope's front end in a web view, drawn with Dioxus.
 
-use podscope_ai::{self as ai, ai_cli};
+use podscope_ai as ai;
 use podscope_core::page::Page;
 use podscope_core::{actions, extensions, k8s, rows};
 use podscope_integrations::{eso, flux, helm, helm_cli};
@@ -8,7 +8,7 @@ use podscope_kube::discovery;
 use podscope_kube::portforward;
 use podscope_observability::cost;
 use podscope_settings as settings;
-use podscope_tools::{ai_tools, mcp_server};
+use podscope_tools::mcp_server;
 
 mod app;
 mod part;

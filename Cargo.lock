@@ -8088,7 +8088,6 @@ name = "podscope-ui-dioxus"
 version = "0.1.2"
 dependencies = [
  "anyhow",
- "arboard",
  "cargo-packager-updater",
  "dioxus",
  "futures",
