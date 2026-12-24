@@ -14,6 +14,12 @@ come next.
 - Pages open in tabs too. Put two side by side, or move them to a window of their own.
 - Pin pages to the hotbar, or find anything with <kbd>Ctrl</kbd> + <kbd>`</kbd>.
 
+## Two interfaces
+
+- The web view, or a native interface that starts no browser and needs less memory. Both have the same
+  features. The native one is new and marked as a preview.
+- To change it, click the version at the bottom right, choose one and restart.
+
 ## Overview
 
 - CPU and memory over the last hour, 6 hours, day or week.

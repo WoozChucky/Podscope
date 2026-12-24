@@ -66,19 +66,38 @@ has more, including how to turn off the update check and how to uninstall.
 - **Ask AI:** a chat with read-only access to the cluster, using your own
   Anthropic or OpenAI-compatible provider, including local models
 - **MCP server:** the same read-only tools for other AI clients
+- **Two interfaces:** the web view, or a native one that needs less memory. See
+  [below](#two-interfaces)
 
 The plugin system in this repository is experimental and is not enabled in the
 app.
 
+## Two interfaces
+
+Podscope can draw its window in two ways, with the same features, clusters and
+settings:
+
+- **Web view**, the default, uses the WebView2 runtime of Windows.
+- **Native** draws with the graphics card and starts no browser, so it needs less
+  memory. It is new and marked as a preview.
+
+To change it, click the version at the bottom right, choose one and restart. If the
+native interface does not start twice in a row, Podscope opens the web view and
+says why. `podscope.exe --interface web` or `native` chooses one for a single start.
+
 ## Build from source
 
-Podscope is written in Rust with [Dioxus](https://dioxuslabs.com) and
-[kube-rs](https://kube.rs). Install a current stable
-[Rust toolchain](https://rustup.rs) with the MSVC build tools, then:
+Podscope is written in Rust with [kube-rs](https://kube.rs),
+[Dioxus](https://dioxuslabs.com) for the web view and
+[GPUI](https://github.com/zed-industries/gpui) for the native interface. Install a current stable
+[Rust toolchain](https://rustup.rs) with the MSVC build tools and the Windows SDK,
+then:
 
 ```powershell
 cargo run --release
 ```
+
+Add `--no-default-features` to leave out the native interface and build faster.
 
 To build the per-user installer you also need the .NET SDK:
 

@@ -10,7 +10,7 @@ The release executable and MSI build. WiX reports an ICE91 warning about the per
 
 - Restructure Podscope's single Rust package into a workspace of focused crates, without changing user-visible behavior as a side effect of moving code.
 - Build a stable, documented third-party plugin platform, followed by an optional marketplace. This is a Podscope-specific API; compatibility with other products' extensions is not a goal.
-- Keep the existing root desktop package and `podscope` executable. Keep Dioxus UI together initially; split large UI files into modules as their boundaries become clear.
+- Keep the existing root desktop package and `podscope` executable. The window is drawn by one of two interface crates on top of `podscope-core`, see [Two interfaces](TWO_INTERFACES.md).
 - Third-party plugins will use a versioned WebAssembly interface and declarative Podscope UI components. A separate worker process and a host-side permission broker provide isolation and controlled access. Rust is the first SDK; other languages can follow.
 - Existing native features remain native until there is a specific reason to migrate them. The marketplace is not required for local plugin development or ordinary offline use.
 - Deliver small, reviewable slices and commit completed slices periodically. Do not mix unrelated feature work or dependency upgrades into a structural change.
@@ -30,7 +30,9 @@ Names and internal module layouts may be adjusted for implementation needs witho
 
 | Package | Responsibility | Main starting points |
 | --- | --- | --- |
-| `podscope` (root binary) | Desktop startup, Dioxus UI, window/navigation state, desktop composition and view cache | `src/main.rs`, `src/app.rs`, `src/ui/`, `src/view_cache.rs` |
+| `podscope` (root binary) | Desktop startup and choice of the interface | `src/main.rs` |
+| `podscope-core` | Pages, tabs, tables, dialogs, commands and view cache, without a UI toolkit | `src/app.rs`, `src/view_cache.rs`, logic from `src/ui/` |
+| `podscope-ui-dioxus`, `podscope-ui-gpui` | The web view and the native interface | drawing code from `src/ui/` |
 | `podscope-settings` | Settings models and persistence | `src/settings.rs`; serializable AI config types |
 | `podscope-kube` | Connections, kubeconfig, discovery, resource reads/watches/actions and common resource data | `src/k8s.rs`, `discovery.rs`, `rows.rs`, `watch.rs`, `actions.rs`, `manifest.rs`, `portforward.rs`, status helpers |
 | `podscope-integrations` | Helm, Flux and External Secrets services | `src/helm*.rs`, `flux.rs`, `eso.rs` |
@@ -129,9 +131,10 @@ Each milestone ends with its relevant checks, an updated progress note and a sma
 - Specify manifest identity, publisher, version, minimum/maximum supported host API, requested permissions, contributions and entry point. Reject malformed, duplicate or incompatible manifests clearly.
 - Define a language-neutral, versioned WebAssembly component contract, lifecycle, errors, cancellation, limits and declarative UI/event schema. Evaluate concrete runtime/toolchain compatibility on supported platforms before freezing v1.
 - Provide a Rust SDK, local developer mode, example read-only plugin, API documentation and a contract conformance test suite. Development plugins are explicitly loaded and visibly marked unverified.
+- Keep the state of plugin pages in `podscope-core`, and draw every component of the UI schema in both interfaces.
 - Start with pages, navigator entries, commands, detail panels and scoped read-only resource access. No arbitrary JavaScript/HTML, shell, terminal, Secrets, cluster mutations, unrestricted network or AI/MCP tool registration in v1.
 
-**Gate:** a developer can build, load, use and remove the sample without internal Podscope APIs; incompatible versions fail safely and docs reproduce the workflow.
+**Gate:** a developer can build, load, use and remove the sample without internal Podscope APIs; incompatible versions fail safely, the sample looks and works the same in both interfaces, and docs reproduce the workflow.
 
 ### 9. Worker, permissions and local installation
 

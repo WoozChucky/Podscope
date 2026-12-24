@@ -44,7 +44,10 @@ cargo test --workspace --locked
 
 | Path | Contents |
 |---|---|
-| `src/` | Desktop app and UI |
+| `src/` | Starts the app with the chosen interface |
+| `crates/podscope-core` | What the app does, without drawing: pages, tabs, tables, dialogs |
+| `crates/podscope-ui-dioxus` | The web view |
+| `crates/podscope-ui-gpui` | The native interface |
 | `crates/podscope-kube` | Connections, discovery and resource operations |
 | `crates/podscope-observability` | Metrics, Prometheus queries and cost |
 | `crates/podscope-integrations` | Helm, Flux and External Secrets Operator |
@@ -54,6 +57,18 @@ cargo test --workspace --locked
 | `crates/podscope-plugin-*`, `crates/podscope-marketplace` | Experimental plugin work |
 | `installer/` | WiX project for the MSI |
 | `site/` | The website |
+
+### Two interfaces, one behavior
+
+Loading, sorting, commands and texts belong in `podscope-core`, where a test needs no
+window. The two interface crates only draw its state and send it messages. A change
+that people can see goes into both, so try it in both. See
+[Two interfaces](docs/TWO_INTERFACES.md) for how they are built.
+
+```powershell
+cargo run -- --interface web
+cargo run -- --interface native
+```
 
 ## Releasing
 
