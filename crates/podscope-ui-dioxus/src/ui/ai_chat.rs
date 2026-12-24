@@ -16,6 +16,7 @@ use podscope_core::clipboard;
 use crate::ai::ProviderKind;
 use crate::part::{use_part, Part};
 use crate::settings::{BackgroundPrompt, PanelKind, PromptShortcut};
+use crate::ui::focus;
 use crate::ui::markdown::Markdown;
 use crate::ui::resizable_panel::ResizablePanel;
 use crate::ui::shell::AssistantIcon;
@@ -269,7 +270,7 @@ pub fn AiChatDrawer(around: Around, on_close: EventHandler<()>) -> Element {
                         class: "ai-input",
                         value: "{name}",
                         placeholder: chat::PROMPT_NAME_PLACEHOLDER,
-                        autofocus: true,
+                        onmounted: focus,
                         oninput: move |ev: FormEvent| chat.send(M::TypeName(ev.value())),
                     }
                 }

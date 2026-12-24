@@ -23,6 +23,7 @@ use crate::ui::cluster_manager::{
 };
 use crate::ui::context_menu::{ctx_menu_event, use_menu_ctx, ContextMenu, MenuItem, MenuState};
 use crate::ui::cost_page::CostMonitoringPage;
+use crate::ui::dialog_keys::use_dialog_keys;
 use crate::ui::dock::{DockMinimizedBar, DockPanel, DockRequest};
 use crate::ui::eso_pages::EsoDashboardPage;
 use crate::ui::flux_pages::FluxDashboardPage;
@@ -428,6 +429,7 @@ fn PageWindow(apart: SeparateWindow) -> Element {
     let menu = MenuState::new();
     use_context_provider(move || menu);
     use_tab_strip_wheel();
+    use_dialog_keys();
     let jumps = use_signal(|| None);
     use_context_provider(move || JumpSlot(jumps));
     let desktop = dioxus::desktop::use_window();
@@ -807,6 +809,7 @@ pub fn App() -> Element {
     let menu = MenuState::new();
     use_context_provider(move || menu);
     use_tab_strip_wheel();
+    use_dialog_keys();
     let jumps = use_signal(|| None);
     use_context_provider(move || JumpSlot(jumps));
     let mut hotbar_dragged = use_signal(|| None::<Page>);

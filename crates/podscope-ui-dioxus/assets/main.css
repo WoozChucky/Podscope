@@ -2536,6 +2536,11 @@ table.ev-table .ev-msg {
     z-index: 21;
 }
 
+/* It has the focus only for the keyboard to work. */
+.modal:focus {
+    outline: none;
+}
+
 .modal-title {
     font-size: 14px;
     font-weight: 600;

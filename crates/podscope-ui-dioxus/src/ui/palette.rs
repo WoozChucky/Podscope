@@ -11,6 +11,7 @@ use podscope_core::palette::{
 
 use crate::app::Page;
 use crate::part::Part;
+use crate::ui::focus;
 use crate::ui::icons::Symbol;
 
 /// The modal. Mounted only while the palette is open.
@@ -54,7 +55,7 @@ pub fn CommandPalette(window: Part<MainWindow>, hotbar_dragged: Signal<Option<Pa
                 class: "palette-input",
                 placeholder: PLACEHOLDER,
                 value: "{palette.query}",
-                autofocus: true,
+                onmounted: focus,
                 oninput: move |ev: FormEvent| send(P::Search(ev.value())),
                 onkeydown: on_key,
             }
@@ -157,7 +158,7 @@ fn ShortcutDialog(window: Part<MainWindow>, edit: ShortcutEdit, has_shortcut: bo
                 value: "{edit.shortcut}",
                 placeholder: SHORTCUT_PLACEHOLDER,
                 readonly: true,
-                autofocus: true,
+                onmounted: focus,
                 onkeydown: move |ev: KeyboardEvent| {
                     if let Some(shortcut) = shortcut_from_key(ev.key(), ev.modifiers()) {
                         ev.prevent_default();
