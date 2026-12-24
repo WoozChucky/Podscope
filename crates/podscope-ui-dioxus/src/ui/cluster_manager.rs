@@ -3,11 +3,10 @@
 //! (display name) and the icon color picker.
 
 use dioxus::prelude::*;
+pub use podscope_core::clusters::RemoveTarget;
+use podscope_core::clusters::{initial_color, DEFAULT_COLOR};
 
 use crate::ui::yaml::YamlEditor;
-
-/// Default swatch shown by the color inputs when no color is set.
-pub const DEFAULT_COLOR: &str = "#7aa2f7";
 
 /// Paste a kubeconfig YAML; the app writes it
 /// to its own kubeconfigs folder (never merged into the system file) and
@@ -55,22 +54,6 @@ pub fn PasteKubeconfigDialog(
     }
 }
 
-/// Everything the remove dialog needs about one context (plain data, so the
-/// component stays PartialEq-friendly).
-#[derive(Clone, PartialEq)]
-pub struct RemoveTarget {
-    pub context: String,
-    /// Human-readable kubeconfig file path shown in the question.
-    pub source_label: String,
-    /// True when the context lives in the app's own kubeconfigs folder
-    /// (pasted kubeconfigs).
-    pub internal: bool,
-    /// True when this context is the `current-context` of its file.
-    pub is_current: bool,
-    /// All other context names (the "new current context" dropdown options).
-    pub other_contexts: Vec<String>,
-}
-
 /// Confirms removing a context, and the cluster and user entries only it
 /// uses, from its kubeconfig file. When it is the file's current context, the
 /// user can choose which one takes over.
@@ -83,12 +66,8 @@ pub fn RemoveClusterDialog(
     on_remove: EventHandler<Option<String>>,
 ) -> Element {
     let mut new_current = use_signal(String::new);
-    let choose_current = target.is_current && !target.other_contexts.is_empty();
-    let consequence = if target.internal {
-        "This context came from a kubeconfig pasted into Podscope. To use it again, paste it again."
-    } else {
-        "Other tools that read this file, such as kubectl, will no longer have this context."
-    };
+    let choose_current = target.can_choose_current();
+    let consequence = target.consequence();
 
     rsx! {
         div { class: "modal-backdrop", onclick: move |_| on_close.call(()) }
@@ -153,12 +132,7 @@ pub fn ClusterSettingsDialog(
     on_color: EventHandler<Option<String>>,
 ) -> Element {
     let mut name = use_signal(|| display_name.clone().unwrap_or_default());
-    let color_val = use_signal(|| {
-        color
-            .clone()
-            .filter(|c| is_hex_color(c))
-            .unwrap_or_else(|| DEFAULT_COLOR.to_string())
-    });
+    let color_val = use_signal(|| initial_color(color.clone()));
 
     let commit_name = {
         let name = name;
@@ -244,11 +218,7 @@ pub fn IconColorDialog(
     on_pick: EventHandler<String>,
     on_reset: EventHandler<()>,
 ) -> Element {
-    let color_val = use_signal(|| {
-        color
-            .filter(|c| is_hex_color(c))
-            .unwrap_or_else(|| DEFAULT_COLOR.to_string())
-    });
+    let color_val = use_signal(|| initial_color(color));
     // Keep the local readout in sync as well — the input's `value` binds to
     // `color_val`, and picking commits without re-initialising the signal.
     let on_change = {
@@ -292,30 +262,5 @@ pub fn IconColorDialog(
                 }
             }
         }
-    }
-}
-
-/// True when the string is a `#rrggbb` hex color (what `<input type=color>`
-/// produces and what we persist).
-fn is_hex_color(s: &str) -> bool {
-    let Some(hex) = s.strip_prefix('#') else {
-        return false;
-    };
-    hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hex_color_validation() {
-        assert!(is_hex_color("#7aa2f7"));
-        assert!(is_hex_color("#000000"));
-        assert!(!is_hex_color("7aa2f7"));
-        assert!(!is_hex_color("#7aa2f"));
-        assert!(!is_hex_color("#7aa2f77"));
-        assert!(!is_hex_color("#ggaaff"));
-        assert!(!is_hex_color(""));
     }
 }

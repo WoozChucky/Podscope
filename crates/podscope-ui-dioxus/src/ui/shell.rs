@@ -3,12 +3,18 @@
 use std::time::Duration;
 
 use dioxus::prelude::*;
+use podscope_core::clusters::display_name;
+use podscope_core::navigation::{
+    connection_label, empty_slot_label, is_expanded, namespace_scope_label, nav_sections,
+    toggle_group, toggle_namespace, window_title, NavEntry, NavFolder, NavLink, NavSection,
+    ProcessRow,
+};
+pub use podscope_core::navigation::{HotbarCommand, TabView};
+use podscope_core::palette::toggle_theme_label;
 
 use crate::app::{ConnState, Page};
-// Alias: this module has its own local `NavEntry` for the Flux nav tree.
+// Alias: the navigator has its own `NavEntry` for the Flux nav tree.
 use crate::discovery::NavEntry as DiscoveryEntry;
-use crate::eso::EsoView;
-use crate::flux::FluxView;
 use crate::k8s::{ContextInfo, Problem};
 use crate::portforward;
 use crate::settings::{ClusterPref, Theme};
@@ -61,14 +67,8 @@ pub fn TopBar(
     let menu = use_menu_ctx();
 
     let page_title = page.as_ref().map(Page::title);
-    let names = ["Podscope".to_string()].into_iter();
-    let names = names.chain(context).chain(page_title.clone());
-    use_window_title(names.collect::<Vec<_>>().join(" — "));
-    let theme_tip = if theme == Theme::Dark {
-        "Switch to light theme"
-    } else {
-        "Switch to dark theme"
-    };
+    use_window_title(window_title(context, page_title.clone()));
+    let theme_tip = toggle_theme_label(theme);
     let theme_icon = if theme == Theme::Dark { "☀" } else { "☾" };
 
     let first_empty = hotbar_commands.iter().position(Option::is_none);
@@ -105,12 +105,8 @@ pub fn TopBar(
                             let prompt_id = command.prompt_id.clone();
                             let icon = command.icon;
                             let drag_page = page.clone();
-                            let is_missing = page.is_none() && prompt_id.is_none();
-                            let tip = if is_missing {
-                                format!("{label} is not available here · Right-click to remove")
-                            } else {
-                                format!("{label} · Right-click to remove")
-                            };
+                            let is_missing = command.is_missing();
+                            let tip = command.tip();
                             let menu_key = key.clone();
                             let menu_page = page.clone();
                             let menu_prompt = prompt_id.clone();
@@ -177,17 +173,7 @@ pub fn TopBar(
                         None if !is_dragging && first_empty != Some(slot) => rsx! {},
                         None => {
                             let current_page = page.clone();
-                            let label = match &page_title {
-                                Some(title) if is_page_pinned => {
-                                    format!("{title} is in the Hotbar already. Open another page to add it, or drag one here from the sidebar")
-                                }
-                                Some(title) => {
-                                    format!("Add {title} to the Hotbar, or drag a page here from the sidebar")
-                                }
-                                None => {
-                                    "Open a page to add it to the Hotbar, or drag one here from the sidebar".to_string()
-                                }
-                            };
+                            let label = empty_slot_label(page_title.as_deref(), is_page_pinned);
                             rsx! {
                                 button {
                                     key: "hotbar-empty-{slot}",
@@ -518,29 +504,6 @@ pub fn CaptionSpace() -> Element {
     }
 }
 
-/// Plain data for one tab in the top-bar strip (component props must be
-/// PartialEq, so no signals/Clients here).
-#[derive(Clone, PartialEq)]
-pub struct TabView {
-    pub id: u64,
-    /// The kubeconfig context name (stable identity).
-    pub context: String,
-    /// Shown label: the context name unless a cluster pref overrides it.
-    pub display: String,
-    /// Custom icon color (`#rrggbb`) from the cluster prefs, if set.
-    pub color: Option<String>,
-    pub active: bool,
-}
-
-#[derive(Clone, PartialEq)]
-pub struct HotbarCommand {
-    pub key: String,
-    pub label: String,
-    pub icon: &'static str,
-    pub page: Option<Page>,
-    pub prompt_id: Option<String>,
-}
-
 /// The Ask AI mark: a speech bubble holding a pulse line. Used by the top-bar
 /// button and the chat drawer.
 #[component]
@@ -613,124 +576,11 @@ pub fn Sidebar(
     // Shared context-menu overlay (cluster rows + the add button).
     let menu = use_menu_ctx();
 
-    // Where discovered kinds go:
-    // - built-in kinds with a section join that section;
-    // - the CustomResourceDefinition kind becomes "Definitions", the first
-    //   entry of Custom Resources;
-    // - other CRD kinds get one folder per API group in Custom Resources;
-    // - everything else goes under "More".
-    // External Secrets has pages of its own, shown when its CRDs exist.
-    let eso_present = discovery
-        .iter()
-        .any(|e| e.group == "external-secrets.io" && e.kind == "ExternalSecret");
-    let eso_push_known = eso_present
-        && discovery
-            .iter()
-            .any(|e| e.group == "external-secrets.io" && e.kind == "PushSecret");
-    let eso_generators_known = eso_present
-        && discovery
-            .iter()
-            .any(|e| e.group == "generators.external-secrets.io");
-
-    // (section, key, label) of the built-in kinds.
-    let mut sectioned: Vec<(&'static str, String, String)> = Vec::new();
-    let mut definitions: Option<&DiscoveryEntry> = None;
-    let mut crd_folders: Vec<(String, Vec<&DiscoveryEntry>)> = Vec::new();
-    let mut more_items: Vec<(String, String, Page)> = Vec::new();
-    for entry in &discovery {
-        if entry.group == "apiextensions.k8s.io" {
-            // The CRD objects themselves: "Definitions" under Custom
-            // Resources. (Discovery yields exactly one kind for the group.)
-            definitions = Some(entry);
-            continue;
-        }
-        // Before the CRD branch: a few CRDs, such as VerticalPodAutoscaler,
-        // belong next to built-in kinds.
-        if let Some(section) = crate::discovery::section(&entry.group, &entry.kind) {
-            sectioned.push((
-                section,
-                entry.id.clone(),
-                crate::discovery::plural(&entry.kind),
-            ));
-            continue;
-        }
-        // Listed in the External Secrets group instead, except for kinds
-        // that have no page there.
-        if eso_present && crate::eso::has_page(&entry.group, &entry.kind) {
-            continue;
-        }
-        if entry.crd {
-            // Entries arrive sorted by (group, kind), but CRD groups
-            // interleave with native ones alphabetically, so match by group
-            // name rather than folding consecutive runs.
-            match crd_folders.iter_mut().find(|(g, _)| g == &entry.group) {
-                Some((_, items)) => items.push(entry),
-                None => crd_folders.push((entry.group.clone(), vec![entry])),
-            }
-            continue;
-        }
-        more_items.push((
-            entry.id.clone(),
-            entry.kind.clone(),
-            Page::Generic(entry.id.clone()),
-        ));
-    }
-    sectioned.sort_by(|a, b| a.2.cmp(&b.2));
-
-    // (key, label, target) triples of one section.
-    let section_items = |section: &str| -> Vec<(String, String, Page)> {
-        sectioned
-            .iter()
-            .filter(|(s, _, _)| *s == section)
-            .map(|(_, key, label)| (key.clone(), label.clone(), Page::Generic(key.clone())))
-            .collect()
-    };
-    let workloads_extras = section_items("Workloads");
-    let mut network_extras = section_items("Network");
-    let storage_extras = section_items("Storage");
-    let dra_items = section_items("Dynamic Resource Allocation");
-    let namespaces_items = section_items("Namespaces");
-    let access_control_items = section_items("Access Control");
-    let policy_items = section_items("Policy");
-    let system_items = section_items("System");
-    let mut eso_pages = vec![
-        ("Dashboard", EsoView::Dashboard),
-        ("External Secrets", EsoView::ExternalSecrets),
-        ("Secret Stores", EsoView::SecretStores),
-        ("Cluster External Secrets", EsoView::ClusterExternalSecrets),
-    ];
-    if eso_push_known {
-        eso_pages.push(("Push Secrets", EsoView::PushSecrets));
-    }
-    if eso_generators_known {
-        eso_pages.push(("Generators", EsoView::Generators));
-    }
-    let (eso_labels, eso_targets): (Vec<&'static str>, Vec<Page>) = eso_pages
-        .into_iter()
-        .map(|(label, view)| (label, Page::ExternalSecrets(view)))
-        .unzip();
-    // Port forwarding belongs with the networking kinds, not as a separate
-    // top-level entry; it trails the curated kind pages.
-    network_extras.push((
-        "port-forwards".to_string(),
-        "Port Forwards".to_string(),
-        Page::PortForwards,
-    ));
-    let extension_registry = crate::extensions::builtin_registry();
-    let contributed_navigation: Vec<Element> = extension_registry
-        .navigation()
-        .iter()
-        .map(|entry| {
-            nav_item(
-                &entry.label,
-                &entry.icon,
-                entry.page.clone(),
-                page,
-                on_select_page,
-                hotbar_dragged,
-            )
-        })
-        .collect();
+    let sections = nav_sections(
+        &discovery,
+        discovering,
+        crate::extensions::builtin_registry().navigation(),
+    );
 
     rsx! {
         crate::ui::resizable_panel::ResizablePanel { kind: crate::settings::PanelKind::Sidebar, class: "sidebar".to_string(),
@@ -792,9 +642,7 @@ pub fn Sidebar(
                         let server = ctx.server.clone().unwrap_or_default();
                         let active_cls = if active { "active" } else { "" };
                         let pref = prefs.get(&ctx.name);
-                        let display = pref
-                            .and_then(|p| p.display_name.clone())
-                            .unwrap_or_else(|| ctx.name.clone());
+                        let display = display_name(&ctx.name, pref);
                         let icon_color = pref.and_then(|p| p.color.clone());
                         // "color: inherit" (not "") when no custom color:
                         // dioxus's style diff merges — an empty value would
@@ -862,236 +710,107 @@ pub fn Sidebar(
 
                 div { class: "sidebar-section-title", "Cluster" }
 
-                {nav_item("Overview", "◎", Page::Overview, page, on_select_page, hotbar_dragged)}
-
-                {nav_item("Nodes", "⌧", Page::Nodes, page, on_select_page, hotbar_dragged)}
-                // A single page, so the row itself navigates.
-                if let Some((_, _, target)) = namespaces_items.first() {
-                    {nav_item("Namespaces", "▣", target.clone(), page, on_select_page, hotbar_dragged)}
-                }
-                {nav_item("Events", "≔", Page::Events, page, on_select_page, hotbar_dragged)}
-                {contributed_navigation.into_iter()}
-
-                {nav_group(
-                    "Workloads", "⬢",
-                    &["Pods", "Deployments", "StatefulSets", "DaemonSets", "ReplicaSets", "Jobs", "CronJobs", "HorizontalPodAutoscalers"],
-                    &[Page::Pods, Page::Deployments, Page::StatefulSets, Page::DaemonSets, Page::ReplicaSets, Page::Jobs, Page::CronJobs, Page::HPAs],
-                    &workloads_extras,
-                    page, on_select_page, collapsed, hotbar_dragged,
-                )}
-                {nav_group(
-                    "Config", "⚙", &["ConfigMaps", "Secrets"],
-                    &[Page::ConfigMaps, Page::Secrets],
-                    &[],
-                    page, on_select_page, collapsed, hotbar_dragged,
-                )}
-                {nav_group(
-                    "Network", "⛯", &["Services", "Ingresses"],
-                    &[Page::Services, Page::Ingresses],
-                    &network_extras,
-                    page, on_select_page, collapsed, hotbar_dragged,
-                )}
-                {nav_group(
-                    "Storage", "⬒", &["PersistentVolumes", "PersistentVolumeClaims"],
-                    &[Page::PersistentVolumes, Page::PersistentVolumeClaims],
-                    &storage_extras,
-                    page, on_select_page, collapsed, hotbar_dragged,
-                )}
-                if !policy_items.is_empty() {
-                    {nav_group("Policy", "⚖", &[], &[], &policy_items, page, on_select_page, collapsed, hotbar_dragged)}
-                }
-                if !access_control_items.is_empty() {
-                    {nav_group("Access Control", "⛨", &[], &[], &access_control_items, page, on_select_page, collapsed, hotbar_dragged)}
-                }
-                if !dra_items.is_empty() {
-                    {nav_group("Dynamic Resource Allocation", "▦", &[], &[], &dra_items, page, on_select_page, collapsed, hotbar_dragged)}
-                }
-                if !system_items.is_empty() {
-                    {nav_group("System", "⚒", &[], &[], &system_items, page, on_select_page, collapsed, hotbar_dragged)}
-                }
-
-                {nav_item("Helm Releases", "⎈", Page::HelmReleases, page, on_select_page, hotbar_dragged)}
-                {nav_tree_group(
-                    "Flux",
-                    "⧉",
-                    &[
-                        NavEntry::Item(
-                            "Dashboard",
-                            "⧉",
-                            Page::Flux(FluxView::Dashboard),
-                        ),
-                        NavEntry::Item(
-                            "Kustomizations",
-                            "⌗",
-                            Page::Flux(FluxView::Kustomizations),
-                        ),
-                        NavEntry::Item(
-                            "Helm Releases",
-                            "⎈",
-                            Page::Flux(FluxView::HelmReleases),
-                        ),
-                        NavEntry::Group("Sources", "⛁", &[
-                            NavEntry::Item(
-                                "Git Repositories",
-                                "⛁",
-                                Page::Flux(FluxView::GitRepositories),
-                            ),
-                            NavEntry::Item(
-                                "OCI Repositories",
-                                "⛁",
-                                Page::Flux(FluxView::OciRepositories),
-                            ),
-                            NavEntry::Item(
-                                "Helm Repositories",
-                                "⛁",
-                                Page::Flux(FluxView::HelmRepositories),
-                            ),
-                            NavEntry::Item("Buckets", "⛁", Page::Flux(FluxView::Buckets)),
-                            NavEntry::Item(
-                                "External Artifacts",
-                                "⛁",
-                                Page::Flux(FluxView::ExternalArtifacts),
-                            ),
-                        ]),
-                        NavEntry::Group("Image Automation", "◫", &[
-                            NavEntry::Item(
-                                "Image Repositories",
-                                "◫",
-                                Page::Flux(FluxView::ImageRepositories),
-                            ),
-                            NavEntry::Item(
-                                "Image Policies",
-                                "◫",
-                                Page::Flux(FluxView::ImagePolicies),
-                            ),
-                            NavEntry::Item(
-                                "Image Update Automations",
-                                "◫",
-                                Page::Flux(FluxView::ImageUpdateAutomations),
-                            ),
-                        ]),
-                        NavEntry::Group("Notifications", "✉", &[
-                            NavEntry::Item("Alerts", "✉", Page::Flux(FluxView::Alerts)),
-                            NavEntry::Item(
-                                "Providers",
-                                "✉",
-                                Page::Flux(FluxView::Providers),
-                            ),
-                            NavEntry::Item(
-                                "Receivers",
-                                "✉",
-                                Page::Flux(FluxView::Receivers),
-                            ),
-                        ]),
-                    ],
-                    page,
-                    on_select_page,
-                    collapsed,
-                    hotbar_dragged,
-                )}
-                if eso_present {
-                    {nav_group("External Secrets", "☁", &eso_labels, &eso_targets, &[], page, on_select_page, collapsed, hotbar_dragged)}
-                }
-                if discovering && discovery.is_empty() {
-                    div { class: "nav-item nav-discovering",
-                        span { class: "nav-icon", "◌" }
-                        span { class: "nav-label", "Discovering…" }
+                for section in sections {
+                    Fragment {
+                        key: "{section.label()}",
+                        {nav_section(&section, page, on_select_page, collapsed, hotbar_dragged)}
                     }
-                }
-                if definitions.is_some() || !crd_folders.is_empty() {
-                    {nav_custom_resources(
-                        definitions,
-                        &crd_folders,
-                        page,
-                        on_select_page,
-                        collapsed,
-                        hotbar_dragged,
-                    )}
-                }
-                if !more_items.is_empty() {
-                    {nav_group("More", "⋯", &[], &[], &more_items, page, on_select_page, collapsed, hotbar_dragged)}
                 }
             }
         }
     }
 }
 
+/// One row at the top level of the navigator and what is below it.
+fn nav_section(
+    section: &NavSection,
+    page: Option<&Page>,
+    on_select_page: EventHandler<Page>,
+    collapsed: Signal<Vec<String>>,
+    hotbar_dragged: Signal<Option<Page>>,
+) -> Element {
+    match section {
+        NavSection::Page {
+            label,
+            icon,
+            target,
+        } => nav_item(
+            label,
+            icon,
+            target.clone(),
+            page,
+            on_select_page,
+            hotbar_dragged,
+        ),
+        NavSection::Group { label, icon, links } => nav_group(
+            label,
+            icon,
+            links,
+            page,
+            on_select_page,
+            collapsed,
+            hotbar_dragged,
+        ),
+        NavSection::Tree {
+            label,
+            icon,
+            entries,
+        } => nav_tree_group(
+            label,
+            icon,
+            entries,
+            page,
+            on_select_page,
+            collapsed,
+            hotbar_dragged,
+        ),
+        NavSection::Discovering { label, icon } => rsx! {
+            div { class: "nav-item nav-discovering",
+                span { class: "nav-icon", "{icon}" }
+                span { class: "nav-label", "{label}" }
+            }
+        },
+        NavSection::CustomResources {
+            label,
+            icon,
+            definitions,
+            folders,
+        } => nav_custom_resources(
+            label,
+            icon,
+            definitions.as_ref(),
+            folders,
+            page,
+            on_select_page,
+            collapsed,
+            hotbar_dragged,
+        ),
+    }
+}
+
 /// A collapsible navigator group: a header row with icon, label and caret,
-/// and its children (static pages plus discovery-driven extras) indented
-/// below. Expanded groups are shared across the navigator via the signal.
-#[allow(clippy::too_many_arguments)]
+/// and its children indented below. Expanded groups are shared across the
+/// navigator via the signal.
 fn nav_group(
     label: &'static str,
     icon: &'static str,
-    labels: &[&'static str],
-    targets: &[Page],
-    // Extra children from discovery: `(key, label, target)` triples,
-    // rendered after the static ones.
-    extra: &[(String, String, Page)],
+    links: &[NavLink],
     page: Option<&Page>,
     on_select_page: EventHandler<Page>,
     mut collapsed: Signal<Vec<String>>,
     hotbar_dragged: Signal<Option<Page>>,
 ) -> Element {
-    let is_collapsed = !collapsed.read().iter().any(|g| g == label);
+    let is_collapsed = !is_expanded(&collapsed.read(), label);
     let caret = if is_collapsed { "▸" } else { "▾" };
     let group_name = label.to_string();
-    let mut children: Vec<Element> = labels
+    let children: Vec<Element> = links
         .iter()
-        .zip(targets.iter())
-        .map(|(l, t)| {
-            let target = t.clone();
-            let active = page == Some(&target);
-            let active_cls = if active { "active" } else { "" };
-            let key = target.title().to_string();
-            let drag_target = target.clone();
-            let mut drag_start = hotbar_dragged;
-            let mut drag_end = hotbar_dragged;
-            rsx! {
-                div {
-                    key: "{key}",
-                    class: "nav-item {active_cls}",
-                    draggable: true,
-                    onclick: move |_| on_select_page.call(target.clone()),
-                    ondragstart: move |_: DragEvent| drag_start.set(Some(drag_target.clone())),
-                    ondragend: move |_| drag_end.set(None),
-                    span { class: "nav-label", "{l}" }
-                }
-            }
-        })
+        .map(|link| nav_link(link, page, on_select_page, hotbar_dragged))
         .collect();
-    for (key, l, t) in extra {
-        let target = t.clone();
-        let active = page == Some(&target);
-        let active_cls = if active { "active" } else { "" };
-        let key = key.clone();
-        let label = l.clone();
-        let drag_target = target.clone();
-        let mut drag_start = hotbar_dragged;
-        let mut drag_end = hotbar_dragged;
-        children.push(rsx! {
-            div {
-                key: "{key}",
-                class: "nav-item {active_cls}",
-                draggable: true,
-                onclick: move |_| on_select_page.call(target.clone()),
-                ondragstart: move |_: DragEvent| drag_start.set(Some(drag_target.clone())),
-                ondragend: move |_| drag_end.set(None),
-                span { class: "nav-label", "{label}" }
-            }
-        });
-    }
     rsx! {
         div {
             class: "nav-item",
-            onclick: move |_| {
-                let mut c = collapsed.write();
-                if let Some(pos) = c.iter().position(|g| g == &group_name) {
-                    c.remove(pos);
-                } else {
-                    c.push(group_name.clone());
-                }
-            },
+            onclick: move |_| toggle_group(&mut collapsed.write(), &group_name),
             span { class: "nav-icon", "{icon}" }
             span { class: "nav-label", "{label}" }
             span { class: "nav-caret", "{caret}" }
@@ -1102,86 +821,72 @@ fn nav_group(
     }
 }
 
+/// A page inside a navigator group.
+fn nav_link(
+    link: &NavLink,
+    page: Option<&Page>,
+    on_select_page: EventHandler<Page>,
+    hotbar_dragged: Signal<Option<Page>>,
+) -> Element {
+    let target = link.target.clone();
+    let active = page == Some(&target);
+    let active_cls = if active { "active" } else { "" };
+    let drag_target = target.clone();
+    let mut drag_start = hotbar_dragged;
+    let mut drag_end = hotbar_dragged;
+    rsx! {
+        div {
+            key: "{link.key}",
+            class: "nav-item {active_cls}",
+            draggable: true,
+            onclick: move |_| on_select_page.call(target.clone()),
+            ondragstart: move |_: DragEvent| drag_start.set(Some(drag_target.clone())),
+            ondragend: move |_| drag_end.set(None),
+            span { class: "nav-label", "{link.label}" }
+        }
+    }
+}
+
 /// The Custom Resources section: a
 /// "Definitions" page (the CRD objects themselves) first, then one
 /// collapsible folder per API group (named by the raw group string) holding
 /// that group's CRD kinds under humanized names ("Virtual Service").
+#[allow(clippy::too_many_arguments)]
 fn nav_custom_resources(
-    definitions: Option<&DiscoveryEntry>,
-    folders: &[(String, Vec<&DiscoveryEntry>)],
+    section: &'static str,
+    icon: &'static str,
+    definitions: Option<&NavLink>,
+    folders: &[NavFolder],
     page: Option<&Page>,
     on_select_page: EventHandler<Page>,
     mut collapsed: Signal<Vec<String>>,
     hotbar_dragged: Signal<Option<Page>>,
 ) -> Element {
-    let section = "Custom Resources";
-    let is_collapsed = !collapsed.read().iter().any(|g| g == section);
+    let is_collapsed = !is_expanded(&collapsed.read(), section);
     let caret = if is_collapsed { "▸" } else { "▾" };
     let section_name = section.to_string();
 
     let mut children: Vec<Element> = Vec::new();
-    if let Some(entry) = definitions {
-        let target = Page::Generic(entry.id.clone());
-        let active = page == Some(&target);
-        let active_cls = if active { "active" } else { "" };
-        let def_key = "definitions".to_string();
-        let drag_target = target.clone();
-        let mut drag_start = hotbar_dragged;
-        let mut drag_end = hotbar_dragged;
-        children.push(rsx! {
-            div {
-                key: "{def_key}",
-                class: "nav-item {active_cls}",
-                draggable: true,
-                onclick: move |_| on_select_page.call(target.clone()),
-                ondragstart: move |_: DragEvent| drag_start.set(Some(drag_target.clone())),
-                ondragend: move |_| drag_end.set(None),
-                span { class: "nav-label", "Definitions" }
-            }
-        });
+    if let Some(link) = definitions {
+        children.push(nav_link(link, page, on_select_page, hotbar_dragged));
     }
-    for (group, entries) in folders {
-        let folder_key = format!("cr-folder:{group}");
+    for folder in folders {
+        let group = folder.group.clone();
+        let folder_key = folder.key.clone();
         // Materialized before `folder_key` is moved into the toggle closure.
         let child_key = format!("{folder_key}-children");
-        let folder_collapsed = !collapsed.read().contains(&folder_key);
+        let folder_collapsed = !is_expanded(&collapsed.read(), &folder_key);
         let folder_caret = if folder_collapsed { "▸" } else { "▾" };
-        let items: Vec<Element> = entries
+        let items: Vec<Element> = folder
+            .links
             .iter()
-            .map(|entry| {
-                let target = Page::Generic(entry.id.clone());
-                let active = page == Some(&target);
-                let active_cls = if active { "active" } else { "" };
-                let key = entry.id.clone();
-                let label = crate::discovery::humanize_kind(&entry.kind);
-                let drag_target = target.clone();
-                let mut drag_start = hotbar_dragged;
-                let mut drag_end = hotbar_dragged;
-                rsx! {
-                    div {
-                        key: "{key}",
-                        class: "nav-item {active_cls}",
-                        draggable: true,
-                        onclick: move |_| on_select_page.call(target.clone()),
-                        ondragstart: move |_: DragEvent| drag_start.set(Some(drag_target.clone())),
-                        ondragend: move |_| drag_end.set(None),
-                        span { class: "nav-label", "{label}" }
-                    }
-                }
-            })
+            .map(|link| nav_link(link, page, on_select_page, hotbar_dragged))
             .collect();
         children.push(rsx! {
             div {
                 key: "{folder_key}",
                 class: "nav-item",
-                onclick: move |_| {
-                    let mut c = collapsed.write();
-                    if let Some(pos) = c.iter().position(|g| g == &folder_key) {
-                        c.remove(pos);
-                    } else {
-                        c.push(folder_key.clone());
-                    }
-                },
+                onclick: move |_| toggle_group(&mut collapsed.write(), &folder_key),
                 span { class: "nav-label", "{group}" }
                 span { class: "nav-caret", "{folder_caret}" }
             }
@@ -1201,15 +906,8 @@ fn nav_custom_resources(
         div {
             key: "{section}",
             class: "nav-item",
-            onclick: move |_| {
-                let mut c = collapsed.write();
-                if let Some(pos) = c.iter().position(|g| g == &section_name) {
-                    c.remove(pos);
-                } else {
-                    c.push(section_name.clone());
-                }
-            },
-            span { class: "nav-icon", "⬡" }
+            onclick: move |_| toggle_group(&mut collapsed.write(), &section_name),
+            span { class: "nav-icon", "{icon}" }
             span { class: "nav-label", "{section}" }
             span { class: "nav-caret", "{caret}" }
         }
@@ -1243,14 +941,6 @@ fn nav_item(
             span { class: "nav-label", "{label}" }
         }
     }
-}
-
-/// One entry of a tree-style navigator group: a clickable page, or a
-/// collapsible subgroup of entries. The Flux menu nests Sources, Image
-/// Automation and Notifications.
-enum NavEntry {
-    Item(&'static str, &'static str, Page),
-    Group(&'static str, &'static str, &'static [NavEntry]),
 }
 
 /// Render tree entries as sidebar elements (recursive for nested groups).
@@ -1290,7 +980,7 @@ fn render_entries(
             NavEntry::Group(label, icon, children) => {
                 let label = *label;
                 let icon = *icon;
-                let is_collapsed = !collapsed.read().iter().any(|g| g == label);
+                let is_collapsed = !is_expanded(&collapsed.read(), label);
                 let caret = if is_collapsed { "▸" } else { "▾" };
                 let group_name = label.to_string();
                 let children =
@@ -1300,14 +990,7 @@ fn render_entries(
                         key: "{i}-{label}",
                         div {
                             class: "nav-item",
-                            onclick: move |_| {
-                                let mut c = collapsed.write();
-                                if let Some(pos) = c.iter().position(|g| g == &group_name) {
-                                    c.remove(pos);
-                                } else {
-                                    c.push(group_name.clone());
-                                }
-                            },
+                            onclick: move |_| toggle_group(&mut collapsed.write(), &group_name),
                             span { class: "nav-icon", "{icon}" }
                             span { class: "nav-label", "{label}" }
                             span { class: "nav-caret", "{caret}" }
@@ -1333,7 +1016,7 @@ fn nav_tree_group(
     mut collapsed: Signal<Vec<String>>,
     hotbar_dragged: Signal<Option<Page>>,
 ) -> Element {
-    let is_collapsed = !collapsed.read().iter().any(|g| g == label);
+    let is_collapsed = !is_expanded(&collapsed.read(), label);
     let caret = if is_collapsed { "▸" } else { "▾" };
     let group_name = label.to_string();
     let children: Vec<Element> =
@@ -1341,14 +1024,7 @@ fn nav_tree_group(
     rsx! {
         div {
             class: "nav-item",
-            onclick: move |_| {
-                let mut c = collapsed.write();
-                if let Some(pos) = c.iter().position(|g| g == &group_name) {
-                    c.remove(pos);
-                } else {
-                    c.push(group_name.clone());
-                }
-            },
+            onclick: move |_| toggle_group(&mut collapsed.write(), &group_name),
             span { class: "nav-icon", "{icon}" }
             span { class: "nav-label", "{label}" }
             span { class: "nav-caret", "{caret}" }
@@ -1383,12 +1059,13 @@ pub fn StatusBar(
     let ai_runs_value = ai_runs.read().clone();
     let process_count = forwards_value.len() + ai_runs_value.len();
 
-    let (dot, label, cls) = match &conn {
-        ConnState::Connected { .. } => ("ok", "Connected", "conn-ok"),
-        ConnState::Connecting => ("notice", "Connecting…", ""),
-        ConnState::Failed(_) => ("error", "Connection failed", "conn-fail"),
-        ConnState::Disconnected => ("vague", "Disconnected", ""),
+    let (dot, cls) = match &conn {
+        ConnState::Connected { .. } => ("ok", "conn-ok"),
+        ConnState::Connecting => ("notice", ""),
+        ConnState::Failed(_) => ("error", "conn-fail"),
+        ConnState::Disconnected => ("vague", ""),
     };
+    let label = connection_label(&conn);
     let version = match &conn {
         ConnState::Connected { conn } => conn.version.clone(),
         _ => None,
@@ -1429,15 +1106,7 @@ pub fn StatusBar(
                                 for forward in forwards_value.clone() {
                                     {
                                         let mut forwards = forwards;
-                                        let id = forward.id;
-                                        let summary = format!(
-                                            "127.0.0.1:{} → {}:{}",
-                                            forward.local_port, forward.pod, forward.pod_port
-                                        );
-                                        let target = format!(
-                                            "{} · {}/{}",
-                                            forward.cluster, forward.namespace, forward.pod
-                                        );
+                                        let ProcessRow { id, summary, target } = ProcessRow::from(&forward);
                                         rsx! {
                                             div { key: "forward-{id}", class: "status-process-row",
                                                 div { class: "status-process-details",
@@ -1462,13 +1131,7 @@ pub fn StatusBar(
                                 div { class: "status-process-section", "Ask AI" }
                                 for run in ai_runs_value.clone() {
                                     {
-                                        let id = run.id;
-                                        let mode = match run.mode {
-                                            crate::ai::ChatMode::Ask => "Ask",
-                                            crate::ai::ChatMode::Agent => "Agent",
-                                        };
-                                        let summary = format!("{mode} · {}", run.prompt);
-                                        let target = run.cluster.clone();
+                                        let ProcessRow { id, summary, target } = ProcessRow::from(&run);
                                         rsx! {
                                             div { key: "ai-{id}", class: "status-process-row",
                                                 div { class: "status-process-details",
@@ -1512,13 +1175,7 @@ fn NamespaceFilter(
     on_change: EventHandler<Vec<String>>,
 ) -> Element {
     let mut open = use_signal(|| false);
-    let label = if selected.is_empty() {
-        "All namespaces".to_string()
-    } else if selected.len() == 1 {
-        selected[0].clone()
-    } else {
-        format!("{} namespaces", selected.len())
-    };
+    let label = namespace_scope_label(&selected);
     let is_open = open();
     let ns_count = namespaces.len();
     rsx! {
@@ -1551,20 +1208,7 @@ fn NamespaceFilter(
                             onclick: {
                                 let selected = selected.clone();
                                 let ns = ns.clone();
-                                move |_| {
-                                    let mut next = selected.clone();
-                                    if let Some(pos) = next.iter().position(|x| *x == ns) {
-                                        next.remove(pos);
-                                    } else {
-                                        next.push(ns.clone());
-                                    }
-                                    // Picking every namespace individually is the
-                                    // same scope as "all namespaces".
-                                    if next.len() == ns_count {
-                                        next.clear();
-                                    }
-                                    on_change.call(next);
-                                }
+                                move |_| on_change.call(toggle_namespace(&selected, &ns, ns_count))
                             },
                             span { class: "ns-check", {if selected.contains(&ns) { "✓" } else { "" }} }
                             "{ns}"
