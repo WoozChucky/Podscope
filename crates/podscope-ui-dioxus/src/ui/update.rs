@@ -4,7 +4,9 @@ use std::rc::Rc;
 
 use dioxus::prelude::*;
 use podscope_core::interface::{self, Interface};
-use podscope_core::update_view::{self, Interfaces, Offer, State, UpdateMessage as U, Updates};
+use podscope_core::update_view::{
+    self, Interfaces, NativeOffer, Offer, State, UpdateMessage as U, Updates,
+};
 
 use super::links;
 use super::markdown::Markdown;
@@ -14,7 +16,7 @@ use crate::part::Part;
 #[component]
 pub fn UpdateCard(updates: Part<Updates>) -> Element {
     let Some(title) = updates.read().card_title() else {
-        return rsx! {};
+        return rsx! { NativeCard { updates } };
     };
     rsx! {
         div { class: "update-card", role: "status",
@@ -29,6 +31,40 @@ pub fn UpdateCard(updates: Part<Updates>) -> Element {
                 }
             }
             UpdateActions { updates }
+        }
+    }
+}
+
+/// Offers the native interface to those who never used it.
+#[component]
+fn NativeCard(updates: Part<Updates>) -> Element {
+    let Some(NativeOffer { error }) = updates.read().native_offer() else {
+        return rsx! {};
+    };
+    rsx! {
+        div { class: "update-card", role: "status",
+            div { class: "update-head",
+                span { class: "update-title", {interface::OFFER_TITLE} }
+                span { class: "preview-tag", {interface::PREVIEW} }
+            }
+            div { class: "update-text", {interface::OFFER_TEXT} }
+            div { class: "update-text", {interface::OFFER_BACK} }
+            if let Some(error) = error {
+                div { class: "page-status err", role: "alert", "{error}" }
+            }
+            div { class: "update-buttons",
+                button {
+                    class: "btn primary",
+                    onclick: move |_| updates.send(U::TryNative),
+                    {interface::TRY}
+                }
+                button {
+                    class: "btn",
+                    title: interface::DECLINE_TIP,
+                    onclick: move |_| updates.send(U::DeclineNative),
+                    {interface::DECLINE}
+                }
+            }
         }
     }
 }

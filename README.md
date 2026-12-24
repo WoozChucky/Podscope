@@ -81,7 +81,8 @@ settings:
 - **Native** draws with the graphics card and starts no browser, so it needs less
   memory. It is new and marked as a preview.
 
-To change it, click the version at the bottom right, choose one and restart. If the
+Podscope asks once whether you want to try the native one. To change it at any time,
+click the version at the bottom right, choose one and restart. If the
 native interface does not start twice in a row, Podscope opens the web view and
 says why. `podscope.exe --interface web` or `native` chooses one for a single start.
 

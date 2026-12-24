@@ -172,6 +172,15 @@ pub struct Updates {
     is_card_open: bool,
     /// If this build has more than one interface.
     pub interfaces: Option<Interfaces>,
+    /// Whether the user is still to be asked to try the native interface.
+    is_native_offered: bool,
+}
+
+/// The card that offers the native interface.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeOffer {
+    /// Why Podscope did not restart into it.
+    pub error: Option<String>,
 }
 
 pub enum UpdateMessage {
@@ -194,6 +203,9 @@ pub enum UpdateMessage {
     /// Restarts with the interface that is chosen.
     Restart,
     NotRestarted(String),
+    /// Restarts with the native interface, now and from then on.
+    TryNative,
+    DeclineNative,
     OpenLink(&'static str),
 }
 
@@ -222,12 +234,18 @@ impl Installer {
 
 impl Updates {
     pub fn from_settings(start: &Start) -> Self {
+        let interfaces = start.running.map(|running| Interfaces {
+            running,
+            chosen: podscope_settings::load_interface(),
+            error: None,
+        });
+        // Not after the native one failed, when the web view stands in for it.
+        let is_web_wanted = interfaces
+            .as_ref()
+            .is_some_and(|it| (it.running, it.chosen) == (Interface::Web, Interface::Web));
         Self {
-            interfaces: start.running.map(|running| Interfaces {
-                running,
-                chosen: podscope_settings::load_interface(),
-                error: None,
-            }),
+            is_native_offered: is_web_wanted && !podscope_settings::is_native_offer_answered(),
+            interfaces,
             unsupported: updates::unsupported(),
             check_on_start: podscope_settings::load_updates().check_on_start,
             ..Self::default()
@@ -237,6 +255,16 @@ impl Updates {
     /// The title of the card in the corner, if it is there.
     pub fn card_title(&self) -> Option<String> {
         self.state.card_title().filter(|_| self.is_card_open)
+    }
+
+    /// The card that offers the native interface, if it is there. A new version
+    /// takes its place in the corner and comes first.
+    pub fn native_offer(&self) -> Option<NativeOffer> {
+        let interfaces = self.interfaces.as_ref()?;
+        let is_there = self.is_native_offered && self.card_title().is_none();
+        is_there.then(|| NativeOffer {
+            error: interfaces.error.clone(),
+        })
     }
 
     /// The version in the status bar.
@@ -331,6 +359,40 @@ impl Updates {
         }
     }
 
+    /// For the next start.
+    fn choose(&mut self, interface: Interface, cx: &mut Context<Self>) {
+        if let Some(interfaces) = &mut self.interfaces {
+            (interfaces.chosen, interfaces.error) = (interface, None);
+            cx.save(move || {
+                podscope_settings::save_interface(interface);
+                rescue::forget(interface);
+            });
+        }
+    }
+
+    /// `is_changing` says whether a change to a cluster is running.
+    fn try_native(&mut self, is_changing: bool, cx: &mut Context<Self>) {
+        if !is_changing {
+            self.choose(Interface::Native, cx);
+        }
+        self.restart(is_changing, cx);
+    }
+
+    fn decline_native(&mut self, cx: &mut Context<Self>) {
+        self.is_native_offered = false;
+        let running = self.interfaces.as_ref().map(|it| it.running);
+        match running {
+            // It was tried, but Podscope could not restart.
+            Some(running) if !self.is_running_chosen() => self.choose(running, cx),
+            _ => cx.save(podscope_settings::answer_native_offer),
+        }
+    }
+
+    fn is_running_chosen(&self) -> bool {
+        let interfaces = self.interfaces.as_ref();
+        interfaces.is_none_or(|it| it.chosen == it.running)
+    }
+
     fn downloaded(&mut self, bytes: Vec<u8>, is_changing: bool, cx: &mut Context<Self>) {
         // Something can have been started during the download.
         if is_changing {
@@ -349,6 +411,10 @@ impl Model for Updates {
     fn start(&mut self, cx: &mut Context<Self>) {
         if self.unsupported.is_none() && self.check_on_start {
             self.check(true, cx);
+        }
+        let running = self.interfaces.as_ref().map(|it| it.running);
+        if running == Some(Interface::Native) {
+            cx.save(podscope_settings::answer_native_offer);
         }
     }
 
@@ -385,14 +451,11 @@ impl Model for Updates {
                 cx.save(move || podscope_settings::save_check_for_updates(is_on));
             }
             U::ChooseInterface(interface) => {
-                if let Some(interfaces) = &mut self.interfaces {
-                    (interfaces.chosen, interfaces.error) = (interface, None);
-                    cx.save(move || {
-                        podscope_settings::save_interface(interface);
-                        rescue::forget(interface);
-                    });
-                }
+                self.is_native_offered = false;
+                self.choose(interface, cx);
             }
+            U::TryNative => self.try_native(notice::is_running(), cx),
+            U::DeclineNative => self.decline_native(cx),
             U::Restart => self.restart(notice::is_running(), cx),
             U::NotRestarted(text) => {
                 if let Some(interfaces) = &mut self.interfaces {
@@ -555,6 +618,61 @@ mod tests {
         assert_eq!(interfaces(&model).error, None);
         send(&mut model, UpdateMessage::NotRestarted("No file".into()));
         assert_eq!(interfaces(&model).error.as_deref(), Some("No file"));
+    }
+
+    /// The web view runs and the native interface is offered.
+    fn offered() -> Updates {
+        Updates {
+            interfaces: Some(Interfaces {
+                running: Interface::Web,
+                chosen: Interface::Web,
+                error: None,
+            }),
+            is_native_offered: true,
+            ..Updates::default()
+        }
+    }
+
+    #[test]
+    fn the_native_interface_is_offered_until_the_user_decides() {
+        let choose = || UpdateMessage::ChooseInterface(Interface::Web);
+        for message in [UpdateMessage::DeclineNative, choose()] {
+            let mut model = offered();
+            assert_eq!(model.native_offer(), Some(NativeOffer { error: None }));
+            let mut cx = send(&mut model, message);
+            assert_eq!(model.native_offer(), None);
+            assert!(cx.take_requests().is_empty());
+        }
+        let mut model = offered();
+        let state = State::Available(updates::made_up("9.0.0", None));
+        send(&mut model, UpdateMessage::Checked(state, true));
+        assert_eq!(model.native_offer(), None, "the new version comes first");
+        send(&mut model, UpdateMessage::CloseCard);
+        assert!(model.native_offer().is_some());
+    }
+
+    #[test]
+    fn trying_the_native_interface_restarts_unless_something_is_running() {
+        let chosen = |model: &Updates| model.interfaces.as_ref().unwrap().chosen;
+        let error = |model: &Updates| model.native_offer().unwrap().error;
+        let mut model = offered();
+        let mut cx = Context::default();
+        model.try_native(true, &mut cx);
+        assert!(cx.take_requests().is_empty());
+        assert_eq!(chosen(&model), Interface::Web, "nothing is chosen yet");
+        assert_eq!(error(&model).as_deref(), Some(BUSY));
+
+        model.try_native(false, &mut cx);
+        assert!(matches!(
+            cx.take_requests()[..],
+            [UpdateRequest::Restart(Interface::Native)]
+        ));
+        assert_eq!(chosen(&model), Interface::Native);
+        send(&mut model, UpdateMessage::NotRestarted("No file".into()));
+        assert_eq!(error(&model).as_deref(), Some("No file"));
+        send(&mut model, UpdateMessage::DeclineNative);
+        assert_eq!(chosen(&model), Interface::Web, "as before");
+        assert_eq!(model.native_offer(), None);
     }
 
     #[test]

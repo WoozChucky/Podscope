@@ -320,6 +320,8 @@ impl Default for UpdateSettings {
 struct Settings {
     updates: UpdateSettings,
     interface: Interface,
+    /// Whether the user has decided about the native interface, or has seen it.
+    native_offer_answered: bool,
     theme: Theme,
     cost: CostSettings,
     ai: AiSettings,
@@ -467,7 +469,21 @@ pub fn load_interface() -> Interface {
 pub fn save_interface(interface: Interface) {
     let mut settings = load_settings();
     settings.interface = interface;
+    settings.native_offer_answered = true;
     save_settings(&settings);
+}
+
+pub fn is_native_offer_answered() -> bool {
+    load_settings().native_offer_answered
+}
+
+/// Podscope does not offer the native interface again.
+pub fn answer_native_offer() {
+    let mut settings = load_settings();
+    if !settings.native_offer_answered {
+        settings.native_offer_answered = true;
+        save_settings(&settings);
+    }
 }
 
 /// Read the persisted theme; missing file or corrupt JSON falls back to dark.

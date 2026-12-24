@@ -13,6 +13,14 @@ pub const RESTART: &str = "Restart now";
 pub const RESTART_TEXT: &str =
     "Podscope uses it after a restart. A restart ends terminals and port forwards.";
 
+/// The card that offers the native interface to those who never used it.
+pub const OFFER_TITLE: &str = "Try the native interface?";
+pub const OFFER_TEXT: &str = "It starts no browser and needs less memory, with the same features, clusters and settings. It is new, so this is a preview.";
+pub const OFFER_BACK: &str = "Podscope restarts, which ends terminals and port forwards. To change back, click the version at the bottom right.";
+pub const TRY: &str = "Try it";
+pub const DECLINE: &str = "No thanks";
+pub const DECLINE_TIP: &str = "Do not ask again. You can still choose it in About Podscope";
+
 pub fn label(interface: Interface) -> &'static str {
     match interface {
         Interface::Web => "Interface: web view",
