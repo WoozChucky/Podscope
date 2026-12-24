@@ -1,10 +1,15 @@
 //! Podscope's native front end, drawn with GPUI.
 
 mod dialogs;
+mod dock;
+#[cfg(test)]
+mod dock_tests;
 mod frame;
 mod object_details;
 mod object_menu;
 mod part;
+mod pod_logs;
+mod pod_terminal;
 mod resource_list;
 mod sidebar;
 #[cfg(test)]
@@ -28,6 +33,7 @@ pub fn run(first_page: Option<String>) {
     let app = gpui_kit::application().with_assets(assets::Assets);
     app.run(move |cx| {
         gpui_kit::init(cx);
+        dock::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

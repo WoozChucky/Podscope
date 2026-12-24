@@ -22,11 +22,22 @@ fn init(cx: &mut TestAppContext) {
     let nothing = std::env::temp_dir().join("podscope-ui-gpui-tests");
     std::env::set_var("KUBECONFIG", nothing.join("no-kubeconfig"));
     std::env::set_var("APPDATA", nothing);
-    cx.update(gpui_kit::init);
+    // The work of the core comes in from threads that GPUI does not know.
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::dock::bind_keys(cx);
+    });
 }
 
 /// The whole window, connected to a cluster with the Pods open.
 fn open_all(cx: &mut TestAppContext) -> (WindowHandle<Root>, Main) {
+    let (window, frame) = open_frame(cx);
+    let main = cx.update(|cx| frame.read(cx).main());
+    (window, main)
+}
+
+pub fn open_frame(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Frame>) {
     init(cx);
     let mut tab = Tab::new("test".into());
     tab.conn = ConnState::Connected { conn: conn() };
@@ -34,13 +45,13 @@ fn open_all(cx: &mut TestAppContext) -> (WindowHandle<Root>, Main) {
     tab.discovery_done = true;
     let mut model = MainWindow::default();
     model.tabs = vec![tab];
-    let mut main = None;
+    let mut shown = None;
     let window = cx.open_window(size(px(1200.0), px(800.0)), |window, cx| {
         let frame = cx.new(|cx| Frame::new(model, window, cx));
-        main = Some(frame.read(cx).main());
+        shown = Some(frame.clone());
         Root::new(frame, window, cx)
     });
-    (window, main.unwrap())
+    (window, shown.unwrap())
 }
 
 fn titles(main: &Main, cx: &App) -> Vec<String> {

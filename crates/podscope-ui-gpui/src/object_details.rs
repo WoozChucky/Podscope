@@ -456,40 +456,7 @@ impl ObjectDetails {
             cx.observe(&events, |_, _, cx| cx.notify()).detach();
             events
         });
-        let events = events.read(cx).model();
-        let p = colors(cx);
-        if let Some(text) = &events.error {
-            return div()
-                .px(px(12.0))
-                .py(px(10.0))
-                .border_1()
-                .border_color(rgba(p.error))
-                .rounded(cx.theme().radius)
-                .text_size(px(12.0))
-                .text_color(rgba(p.error))
-                .child(selectable("events-error", text.clone()))
-                .into_any_element();
-        }
-        if let Some(text) = events.loading_text() {
-            return loading(text, cx).into_any_element();
-        }
-        if let Some(text) = events.empty_text() {
-            return dimmed(text, cx).into_any_element();
-        }
-        let head = event_line(cx)
-            .text_size(px(11.0))
-            .text_color(rgba(p.text_dimmed))
-            .child(div().w(px(12.0)))
-            .child(div().flex_1().child("EVENT"))
-            .child(div().w(px(50.0)).text_right().child("COUNT"))
-            .child(div().w(px(50.0)).text_right().child("AGE"));
-        let lines = events.rows().iter().enumerate();
-        let lines = lines.map(|(place, event)| event_row(place, event, cx));
-        column()
-            .text_size(px(12.0))
-            .child(head)
-            .children(lines)
-            .into_any_element()
+        event_list(events.read(cx).model(), cx)
     }
 
     fn resize_handle(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -667,6 +634,43 @@ fn condition(condition: Condition, cx: &App) -> impl IntoElement {
             false if message.is_empty() => this.child(body),
             false => this.child(body).tooltip(hint(message)),
         })
+}
+
+/// The events about an object, or why there are none.
+pub fn event_list(events: &ObjectEvents, cx: &App) -> AnyElement {
+    let p = colors(cx);
+    if let Some(text) = &events.error {
+        return div()
+            .px(px(12.0))
+            .py(px(10.0))
+            .border_1()
+            .border_color(rgba(p.error))
+            .rounded(cx.theme().radius)
+            .text_size(px(12.0))
+            .text_color(rgba(p.error))
+            .child(selectable("events-error", text.clone()))
+            .into_any_element();
+    }
+    if let Some(text) = events.loading_text() {
+        return loading(text, cx).into_any_element();
+    }
+    if let Some(text) = events.empty_text() {
+        return dimmed(text, cx).into_any_element();
+    }
+    let head = event_line(cx)
+        .text_size(px(11.0))
+        .text_color(rgba(p.text_dimmed))
+        .child(div().w(px(12.0)))
+        .child(div().flex_1().child("EVENT"))
+        .child(div().w(px(50.0)).text_right().child("COUNT"))
+        .child(div().w(px(50.0)).text_right().child("AGE"));
+    let lines = events.rows().iter().enumerate();
+    let lines = lines.map(|(place, event)| event_row(place, event, cx));
+    column()
+        .text_size(px(12.0))
+        .child(head)
+        .children(lines)
+        .into_any_element()
 }
 
 fn event_line(cx: &App) -> Div {

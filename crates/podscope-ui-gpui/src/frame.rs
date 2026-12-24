@@ -24,6 +24,7 @@ use podscope_core::restart::restart_into;
 use podscope_core::workspace::{ConnState, Tab, ViewCloseAction};
 use podscope_settings::Theme;
 
+use crate::dock::DockPanel;
 use crate::part::Part;
 use crate::resource_list::ResourceList;
 use crate::sidebar::Sidebar;
@@ -88,6 +89,7 @@ enum PageView {
 pub struct Frame {
     main: Main,
     sidebar: Entity<Sidebar>,
+    dock: Entity<DockPanel>,
     open: Option<Open>,
     /// What the next page shows first.
     arrive: Option<JumpTo>,
@@ -107,6 +109,7 @@ impl Frame {
         };
         let main = cx.new(|cx| Part::new(model, on_request, cx));
         let sidebar = cx.new(|cx| Sidebar::new(main.clone(), cx));
+        let dock = cx.new(|cx| DockPanel::new(main.clone(), window, cx));
         let mut notices = notice::subscribe();
         let _notices = cx.spawn_in(window, async move |this, cx| {
             while let Some(notice) = notices.next().await {
@@ -127,11 +130,25 @@ impl Frame {
             _main: cx.observe_in(&main, window, Self::main_changed),
             main,
             sidebar,
+            dock,
             open: None,
             arrive: None,
             problem: None,
             _notices,
         }
+    }
+
+    #[cfg(test)]
+    pub fn table(&self, cx: &App) -> Option<crate::object_menu::Table> {
+        match &self.open.as_ref()?.view {
+            PageView::Table(list) => Some(list.read(cx).table()),
+            PageView::Missing => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn dock(&self) -> Entity<DockPanel> {
+        self.dock.clone()
     }
 
     #[cfg(test)]
@@ -635,7 +652,9 @@ fn run(frame: &WeakEntity<Frame>, request: PanelRequest, cx: &mut App) -> Result
             frame.send(W::PickNamespaces(names), cx);
         }),
         PanelRequest::AskAi(_) => return Err(not_yet("Ask AI")),
-        PanelRequest::OpenDock(_) => return Err(not_yet("Dock")),
+        PanelRequest::OpenDock(request) => later(frame, cx, |frame, cx| {
+            frame.send(W::OpenDock(request), cx);
+        }),
         PanelRequest::Copy(text) => copy(text, false)?,
         PanelRequest::OpenUrl(url) => cx.open_url(&url),
         // The table takes these itself.
@@ -667,7 +686,8 @@ impl Render for Frame {
                             .flex_1()
                             .min_w_0()
                             .children(tabs)
-                            .child(div().flex_1().min_h_0().child(self.content(cx))),
+                            .child(div().flex_1().min_h_0().child(self.content(cx)))
+                            .child(self.dock.clone()),
                     ),
             )
             .child(self.status_bar(cx))
