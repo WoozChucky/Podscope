@@ -12,7 +12,7 @@ use podscope_core::clipboard::copy;
 use podscope_core::clusters::PICK_FILES;
 use podscope_core::integration_table::{IntegrationMessage, IntegrationTable, Source};
 use podscope_core::k8s::ClusterConn;
-use podscope_core::main_window::{Feature, MainWindow, WindowMessage as W, WindowRequest};
+use podscope_core::main_window::{MainWindow, WindowMessage as W, WindowRequest};
 use podscope_core::model::Model;
 use podscope_core::navigation::{connection_hint, window_title};
 use podscope_core::notice;
@@ -26,6 +26,7 @@ use podscope_core::workspace::{ConnState, Tab, ViewCloseAction};
 use podscope_integrations::eso::EsoView;
 use podscope_integrations::flux::FluxView;
 
+use crate::ask_ai::AskPanel;
 use crate::dashboards::{self, DashboardPage};
 use crate::dock::DockPanel;
 use crate::integration_list::IntegrationList;
@@ -78,6 +79,8 @@ pub struct Frame {
     title_bar: Entity<TopBar>,
     sidebar: Entity<Sidebar>,
     dock: Entity<DockPanel>,
+    /// Since it was opened for the first time.
+    ask_ai: Option<Entity<AskPanel>>,
     status_bar: Entity<StatusBar>,
     overlays: Entity<Overlays>,
     open: Option<Open>,
@@ -148,6 +151,7 @@ impl Frame {
             title_bar,
             sidebar,
             dock,
+            ask_ai: None,
             status_bar,
             overlays,
             open: None,
@@ -171,6 +175,11 @@ impl Frame {
     }
 
     #[cfg(test)]
+    pub fn ask_ai(&self) -> Option<Entity<AskPanel>> {
+        self.ask_ai.clone()
+    }
+
+    #[cfg(test)]
     pub fn main(&self) -> Main {
         self.main.clone()
     }
@@ -189,6 +198,10 @@ impl Frame {
 
     /// Opens the page that is to be seen now.
     fn main_changed(&mut self, main: Main, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ask_ai.is_none() && main.read(cx).model().ask.was_opened {
+            let main = main.clone();
+            self.ask_ai = Some(cx.new(|cx| AskPanel::new(main, window, cx)));
+        }
         let model = main.read(cx).model();
         let context = model.tab().map(|tab| model.cluster_name(&tab.context));
         window.set_window_title(&window_title(context, model.page().map(Page::title)));
@@ -634,7 +647,9 @@ fn run(frame: &WeakEntity<Frame>, request: PanelRequest, cx: &mut App) -> Result
         PanelRequest::PickNamespaces(names) => later(frame, cx, move |frame, cx| {
             frame.send(W::PickNamespaces(names), cx);
         }),
-        PanelRequest::AskAi(_) => return Err(not_yet(Feature::AskAi.name())),
+        PanelRequest::AskAi(seed) => later(frame, cx, move |frame, cx| {
+            frame.send(W::AskAbout(seed), cx);
+        }),
         PanelRequest::OpenDock(request) => later(frame, cx, |frame, cx| {
             frame.send(W::OpenDock(request), cx);
         }),
@@ -661,6 +676,7 @@ impl Render for Frame {
             .child(self.title_bar.clone())
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_1()
                     .min_h_0()
@@ -672,7 +688,9 @@ impl Render for Frame {
                             .children(tabs)
                             .child(div().flex_1().min_h_0().child(self.content(cx)))
                             .child(self.dock.clone()),
-                    ),
+                    )
+                    // Lies above the page.
+                    .children(self.ask_ai.clone()),
             )
             .child(self.status_bar.clone())
             .child(self.overlays.clone())

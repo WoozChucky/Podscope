@@ -20,14 +20,14 @@ use crate::frame::{may_close, Frame, Main};
 use crate::tests::open_frame;
 
 /// The window and what the tests look at.
-struct Opened {
-    window: WindowHandle<Root>,
-    frame: Entity<Frame>,
+pub struct Opened {
+    pub window: WindowHandle<Root>,
+    pub frame: Entity<Frame>,
     main: Main,
 }
 
 impl Opened {
-    fn new(cx: &mut TestAppContext) -> Self {
+    pub fn new(cx: &mut TestAppContext) -> Self {
         let context = ContextInfo {
             name: "test".into(),
             namespace: None,
@@ -60,7 +60,11 @@ impl Opened {
     }
 
     /// Does something in the window and waits for what comes of it.
-    fn act<R>(&self, cx: &mut TestAppContext, act: impl FnOnce(&mut Window, &mut App) -> R) -> R {
+    pub fn act<R>(
+        &self,
+        cx: &mut TestAppContext,
+        act: impl FnOnce(&mut Window, &mut App) -> R,
+    ) -> R {
         let act = |_, window: &mut Window, cx: &mut App| {
             window.render_frame(cx);
             act(window, cx)
@@ -70,24 +74,24 @@ impl Opened {
         result
     }
 
-    fn click(&self, cx: &mut TestAppContext, id: &'static str) {
+    pub fn click(&self, cx: &mut TestAppContext, id: &'static str) {
         self.act(cx, |window, cx| window.click(id, cx));
     }
 
-    fn press(&self, cx: &mut TestAppContext, keys: &str) {
+    pub fn press(&self, cx: &mut TestAppContext, keys: &str) {
         self.act(cx, |window, cx| window.press(keys, cx));
     }
 
-    fn is_there(&self, cx: &mut TestAppContext, id: &'static str) -> bool {
+    pub fn is_there(&self, cx: &mut TestAppContext, id: &'static str) -> bool {
         self.act(cx, |window, _| window.try_find(id).is_some())
     }
 
-    fn send(&self, cx: &mut TestAppContext, message: W) {
+    pub fn send(&self, cx: &mut TestAppContext, message: W) {
         cx.update(|cx| self.main.update(cx, |main, cx| main.send(message, cx)));
         cx.run_until_parked();
     }
 
-    fn see<R>(&self, cx: &mut TestAppContext, see: impl FnOnce(&MainWindow) -> R) -> R {
+    pub fn see<R>(&self, cx: &mut TestAppContext, see: impl FnOnce(&MainWindow) -> R) -> R {
         cx.update(|cx| see(self.main.read(cx).model()))
     }
 
@@ -226,11 +230,9 @@ fn what_is_missing_is_said_and_not_done(cx: &mut TestAppContext) {
     // Said once, however often it is asked for.
     all.click(cx, "split-view");
     assert_eq!(notes(cx), 1);
-    all.click(cx, "ask-ai");
-    all.press(cx, "ctrl-shift-p");
+    all.click(cx, "new-window");
     assert_eq!(notes(cx), 2);
-    let is_split = all.see(cx, |main| main.tabs[0].split_page.is_some());
-    assert!(!is_split && all.see(cx, |main| !main.ask.is_open));
+    assert!(all.see(cx, |main| main.tabs[0].split_page.is_none()));
 }
 
 #[gpui_kit::test]

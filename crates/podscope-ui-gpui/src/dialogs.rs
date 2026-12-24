@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use gpui_kit::base::Dialog;
+use gpui_kit::base::{Dialog, TestSupportExt};
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Editor, Input, InputState};
 use gpui_kit::component::{ActiveTheme, Disableable, Sizable};
@@ -167,6 +167,7 @@ impl Modal {
         let cancel = self.cancel;
         let surface = column()
             .id(self.id)
+            .test_support()
             .occlude()
             .w(px(self.width))
             .max_w(window.viewport_size().width - px(40.0))

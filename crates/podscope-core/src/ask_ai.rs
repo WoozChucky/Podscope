@@ -27,6 +27,11 @@ pub mod settings_form;
 pub use outside::{Change, Outside, Real, Request};
 use settings_form::{SettingsForm, SettingsMessage};
 
+/// What to give another program so that it can use the tools of Podscope.
+pub fn mcp_config() -> String {
+    podscope_tools::mcp_server::client_config_json()
+}
+
 /// What the panel has to know of the window around it.
 #[derive(Clone, Default, PartialEq)]
 pub struct Around {

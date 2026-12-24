@@ -476,6 +476,8 @@ pub const USER: &str = "You";
 pub const CONFIGURE: &str = "Configure AI provider";
 pub const COPY: &str = "Copy";
 pub const COPY_TIP: &str = "Copy message";
+/// For the code in an answer.
+pub const COPY_CODE_TIP: &str = "Copy code";
 pub const COPIED: &str = "Copied";
 
 pub const SEARCH: &str = "Search the web";
@@ -497,6 +499,10 @@ pub const SAVE_PROMPT_NOTE: &str =
 pub const SAVE_PROMPT: &str = "Save shortcut";
 pub const PROMPT_NAME_LABEL: &str = "Shortcut name";
 pub const PROMPT_NAME_PLACEHOLDER: &str = "e.g. Investigate this workload";
+
+/// What screen readers call the modes and the messages.
+pub const MODE_LABEL: &str = "Mode";
+pub const CONVERSATION_LABEL: &str = "Conversation";
 
 pub const MODES: [ChatMode; 2] = [ChatMode::Ask, ChatMode::Agent];
 
