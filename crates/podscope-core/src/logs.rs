@@ -4,11 +4,8 @@
 //! as it arrived, with the ANSI codes that carry its colors, and as plain text
 //! for the search. [`layout_line`] turns a line into the pieces to draw.
 
-use std::collections::BTreeMap;
-use std::ops::Range;
-
 use futures::{
-    stream::{self, LocalBoxStream, SelectAll},
+    stream::{self, BoxStream, SelectAll},
     AsyncBufReadExt, StreamExt, TryStreamExt,
 };
 use k8s_openapi::api::core::v1::Pod;
@@ -18,7 +15,7 @@ use regex::{Regex, RegexBuilder};
 use crate::ansi::{self, Style};
 
 /// Lines kept in the viewer before the oldest are dropped.
-const MAX_LINES: usize = 50_000;
+pub const MAX_LINES: usize = 50_000;
 /// Lines from before the viewer opened that a stream starts with.
 const TAIL_LINES: i64 = 2000;
 /// Cap for the Download → All Logs fetch, so a months-old pod doesn't pull
@@ -56,7 +53,7 @@ pub struct SearchState {
 
 /// The pattern to look for: the query as typed, or as a regular expression.
 /// `None` when the expression is not valid.
-fn search_pattern(query: &str, case_sensitive: bool, is_regex: bool) -> Option<Regex> {
+pub fn search_pattern(query: &str, case_sensitive: bool, is_regex: bool) -> Option<Regex> {
     let pattern = if is_regex {
         query.to_string()
     } else {
@@ -92,37 +89,61 @@ pub fn compute_search_state(
             ..Default::default()
         };
     };
-    let mut kept = Vec::new();
-    let mut matches = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        // Matches point into the lines on screen, which in filter mode are
-        // only the matching ones.
-        let line_idx = if filter_mode { kept.len() } else { index };
-        let before = matches.len();
-        matches.extend(hits(&pattern, line).map(|hit| Match {
-            line_idx,
-            start: hit.start(),
-            end: hit.end(),
-        }));
-        if matches.len() > before {
-            kept.push(index);
-        }
-    }
-    SearchState {
-        filtered: filter_mode.then_some(kept),
-        matches,
-        invalid: false,
-    }
+    let mut state = SearchState {
+        filtered: filter_mode.then(Vec::new),
+        ..Default::default()
+    };
+    state.add_lines(&pattern, lines, 0);
+    state
 }
 
 impl SearchState {
-    /// Buffer indices of the lines to show, of `line_count` in the buffer.
-    /// [`Match::line_idx`] points into this list.
-    pub fn view(&self, line_count: usize) -> Vec<usize> {
-        match &self.filtered {
-            Some(v) => v.clone(),
-            None => (0..line_count).collect(),
+    /// Looks for `pattern` in the lines of the buffer from `first` on, which
+    /// are new.
+    pub fn add_lines(&mut self, pattern: &Regex, lines: &[String], first: usize) {
+        for (index, line) in lines.iter().enumerate().skip(first) {
+            // Matches point into the lines on screen, which in filter mode are
+            // only the matching ones.
+            let line_idx = self.filtered.as_ref().map_or(index, Vec::len);
+            let before = self.matches.len();
+            self.matches.extend(hits(pattern, line).map(|hit| Match {
+                line_idx,
+                start: hit.start(),
+                end: hit.end(),
+            }));
+            if self.matches.len() > before {
+                self.filtered.iter_mut().for_each(|kept| kept.push(index));
+            }
         }
+    }
+
+    /// Follows the buffer when its first `count` lines go away. Returns how
+    /// many matches went with them.
+    pub fn drop_lines(&mut self, count: usize) -> usize {
+        let gone = match &mut self.filtered {
+            Some(kept) => {
+                let gone = kept.partition_point(|index| *index < count);
+                kept.drain(..gone);
+                kept.iter_mut().for_each(|index| *index -= count);
+                gone
+            }
+            None => count,
+        };
+        let matches = self.matches.partition_point(|m| m.line_idx < gone);
+        self.matches.drain(..matches);
+        self.matches.iter_mut().for_each(|m| m.line_idx -= gone);
+        matches
+    }
+
+    /// How many lines to show, of `line_count` in the buffer.
+    pub fn shown_count(&self, line_count: usize) -> usize {
+        self.filtered.as_ref().map_or(line_count, Vec::len)
+    }
+
+    /// The place in the buffer of a line that is shown. [`Match::line_idx`]
+    /// counts the lines shown.
+    pub fn buffer_index(&self, shown: usize) -> usize {
+        self.filtered.as_ref().map_or(shown, |kept| kept[shown])
     }
 
     /// The text of the lines shown, for Download → Visible Logs. `plain` is
@@ -138,14 +159,11 @@ impl SearchState {
         }
     }
 
-    /// The matches on the shown lines `lines`, by [`Match::line_idx`]. Lines
-    /// without a match have no entry.
-    pub fn matches_by_line(&self, lines: Range<usize>) -> BTreeMap<usize, Vec<Match>> {
-        let mut by_line: BTreeMap<usize, Vec<Match>> = BTreeMap::new();
-        for m in self.matches.iter().filter(|m| lines.contains(&m.line_idx)) {
-            by_line.entry(m.line_idx).or_default().push(m.clone());
-        }
-        by_line
+    /// The matches on one of the lines shown.
+    pub fn matches_on(&self, line_idx: usize) -> &[Match] {
+        let start = self.matches.partition_point(|m| m.line_idx < line_idx);
+        let end = self.matches.partition_point(|m| m.line_idx <= line_idx);
+        &self.matches[start..end]
     }
 
     /// `active` limited to the matches there are, 0 without any.
@@ -355,13 +373,13 @@ pub fn layout_line(
 
 // ---------------------------------------------------------------- lines
 
-/// Append one line to a buffer and drop the oldest above the line cap.
-pub fn push_line(buffer: &mut Vec<String>, line: String) {
-    buffer.push(line);
-    if buffer.len() > MAX_LINES {
-        let drop = buffer.len() - MAX_LINES;
-        buffer.drain(..drop);
-    }
+/// Append lines to a buffer and drop the oldest above the line cap. Returns how
+/// many were dropped.
+pub fn push_lines(buffer: &mut Vec<String>, lines: impl IntoIterator<Item = String>) -> usize {
+    buffer.extend(lines);
+    let drop = buffer.len().saturating_sub(MAX_LINES);
+    buffer.drain(..drop);
+    drop
 }
 
 /// Add the error of one container to those of the others and return the text
@@ -459,7 +477,7 @@ pub fn shown_line(container: &str, line: String, all_containers: bool, timestamp
 /// The container a line comes from, and the line or why its stream failed.
 pub type LogEvent = (String, Result<String, String>);
 /// The lines of one container.
-pub type LogStream = LocalBoxStream<'static, LogEvent>;
+pub type LogStream = BoxStream<'static, LogEvent>;
 
 /// Open independently, so a failed container never cancels the other streams.
 fn container_log_stream(
@@ -477,7 +495,7 @@ fn container_log_stream(
     .map_ok(|reader| reader.lines().map_err(|e| format!("{e:#}")))
     .try_flatten()
     .map(move |line| (source.clone(), line))
-    .boxed_local()
+    .boxed()
 }
 
 fn merge_log_streams(streams: Vec<LogStream>) -> SelectAll<LogStream> {
@@ -831,30 +849,42 @@ mod tests {
     fn filter_decides_which_lines_are_shown_and_downloaded() {
         let log = lines(&["foo", "bar", "a foo"]);
         let all = compute_search_state("foo", false, false, false, &log);
-        assert_eq!(all.view(log.len()), vec![0, 1, 2]);
+        assert_eq!((all.shown_count(log.len()), all.buffer_index(1)), (3, 1));
         assert_eq!(all.visible_text(&log), "foo\nbar\na foo");
         let filtered = compute_search_state("foo", false, false, true, &log);
-        assert_eq!(filtered.view(log.len()), vec![0, 2]);
+        assert_eq!(filtered.shown_count(log.len()), 2);
+        assert_eq!(filtered.buffer_index(1), 2);
         assert_eq!(filtered.visible_text(&log), "foo\na foo");
     }
 
     #[test]
-    fn matches_are_grouped_for_the_lines_in_view() {
+    fn each_line_knows_its_matches() {
         let log = lines(&["foo", "foo foo", "bar", "foo"]);
         let state = compute_search_state("foo", false, false, false, &log);
-        let starts = |range| -> Vec<(usize, Vec<usize>)> {
-            state
-                .matches_by_line(range)
-                .into_iter()
-                .map(|(line, ms)| (line, ms.iter().map(|m| m.start).collect()))
-                .collect()
+        let starts = |line| -> Vec<usize> {
+            let matches = state.matches_on(line).iter();
+            matches.map(|m| m.start).collect()
         };
-        assert_eq!(starts(1..3), vec![(1, vec![0, 4])]);
-        assert_eq!(starts(2..4), vec![(3, vec![0])]);
+        assert_eq!(starts(1), vec![0, 4]);
+        assert_eq!(starts(2), Vec::<usize>::new());
+        assert_eq!(starts(3), vec![0]);
         // The view can be scrolled past the end when lines go away.
-        #[allow(clippy::reversed_empty_ranges)]
-        let past_the_end = 9..4;
-        assert!(starts(past_the_end).is_empty());
+        assert!(starts(9).is_empty());
+    }
+
+    #[test]
+    fn new_and_dropped_lines_give_the_same_result_as_a_new_search() {
+        let log = lines(&["foo", "bar", "a foo", "foo foo", "bar", "foo"]);
+        let pattern = search_pattern("foo", false, false).unwrap();
+        for filter in [false, true] {
+            let mut state = compute_search_state("foo", false, false, filter, &log[..3]);
+            state.add_lines(&pattern, &log, 3);
+            assert!(state == compute_search_state("foo", false, false, filter, &log));
+            assert_eq!(state.drop_lines(3), 2);
+            assert!(state == compute_search_state("foo", false, false, filter, &log[3..]));
+            assert_eq!(state.drop_lines(3), 3);
+            assert!(state == compute_search_state("foo", false, false, filter, &[]));
+        }
     }
 
     #[test]
@@ -881,7 +911,7 @@ mod tests {
     #[test]
     fn buffer_drops_the_oldest_lines() {
         let mut buffer = vec!["old".to_string(); MAX_LINES];
-        push_line(&mut buffer, "new".to_string());
+        assert_eq!(push_lines(&mut buffer, ["new".to_string()]), 1);
         assert_eq!(buffer.len(), MAX_LINES);
         assert_eq!(buffer.last().unwrap(), "new");
     }

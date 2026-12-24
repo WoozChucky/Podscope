@@ -21,6 +21,7 @@ pub mod helm_view;
 pub mod integration_table;
 pub mod k8s;
 pub mod links;
+pub mod log_view;
 pub mod logs;
 pub mod main_window;
 pub mod markdown;
@@ -38,8 +39,10 @@ pub mod port_forward_view;
 pub mod resource_table;
 pub mod restart;
 pub mod rows;
+pub mod selection;
 pub mod terminal;
 pub mod terminal_session;
+pub mod terminal_view;
 pub mod theme;
 pub mod update_view;
 pub mod updates;
@@ -47,6 +50,9 @@ pub mod view_cache;
 pub mod watch;
 pub mod workspace;
 pub mod yaml;
+
+/// Names of keys, for the front ends to say what was pressed.
+pub use keyboard_types;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;

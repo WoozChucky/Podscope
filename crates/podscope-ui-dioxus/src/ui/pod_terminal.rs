@@ -1,36 +1,22 @@
-//! Interactive pod terminal: execs `/bin/sh` in a pod container and renders
-//! the Rust-side VT100 grid from [`crate::terminal`]. Hosted as a bottom-dock
-//! tab; the pane fetches the
-//! pod's container list itself and carries the container selector.
-//!
-//! The exec streams feed a shared [`TermState`] (behind a mutex); keystrokes
-//! are encoded with `terminal::key_bytes` and queued through a channel so they
-//! reach the pod's stdin in order.
+//! Interactive pod terminal: a shell in a pod container, drawn from
+//! [`podscope_core::terminal_view`]. Hosted as a bottom-dock tab, with the
+//! container selector.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::rc::Rc;
 
 use dioxus::html::ModifiersInteraction;
 use dioxus::prelude::*;
-use futures::StreamExt;
-use kube::api::AttachedProcess;
-use podscope_core::logs::pick_container;
-use podscope_core::terminal_session::{
-    exit_message, fetch_containers, open_shell, row_spans, SpanView, TermState, RENDER_INTERVAL,
+use podscope_core::terminal_session::{row_spans, SpanView, RENDER_INTERVAL, SCROLL_STEP};
+use podscope_core::terminal_view::{
+    TerminalMessage as M, TerminalView, CONNECTING_TEXT, HISTORY_TEXT, LOADING_TEXT, RESTART_HINT,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::k8s::ClusterConn;
-use crate::terminal;
+use crate::part::{use_part, Part};
 use crate::ui::loading::LoadingIndicator;
 
 /// Terminal pane for a dock tab: container selector + restart + the session
-/// grid. Self-contained — it fetches the pod's container list itself.
-///
-/// Changing the container or pressing Restart bumps a counter; the `key` on
-/// [`TermSession`] changes with it, which remounts the session (dropping the
-/// old `AttachedProcess` aborts its websocket task).
+/// grid.
 #[component]
 pub fn TerminalPane(
     conn: ClusterConn,
@@ -41,58 +27,25 @@ pub fn TerminalPane(
     /// Whether the pane is in view.
     shown: bool,
 ) -> Element {
-    let client = conn.client.clone();
-
-    let mut containers = use_signal(Vec::<String>::new);
-    let mut container = use_signal(String::new);
-    let mut restart = use_signal(|| 0u32);
-    // True once the container list fetch settled (success or failure), so
-    // the session starts exactly once — with the resolved container, not
-    // first with the pod default and then again with the pick.
-    let mut loaded = use_signal(|| false);
-
-    let client_fc = client.clone();
-    let ns_fc = namespace.clone();
-    let pod_fc = pod.clone();
-    let initial = initial_container.clone();
-    use_future(move || {
-        let client = client_fc.clone();
-        let ns_fc = ns_fc.clone();
-        let pod_fc = pod_fc.clone();
-        let initial = initial.clone();
-        async move {
-            // On failure the session still starts, against the pod's default
-            // container (empty selection in the exec params).
-            if let Ok(cs) = fetch_containers(&client, &ns_fc, &pod_fc).await {
-                let pick = pick_container(initial.as_ref(), &cs).unwrap_or_default();
-                container.set(pick);
-                containers.set(cs);
-            }
-            loaded.set(true);
-        }
-    });
-
-    let containers_value = containers.read().clone();
-    let container_value = container.read().clone();
-    let restart_value = restart();
-    let loaded_value = loaded();
-
-    let on_container = move |ev: FormEvent| {
-        container.set(ev.value());
-        restart.set(restart() + 1);
-    };
-    let on_restart = move |_| restart.set(restart() + 1);
+    let terminal = use_part(
+        || {
+            let client = conn.client.clone();
+            TerminalView::new(client, &namespace, &pod, initial_container, RENDER_INTERVAL)
+        },
+        |_, ()| {},
+    );
+    let model = terminal.read();
 
     rsx! {
         div { class: "dock-term",
             div { class: "term-toolbar",
-                if containers_value.len() > 1 {
+                if model.has_choice() {
                     select {
                         class: "container-select",
                         title: "Container",
-                        onchange: on_container,
-                        for c in containers_value {
-                            option { value: "{c}", selected: c == container_value, "{c}" }
+                        onchange: move |ev: FormEvent| terminal.send(M::PickContainer(ev.value())),
+                        for c in model.containers.iter() {
+                            option { value: "{c}", selected: *c == model.container, "{c}" }
                         }
                     }
                 }
@@ -100,8 +53,8 @@ pub fn TerminalPane(
                 div { class: "toolbar-spacer" }
                 button {
                     class: "btn",
-                    title: "Restart the shell session",
-                    onclick: on_restart,
+                    title: RESTART_HINT,
+                    onclick: move |_| terminal.send(M::Restart),
                     "Restart"
                 }
             }
@@ -109,24 +62,14 @@ pub fn TerminalPane(
             // scrolls inside the pane instead of the page.
             div { class: "dock-term-body",
                 // dioxus only honours vnode keys when diffing fragment/list
-                // children — a lone component node is reused regardless of
-                // its key — so the session is rendered through a single-item
-                // keyed loop. Bumping the key (Restart / container change)
-                // then forces a full remount: the old scope is destroyed,
-                // dropping the AttachedProcess and aborting its websocket
-                // task.
-                if !loaded_value {
-                    LoadingIndicator { message: "Loading containers…".to_string() }
+                // children, so the session is rendered through a single-item
+                // keyed loop. Another session mounts a new grid, which takes
+                // the keyboard.
+                if !model.is_loaded {
+                    LoadingIndicator { message: LOADING_TEXT.to_string() }
                 } else {
-                    for session_key in [format!("{container_value}/{restart_value}")] {
-                        TermSession {
-                            key: "{session_key}",
-                            conn: conn.clone(),
-                            namespace: namespace.clone(),
-                            name: pod.clone(),
-                            container: container_value.clone(),
-                            shown,
-                        }
+                    for session in [model.session()] {
+                        TermSession { key: "{session}", terminal, shown }
                     }
                 }
             }
@@ -134,147 +77,15 @@ pub fn TerminalPane(
     }
 }
 
-/// One exec session. Owns the emulator state and the keyboard plumbing.
+/// The screen of one session.
 #[component]
-fn TermSession(
-    conn: ClusterConn,
-    namespace: String,
-    name: String,
-    container: String,
-    shown: bool,
-) -> Element {
-    let client = conn.client.clone();
-
-    // Emulator state shared between the reader tasks and the render function.
-    let state = use_signal(|| Arc::new(Mutex::new(TermState::default())));
-    // Sender half of the stdin queue; the session future owns the receiver
-    // and writes to the stream in order.
-    let mut stdin_tx = use_signal(|| None::<futures::channel::mpsc::UnboundedSender<Vec<u8>>>);
-    // Keeps the AttachedProcess alive: dropping it aborts the websocket task.
-    let mut proc_holder = use_signal(|| None::<AttachedProcess>);
-    // Bumped by the reader tasks (throttled) to trigger re-renders.
-    let mut tick = use_signal(|| 0u32);
-    // None = running; Some(message) = ended or failed to connect.
-    let mut ended = use_signal(|| None::<String>);
-    // Virtual scroll: scrollback rows above the viewport (0 = following live).
-    let mut scroll_off = use_signal(|| 0usize);
-
-    use_future(move || {
-        let client = client.clone();
-        let namespace = namespace.clone();
-        let name = name.clone();
-        let container = container.clone();
-        async move {
-            let mut proc = match open_shell(client, &namespace, &name, container).await {
-                Ok(p) => p,
-                Err(e) => {
-                    ended.set(Some(e));
-                    return;
-                }
-            };
-
-            // stdin goes through a queue so keystrokes are written in order.
-            let (tx, mut rx) = futures::channel::mpsc::unbounded::<Vec<u8>>();
-            stdin_tx.set(Some(tx));
-            let stdin_writer = proc.stdin();
-
-            let stdout_reader = proc.stdout();
-            let stderr_reader = proc.stderr();
-
-            // Exit status watcher.
-            if let Some(status_fut) = proc.take_status() {
-                spawn(async move {
-                    let msg = exit_message(status_fut.await.as_ref());
-                    ended.set(Some(msg));
-                    tick.set(tick() + 1);
-                });
-            }
-
-            // Keep the process object alive until this component unmounts.
-            proc_holder.set(Some(proc));
-
-            // Reader tasks: feed bytes through the VT parser. With tty: true
-            // the server merges stderr into stdout, so `proc.stderr()` is
-            // None and only stdout is read.
-            let st = state.read().clone();
-            // True while a deferred tick is scheduled, so throttled bursts
-            // don't spawn one task per chunk.
-            let render_pending = Arc::new(AtomicBool::new(false));
-            for reader in [stdout_reader, stderr_reader].into_iter().flatten() {
-                let st = st.clone();
-                let pending = render_pending.clone();
-                spawn(async move {
-                    let mut reader = reader;
-                    let mut buf = vec![0u8; 8192];
-                    let mut first = true;
-                    let mut last = Instant::now();
-                    loop {
-                        match reader.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                st.lock().unwrap().feed(&buf[..n]);
-                                // Always render the first chunk (the shell
-                                // prompt) and anything after a quiet gap;
-                                // throttled bursts schedule one deferred tick
-                                // so trailing output still reaches the screen
-                                // even when the stream then goes idle.
-                                let elapsed = last.elapsed();
-                                if first || elapsed >= RENDER_INTERVAL {
-                                    first = false;
-                                    last = Instant::now();
-                                    tick.set(tick() + 1);
-                                } else if !pending.swap(true, Ordering::SeqCst) {
-                                    let delay = RENDER_INTERVAL - elapsed;
-                                    let pending2 = pending.clone();
-                                    spawn(async move {
-                                        tokio::time::sleep(delay).await;
-                                        pending2.store(false, Ordering::SeqCst);
-                                        tick.set(tick() + 1);
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    // Final render so trailing output and the exit banner show.
-                    tick.set(tick() + 1);
-                });
-            }
-
-            // stdin writer: this future *is* the writer, so it dies with the
-            // session on unmount (a detached task would outlive the modal).
-            if let Some(mut writer) = stdin_writer {
-                while let Some(bytes) = rx.next().await {
-                    if writer.write_all(&bytes).await.is_err() {
-                        break;
-                    }
-                }
-            } else {
-                while rx.next().await.is_some() {}
-            }
-        }
-    });
-
-    // Keyboard → terminal bytes.
+fn TermSession(terminal: Part<TerminalView>, shown: bool) -> Element {
     let on_key = move |ev: KeyboardEvent| {
-        if ended().is_some() {
-            return;
-        }
-        let mods = ev.modifiers();
-        // Left to the app, which gets the event next.
-        if crate::ui::palette::built_in_shortcut(ev.code(), mods).is_some() {
-            return;
-        }
-        let Some(bytes) = terminal::key_bytes(
-            &ev.key(),
-            mods.contains(Modifiers::CONTROL),
-            mods.contains(Modifiers::ALT),
-            mods.contains(Modifiers::SHIFT),
-        ) else {
-            return;
-        };
-        ev.prevent_default();
-        if let Some(tx) = stdin_tx.read().clone() {
-            let _ = tx.unbounded_send(bytes);
+        let bytes = terminal.read().key(ev.code(), &ev.key(), ev.modifiers());
+        // Without any, the key is left to the app, which gets the event next.
+        if let Some(bytes) = bytes {
+            ev.prevent_default();
+            terminal.send(M::Input(bytes));
         }
     };
 
@@ -285,16 +96,12 @@ fn TermSession(
             return;
         }
         ev.prevent_default();
-        let off = state
-            .read()
-            .lock()
-            .unwrap()
-            .scrolled(scroll_off(), dy > 0.0);
-        scroll_off.set(off);
+        let rows = if dy > 0.0 { -SCROLL_STEP } else { SCROLL_STEP };
+        terminal.send(M::Scroll(rows));
     };
 
     // Take the keyboard whenever the grid comes into view.
-    let mut grid = use_signal(|| None::<std::rc::Rc<MountedData>>);
+    let mut grid = use_signal(|| None::<Rc<MountedData>>);
     use_effect(use_reactive!(|shown| {
         if let Some(grid) = grid().filter(|_| shown) {
             spawn(async move {
@@ -303,24 +110,12 @@ fn TermSession(
         }
     }));
 
-    let _tick = tick();
-    let ended_value = ended.read().clone();
-    let connecting = stdin_tx.read().is_none() && ended_value.is_none();
-    let scroll_value = scroll_off();
-
-    // Snapshot the grid into owned rows so the mutex isn't held during rsx.
-    let view = state
-        .read()
-        .lock()
-        .unwrap()
-        .view(scroll_value, ended_value.is_some());
-    if view.back_to_live {
-        scroll_off.set(0);
-    }
+    let model = terminal.read();
+    let view = model.view();
 
     rsx! {
-        if connecting {
-            LoadingIndicator { message: "Connecting terminal…".to_string() }
+        if model.is_connecting() {
+            LoadingIndicator { message: CONNECTING_TEXT.to_string() }
         }
         div {
             class: "term-grid",
@@ -338,9 +133,9 @@ fn TermSession(
             }
         }
         if view.offset > 0 {
-            div { class: "term-scrolled", "Viewing history — scroll down to follow output" }
+            div { class: "term-scrolled", {HISTORY_TEXT} }
         }
-        if let Some(msg) = ended_value {
+        if let Some(msg) = &model.ended {
             div { class: "term-ended", "{msg}" }
         }
     }

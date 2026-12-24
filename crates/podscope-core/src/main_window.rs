@@ -10,7 +10,7 @@ use podscope_ai as ai;
 
 use crate::clusters::{self, RemoveTarget};
 use crate::discovery::{self, NavEntry};
-use crate::dock::{Dock, DockMenuAction, DockRequest};
+use crate::dock::{Dock, DockMenuAction, DockRequest, DockTab};
 use crate::k8s::{self, ClusterConn, ContextInfo, Contexts, Problem};
 use crate::links;
 use crate::model::{Context, Model};
@@ -241,6 +241,17 @@ impl MainWindow {
 
     pub fn connection(&self) -> Option<&ClusterConn> {
         self.tab().and_then(Tab::connection)
+    }
+
+    /// Every dock tab, also of the clusters in the back, with the connection of
+    /// its cluster. They all go on while they are not shown: a shell ends with
+    /// its tab.
+    pub fn dock_panes(&self) -> Vec<(DockTab, Option<ClusterConn>)> {
+        let panes = self.dock.tabs.iter().map(|dock_tab| {
+            let tab = self.tabs.iter().find(|tab| tab.context == dock_tab.context);
+            (dock_tab.clone(), tab.and_then(Tab::connection).cloned())
+        });
+        panes.collect()
     }
 
     /// The name a cluster is shown with.
@@ -1067,6 +1078,36 @@ mod tests {
             send(&mut window, M::Connection(id, conn));
         }
         window
+    }
+
+    #[test]
+    fn dock_tabs_know_the_connection_of_their_cluster() {
+        let mut window = connected(&["dev", "home"]);
+        for id in [window.tabs[0].id, window.tabs[1].id] {
+            send(&mut window, M::SelectCluster(id));
+            let request = DockRequest::Logs {
+                namespace: "shop".into(),
+                pod: "web".into(),
+                container: None,
+            };
+            send(&mut window, M::OpenDock(request));
+        }
+        let has_conn = |window: &MainWindow| -> Vec<_> {
+            let panes = window.dock_panes().into_iter();
+            panes
+                .map(|(tab, conn)| (tab.context, conn.is_some()))
+                .collect()
+        };
+        assert_eq!(
+            has_conn(&window),
+            [("dev".to_string(), true), ("home".to_string(), true)]
+        );
+        let id = window.tabs[0].id;
+        send(&mut window, M::CloseCluster(id));
+        assert_eq!(
+            has_conn(&window),
+            [("dev".to_string(), false), ("home".to_string(), true)]
+        );
     }
 
     #[test]

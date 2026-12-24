@@ -856,11 +856,7 @@ pub fn App() -> Element {
     let conn = main.connection().cloned();
     let dock_context = context.clone().unwrap_or_default();
     let dock_tabs = main.dock.visible(&dock_context);
-    let dock_panes = main.dock.tabs.iter().map(|dock_tab| {
-        let tab = main.tabs.iter().find(|tab| tab.context == dock_tab.context);
-        (dock_tab.clone(), tab.and_then(Tab::connection).cloned())
-    });
-    let dock_panes: Vec<_> = dock_panes.collect();
+    let dock_panes = main.dock_panes();
     let is_dock_minimized = main.dock.is_minimized;
 
     rsx! {
@@ -941,6 +937,7 @@ pub fn App() -> Element {
                             on_activate: move |id| window.send(M::SelectDockTab(id)),
                             on_close_tab: move |id| window.send(M::CloseDockTab(id)),
                             on_minimize: move |_| window.send(M::MinimizeDock(true)),
+                            actions: main.dock.menu(&dock_context),
                             on_dock_action: move |action| window.send(M::DockMenu(action)),
                             on_resize: move |height| window.send(M::DockHeight(height)),
                         }

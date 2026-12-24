@@ -80,6 +80,20 @@ pub enum DockRequest {
     },
 }
 
+/// Instead of a tab whose cluster has no connection.
+pub const NOT_CONNECTED: &str = "Cluster not connected — this tab is unavailable.";
+
+const MIN_HEIGHT: f64 = 140.0;
+/// What stays of the window above the highest dock.
+const MIN_SPACE_ABOVE: f64 = 80.0;
+
+/// The height closest to `height` that the dock can have in this window.
+pub fn fitting_height(height: f64, window_height: f64) -> f64 {
+    // A very low window has no room for both.
+    let max = (window_height - MIN_SPACE_ABOVE).max(MIN_HEIGHT);
+    height.clamp(MIN_HEIGHT, max)
+}
+
 /// Items of the dock menu. They act on the tabs of the context in front.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DockMenuAction {
@@ -155,6 +169,35 @@ impl Dock {
         if self.active_id == Some(id) {
             self.active_id = None;
         }
+    }
+
+    /// The dock menu. Items that would do nothing are left out.
+    pub fn menu(&self, context: &str) -> Vec<(DockMenuAction, &'static str)> {
+        let count = self.visible(context).len();
+        let active = self.active(context).map(|tab| tab.id);
+        let mut visible = self.tabs.iter().filter(|tab| tab.context == context);
+        let place = visible.position(|tab| Some(tab.id) == active);
+        let items = [
+            (DockMenuAction::Close, "Close tab", count > 0),
+            (DockMenuAction::CloseAll, "Close all tabs", true),
+            (
+                DockMenuAction::CloseAllOthers,
+                "Close other tabs",
+                count > 1,
+            ),
+            (
+                DockMenuAction::CloseLeft,
+                "Close tabs to the left",
+                place.is_some_and(|place| place > 0),
+            ),
+            (
+                DockMenuAction::CloseRight,
+                "Close tabs to the right",
+                place.is_some_and(|place| place + 1 < count),
+            ),
+        ];
+        let items = items.into_iter().filter(|(_, _, is_there)| *is_there);
+        items.map(|(action, label, _)| (action, label)).collect()
     }
 
     pub fn act(&mut self, context: &str, action: DockMenuAction) {
@@ -265,5 +308,32 @@ mod tests {
         assert_eq!(left_after(CloseAllOthers), (vec![1, 3], Some(3)));
         assert_eq!(left_after(CloseLeft), (vec![1, 3, 4, 5], Some(3)));
         assert_eq!(left_after(CloseRight), (vec![1, 2, 3], Some(3)));
+    }
+    #[test]
+    fn the_menu_leaves_out_what_would_do_nothing() {
+        use DockMenuAction::*;
+        let mut dock = Dock::default();
+        let actions = |dock: &Dock| -> Vec<_> {
+            let menu = dock.menu("home").into_iter();
+            menu.map(|(action, _)| action).collect()
+        };
+        dock.open("work", logs("other"));
+        dock.open("home", logs("a"));
+        assert_eq!(actions(&dock), [Close, CloseAll]);
+        dock.open("home", logs("b"));
+        assert_eq!(actions(&dock), [Close, CloseAll, CloseAllOthers, CloseLeft]);
+        dock.select(2);
+        assert_eq!(
+            actions(&dock),
+            [Close, CloseAll, CloseAllOthers, CloseRight]
+        );
+    }
+
+    #[test]
+    fn the_height_leaves_room_for_the_page() {
+        assert_eq!(fitting_height(300.0, 900.0), 300.0);
+        assert_eq!(fitting_height(10.0, 900.0), 140.0);
+        assert_eq!(fitting_height(890.0, 900.0), 820.0);
+        assert_eq!(fitting_height(300.0, 100.0), 140.0);
     }
 }
