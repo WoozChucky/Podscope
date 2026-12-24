@@ -7884,6 +7884,7 @@ dependencies = [
  "keyboard-types",
  "kube",
  "podscope-ai",
+ "podscope-core",
  "podscope-integrations",
  "podscope-kube",
  "podscope-observability",

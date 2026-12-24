@@ -4,14 +4,17 @@ use std::rc::Rc;
 
 use dioxus::prelude::*;
 use podscope_core::integration_table::Source;
+use podscope_core::interface::Start;
 use podscope_core::main_window::{Dialog, MainWindow, WindowMessage as M, WindowRequest};
 use podscope_core::navigation::{connection_hint, NO_CLUSTER, NO_PAGE};
+use podscope_core::restart::restart_into;
 use podscope_core::update_view::{UpdateMessage, UpdateRequest, Updates};
 
 use crate::eso::EsoView;
 use crate::flux::FluxView;
 use crate::k8s::ClusterConn;
 use crate::part::{use_part, Part};
+use crate::rescue;
 use crate::settings::{self, Theme};
 use crate::ui::ai_chat::{AiChatDrawer, BackgroundPromptModal};
 use crate::ui::cluster_manager::{
@@ -27,7 +30,7 @@ use crate::ui::integration_list::IntegrationListPage;
 use crate::ui::links;
 use crate::ui::loading::LoadingIndicator;
 use crate::ui::metrics_page::MetricsPage;
-use crate::ui::notice::Notices;
+use crate::ui::notice::{self, Notices};
 use crate::ui::object_menu::{Jump, JumpSlot, NamespacePicker};
 use crate::ui::overview::OverviewPage;
 use crate::ui::palette::CommandPalette;
@@ -780,6 +783,29 @@ fn ClusterDialog(window: Part<MainWindow>, dialog: Dialog) -> Element {
     }
 }
 
+/// Tells the core that something is to be seen. A web view that does not work
+/// never gets here.
+async fn tell_drawn() {
+    let drawn = document::eval(
+        "await new Promise(done => {
+            requestAnimationFrame(() => requestAnimationFrame(done));
+            // A minimized window draws nothing.
+            setTimeout(done, 2000);
+        });",
+    );
+    if drawn.await.is_ok() {
+        rescue::drawn();
+    }
+}
+
+/// Ends this Podscope and opens another one with `interface`.
+fn restart(updates: Part<Updates>, interface: settings::Interface, page: Option<Page>) {
+    match restart_into(interface, &page.unwrap_or(Page::Overview)) {
+        Ok(()) => std::process::exit(0),
+        Err(text) => updates.send(UpdateMessage::NotRestarted(text)),
+    }
+}
+
 #[component]
 pub fn App() -> Element {
     // The menu makes signals, so it cannot be made inside of a provider.
@@ -789,21 +815,45 @@ pub fn App() -> Element {
     let jumps = use_signal(|| None);
     use_context_provider(move || JumpSlot(jumps));
     let mut hotbar_dragged = use_signal(|| None::<Page>);
-    let first_window = || MainWindow::from_settings(consume_context::<crate::FirstPage>().0);
-    let window = use_part(first_window, |window, request| match request {
+    let start = use_hook(consume_context::<Start>);
+    let mut main_window = use_signal(|| None::<Part<MainWindow>>);
+    let updates = use_part(
+        || Updates::from_settings(&start),
+        move |updates, request| match request {
+            UpdateRequest::Install(installer) => {
+                if let Some(problem) = installer.run() {
+                    updates.send(UpdateMessage::Failed(problem));
+                }
+            }
+            UpdateRequest::Restart(interface) => {
+                let window = *main_window.peek();
+                let page = window.and_then(|window| window.read().page().cloned());
+                restart(updates, interface, page);
+            }
+            UpdateRequest::OpenUrl(url) => links::open(url),
+        },
+    );
+    let first_window = || MainWindow::from_settings(&start);
+    let window = use_part(first_window, move |window, request| match request {
         WindowRequest::OpenUrl(url) => links::open(url),
+        WindowRequest::ChooseInterface(interface) => {
+            updates.send(UpdateMessage::ChooseInterface(interface));
+            updates.send(UpdateMessage::About(true));
+        }
         WindowRequest::OpenWindow(apart) => open_page_window(window, *apart),
         WindowRequest::PickKubeconfigs => pick_kubeconfigs(window),
         // This front end has everything.
         WindowRequest::NotYet(_) => {}
     });
-    let updates = use_part(Updates::from_settings, |updates, request| match request {
-        UpdateRequest::Install(installer) => {
-            if let Some(problem) = installer.run() {
-                updates.send(UpdateMessage::Failed(problem));
+    use_hook(|| main_window.set(Some(window)));
+    let rescued = start.rescued.clone();
+    use_future(move || {
+        let rescued = rescued.clone();
+        async move {
+            if let Some(text) = rescued {
+                notice::problem(text);
             }
         }
-        UpdateRequest::OpenUrl(url) => links::open(url),
     });
     let pick_namespaces = use_callback(move |names| window.send(M::PickNamespaces(names)));
     use_context_provider(move || NamespacePicker(pick_namespaces));
@@ -850,6 +900,7 @@ pub fn App() -> Element {
         div {
             class: "app-shell",
             "data-theme": theme_name(main.theme),
+            onmounted: move |_| tell_drawn(),
             onkeydown: on_key,
             TopBar {
                 page: main.page().cloned(),

@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::{Root, WindowExt};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{App, AppContext, Entity, TestAppContext, Window, WindowHandle};
+use podscope_core::interface::Interface;
 use podscope_core::k8s::{ContextInfo, Contexts};
 use podscope_core::main_window::{Dialog, MainWindow, WindowMessage as W};
-use podscope_core::notice::Running;
+use podscope_core::notice::{Running, BUSY};
 use podscope_core::page::Page;
 use podscope_core::palette::page_key;
 use podscope_core::processes::{ProcessMessage, Processes};
@@ -298,9 +299,42 @@ fn background_processes_are_listed_and_stopped(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn the_window_stays_open_during_a_change_to_a_cluster(cx: &mut TestAppContext) {
+fn the_interface_is_chosen_in_the_about_window(cx: &mut TestAppContext) {
     let all = Opened::new(cx);
+    let (updates, _) = cx.update(|cx| all.frame.read(cx).parts(cx));
+    all.click(cx, "version");
+    all.act(cx, |window, _| {
+        let native = window.find("native");
+        assert_eq!(native.label(), Some("Interface: native (Preview)"));
+        assert!(window.try_find("restart").is_none());
+    });
+    all.click(cx, "web");
+    assert!(all.is_there(cx, "restart"));
+    all.click(cx, "native");
+    assert!(!all.is_there(cx, "restart"), "it runs already");
+    all.press(cx, "escape");
+
+    // The palette leads there.
+    all.press(cx, "ctrl-`");
+    all.act(cx, |window, cx| window.input("interface: web", cx));
+    all.press(cx, "enter");
+    assert!(all.is_there(cx, "restart"));
+    let chosen = cx.update(|cx| updates.read(cx).model().interfaces.clone());
+    assert_eq!(chosen.unwrap().chosen, Interface::Web);
+}
+
+/// All in one test, because it is so for the whole process.
+#[gpui_kit::test]
+fn podscope_does_not_end_during_a_change_to_a_cluster(cx: &mut TestAppContext) {
+    let all = Opened::new(cx);
+    all.click(cx, "version");
+    all.click(cx, "web");
     let running = Running::new();
+    // A restart would panic in a test.
+    all.click(cx, "restart");
+    all.act(cx, |window, _| {
+        assert_eq!(window.find("restart-error").label(), Some(BUSY));
+    });
     assert!(!all.act(cx, may_close));
     drop(running);
     assert!(all.act(cx, may_close));

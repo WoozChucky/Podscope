@@ -4,6 +4,7 @@
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::WindowExt;
 use gpui_kit::*;
+use podscope_core::interface::Interface;
 use podscope_core::main_window::Feature;
 use podscope_core::page::Page;
 
@@ -39,22 +40,22 @@ pub fn tell(feature: Feature, main: &Main, window: &mut Window, cx: &mut App) {
     window.push_notification(note, cx);
 }
 
-/// Opens another Podscope with the web interface on this page. The caller then
-/// ends this one.
+/// Opens another Podscope with `interface` on this page. The caller then ends
+/// this one.
 #[cfg(not(test))]
-pub fn start_web(page: &Page) -> Result<(), String> {
-    podscope_core::restart::restart_into("web", page)
+pub fn start(interface: Interface, page: &Page) -> Result<(), String> {
+    podscope_core::restart::restart_into(interface, page)
 }
 
 /// The program that would start again is the one with the tests.
 #[cfg(test)]
-pub fn start_web(page: &Page) -> Result<(), String> {
-    panic!("a test asked for {} in the web interface", page.title());
+pub fn start(interface: Interface, page: &Page) -> Result<(), String> {
+    panic!("a test asked for {} in {interface:?}", page.title());
 }
 
 /// Closes Podscope and opens it with the web interface on this page.
 fn use_web(page: &Page, window: &mut Window, cx: &mut App) {
-    match start_web(page) {
+    match start(Interface::Web, page) {
         Ok(()) => cx.quit(),
         Err(text) => window.push_notification(Notification::error(text).autohide(false), cx),
     }

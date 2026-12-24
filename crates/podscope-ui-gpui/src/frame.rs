@@ -11,6 +11,7 @@ use gpui_kit::*;
 use podscope_core::clipboard::copy;
 use podscope_core::clusters::PICK_FILES;
 use podscope_core::integration_table::{IntegrationMessage, IntegrationTable, Source};
+use podscope_core::interface::Interface;
 use podscope_core::k8s::ClusterConn;
 use podscope_core::main_window::{Feature, MainWindow, WindowMessage as W, WindowRequest};
 use podscope_core::model::Model;
@@ -21,7 +22,7 @@ use podscope_core::object_panel::{PanelMessage, PanelRequest};
 use podscope_core::page::Page;
 use podscope_core::port_forward_view::ForwardsMessage;
 use podscope_core::resource_table::{ResourceTable, TableMessage as M};
-use podscope_core::update_view::{Updates, BUSY};
+use podscope_core::update_view::{UpdateMessage, Updates};
 use podscope_core::workspace::{ConnState, Tab, ViewCloseAction};
 use podscope_integrations::eso::EsoView;
 use podscope_integrations::flux::FluxView;
@@ -80,6 +81,7 @@ pub struct Frame {
     dock: Entity<DockPanel>,
     status_bar: Entity<StatusBar>,
     overlays: Entity<Overlays>,
+    updates: about::Update,
     open: Option<Open>,
     /// What the next page shows first.
     arrive: Option<JumpTo>,
@@ -99,6 +101,7 @@ impl Frame {
         theme::apply(model.theme, cx);
         model.missing = missing::FEATURES;
         let own = window.window_handle();
+        let frame = cx.weak_entity();
         let on_request = move |_: &mut Part<MainWindow>, request, cx: &mut Context<_>| {
             match request {
                 WindowRequest::OpenUrl(url) => cx.open_url(url),
@@ -114,18 +117,26 @@ impl Frame {
                     };
                     cx.defer(tell);
                 }
+                WindowRequest::ChooseInterface(interface) => {
+                    later(&frame, cx, move |frame, cx| {
+                        frame.updates.update(cx, |updates, cx| {
+                            updates.send(UpdateMessage::ChooseInterface(interface), cx);
+                            updates.send(UpdateMessage::About(true), cx);
+                        });
+                    });
+                }
                 // The core says that these are missing.
                 WindowRequest::OpenWindow(_) => {}
             }
         };
         let main = cx.new(|cx| Part::new(model, on_request, cx));
-        let updates = about::updates(updates, cx);
+        let updates = about::updates(updates, &main, cx);
         window.on_window_should_close(cx, may_close);
         let title_bar = cx.new(|cx| TopBar::new(main.clone(), cx));
         let sidebar = cx.new(|cx| Sidebar::new(main.clone(), cx));
         let dock = cx.new(|cx| DockPanel::new(main.clone(), window, cx));
         let status_bar = cx.new(|cx| StatusBar::new(main.clone(), updates.clone(), cx));
-        let overlays = cx.new(|cx| Overlays::new(main.clone(), updates, window, cx));
+        let overlays = cx.new(|cx| Overlays::new(main.clone(), updates.clone(), window, cx));
         let mut notices = notice::subscribe();
         let _notices = cx.spawn_in(window, async move |this, cx| {
             while let Some(notice) = notices.next().await {
@@ -150,6 +161,7 @@ impl Frame {
             dock,
             status_bar,
             overlays,
+            updates,
             open: None,
             arrive: None,
             problem: None,
@@ -387,7 +399,7 @@ impl Frame {
 
     /// Closes Podscope and opens it with the web interface on this page.
     fn use_web(&mut self, page: Page, cx: &mut Context<Self>) {
-        match missing::start_web(&page) {
+        match missing::start(Interface::Web, &page) {
             Ok(()) => cx.quit(),
             Err(text) => self.problem = Some(text),
         }
@@ -596,7 +608,7 @@ fn pick_kubeconfigs(cx: &mut Context<Part<MainWindow>>) {
 pub fn may_close(window: &mut Window, cx: &mut App) -> bool {
     let is_running = notice::is_running();
     if is_running {
-        window.push_notification(Notification::warning(BUSY), cx);
+        window.push_notification(Notification::warning(notice::BUSY), cx);
     }
     !is_running
 }

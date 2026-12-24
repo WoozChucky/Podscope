@@ -2819,6 +2819,21 @@ table.ev-table .ev-msg {
     margin-top: 14px;
 }
 
+.about-interface {
+    margin-top: 16px;
+    padding-top: 2px;
+    border-top: 1px solid var(--border);
+}
+
+/* what is not complete yet */
+.preview-tag {
+    padding: 0 6px;
+    border: 1px solid var(--border-faint);
+    border-radius: var(--radius);
+    color: var(--notice);
+    font-size: 11px;
+}
+
 .about-links {
     display: flex;
     flex-wrap: wrap;

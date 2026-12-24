@@ -3,9 +3,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::interface::{self, Interface, Start};
 use crate::links;
 use crate::model::{Context, Model};
-use crate::notice;
+use crate::notice::{self, BUSY};
+use crate::rescue;
 use crate::updates::{self, Available, Progress};
 
 /// How far looking for an update, or installing it, is.
@@ -21,9 +23,6 @@ pub enum State {
     /// What went wrong, and the update to try again with.
     Failed(String, Option<Available>),
 }
-
-/// Why an update does not start while a cluster is being changed.
-pub const BUSY: &str = "A change to a cluster is still running. Try again when it is done.";
 
 /// The setting to look for updates without being asked.
 pub const CHECK_ON_START: &str = "Look for updates on GitHub when Podscope starts";
@@ -144,6 +143,23 @@ pub enum Offer {
     Downloading(String),
 }
 
+/// The interfaces of this build, to choose from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Interfaces {
+    pub running: Interface,
+    /// The one for the next start.
+    pub chosen: Interface,
+    /// Why Podscope did not restart.
+    pub error: Option<String>,
+}
+
+impl Interfaces {
+    /// What to say above the button to restart, if one is of use.
+    pub fn restart_text(&self) -> Option<&'static str> {
+        (self.chosen != self.running).then_some(interface::RESTART_TEXT)
+    }
+}
+
 /// The About window, the card about a new version, and what they do.
 #[derive(Default)]
 pub struct Updates {
@@ -154,6 +170,8 @@ pub struct Updates {
     pub is_about_open: bool,
     /// The card in the corner. It is there only while there is an update.
     is_card_open: bool,
+    /// If this build has more than one interface.
+    pub interfaces: Option<Interfaces>,
 }
 
 pub enum UpdateMessage {
@@ -171,12 +189,19 @@ pub enum UpdateMessage {
     CloseCard,
     About(bool),
     CheckOnStart(bool),
+    /// For the next start.
+    ChooseInterface(Interface),
+    /// Restarts with the interface that is chosen.
+    Restart,
+    NotRestarted(String),
     OpenLink(&'static str),
 }
 
 pub enum UpdateRequest {
     /// Call [`Installer::run`].
     Install(Installer),
+    /// Call [`crate::restart::restart_into`] with the page that is open.
+    Restart(Interface),
     OpenUrl(&'static str),
 }
 
@@ -196,8 +221,13 @@ impl Installer {
 }
 
 impl Updates {
-    pub fn from_settings() -> Self {
+    pub fn from_settings(start: &Start) -> Self {
         Self {
+            interfaces: start.running.map(|running| Interfaces {
+                running,
+                chosen: podscope_settings::load_interface(),
+                error: None,
+            }),
             unsupported: updates::unsupported(),
             check_on_start: podscope_settings::load_updates().check_on_start,
             ..Self::default()
@@ -290,6 +320,17 @@ impl Updates {
         });
     }
 
+    /// `is_changing` says whether a change to a cluster is running.
+    fn restart(&mut self, is_changing: bool, cx: &mut Context<Self>) {
+        let Some(interfaces) = &mut self.interfaces else {
+            return;
+        };
+        interfaces.error = is_changing.then(|| BUSY.to_string());
+        if !is_changing {
+            cx.request(UpdateRequest::Restart(interfaces.chosen));
+        }
+    }
+
     fn downloaded(&mut self, bytes: Vec<u8>, is_changing: bool, cx: &mut Context<Self>) {
         // Something can have been started during the download.
         if is_changing {
@@ -342,6 +383,21 @@ impl Model for Updates {
             U::CheckOnStart(is_on) => {
                 self.check_on_start = is_on;
                 cx.save(move || podscope_settings::save_check_for_updates(is_on));
+            }
+            U::ChooseInterface(interface) => {
+                if let Some(interfaces) = &mut self.interfaces {
+                    (interfaces.chosen, interfaces.error) = (interface, None);
+                    cx.save(move || {
+                        podscope_settings::save_interface(interface);
+                        rescue::forget(interface);
+                    });
+                }
+            }
+            U::Restart => self.restart(notice::is_running(), cx),
+            U::NotRestarted(text) => {
+                if let Some(interfaces) = &mut self.interfaces {
+                    interfaces.error = Some(text);
+                }
             }
             U::OpenLink(url) => {
                 debug_assert!(links::ABOUT.iter().any(|(_, known)| *known == url));
@@ -460,6 +516,45 @@ mod tests {
             cx.take_requests()[..],
             [UpdateRequest::Install(_)]
         ));
+    }
+
+    #[test]
+    fn another_interface_is_offered_with_a_restart() {
+        let mut model = Updates::default();
+        send(
+            &mut model,
+            UpdateMessage::ChooseInterface(Interface::Native),
+        );
+        assert_eq!(model.interfaces, None, "there is no choice");
+
+        model.interfaces = Some(Interfaces {
+            running: Interface::Web,
+            chosen: Interface::Web,
+            error: None,
+        });
+        let interfaces = |model: &Updates| model.interfaces.clone().unwrap();
+        assert_eq!(interfaces(&model).restart_text(), None);
+        send(
+            &mut model,
+            UpdateMessage::ChooseInterface(Interface::Native),
+        );
+        assert!(interfaces(&model).restart_text().is_some());
+
+        let restart = |model: &mut Updates, is_changing| {
+            let mut cx = Context::default();
+            model.restart(is_changing, &mut cx);
+            cx.take_requests()
+        };
+        assert!(restart(&mut model, true).is_empty());
+        assert_eq!(interfaces(&model).error.as_deref(), Some(BUSY));
+        let requests = restart(&mut model, false);
+        assert!(matches!(
+            requests[..],
+            [UpdateRequest::Restart(Interface::Native)]
+        ));
+        assert_eq!(interfaces(&model).error, None);
+        send(&mut model, UpdateMessage::NotRestarted("No file".into()));
+        assert_eq!(interfaces(&model).error.as_deref(), Some("No file"));
     }
 
     #[test]

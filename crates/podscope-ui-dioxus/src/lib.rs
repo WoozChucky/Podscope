@@ -1,8 +1,8 @@
 //! Podscope's front end in a web view, drawn with Dioxus.
 
 use podscope_ai::{self as ai, ai_cli};
-use podscope_core::page::Page;
-use podscope_core::{actions, extensions, k8s, rows};
+use podscope_core::interface::Start;
+use podscope_core::{actions, extensions, k8s, rescue, rows};
 use podscope_integrations::{eso, flux, helm, helm_cli};
 use podscope_kube::discovery;
 use podscope_kube::portforward;
@@ -54,20 +54,19 @@ pub(crate) fn app_window(title: &str) -> dioxus::desktop::WindowBuilder {
     window
 }
 
-/// What the first cluster shows, if not the Overview.
-#[derive(Clone)]
-struct FirstPage(Option<Page>);
-
-/// Opens the main window and returns when Podscope ends. `first_page` is the
-/// key of a page, like `page:pods`.
-pub fn run(first_page: Option<String>) {
-    let first_page = first_page.and_then(|key| podscope_core::palette::page_from_key(&key));
+/// Opens the main window. Podscope ends with it.
+pub fn run(start: Start) {
     let window = app_window("Podscope")
         .with_inner_size(dioxus::desktop::LogicalSize::new(1360.0, 860.0))
         .with_min_inner_size(dioxus::desktop::LogicalSize::new(900.0, 560.0));
-    let cfg = desktop_config(window);
+    let cfg = desktop_config(window).with_custom_event_handler(|event, _| {
+        // The process ends right after this, without returning from here.
+        if matches!(event, dioxus::desktop::tao::event::Event::LoopDestroyed) {
+            rescue::closed();
+        }
+    });
     dioxus::LaunchBuilder::new()
         .with_cfg(cfg)
-        .with_context(FirstPage(first_page))
+        .with_context(start)
         .launch(app::App);
 }

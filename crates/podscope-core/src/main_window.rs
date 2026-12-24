@@ -11,6 +11,7 @@ use podscope_ai as ai;
 use crate::clusters::{self, AddKubeconfig, ClusterCommand, RemoveTarget};
 use crate::discovery::{self, NavEntry};
 use crate::dock::{Dock, DockMenuAction, DockRequest, DockTab};
+use crate::interface::{Interface, Start};
 use crate::k8s::{self, ClusterConn, ContextInfo, Contexts, Problem};
 use crate::links;
 use crate::model::{Context, Model};
@@ -126,6 +127,8 @@ pub struct MainWindow {
     pub ask: Ask,
     /// What the front end does not have yet. It is told when the user asks for it.
     pub missing: &'static [Feature],
+    /// Whether this build has more than one interface.
+    pub can_choose_interface: bool,
     /// The open groups of the navigator, by context.
     expanded: HashMap<String, Vec<String>>,
     hotbar_bank: usize,
@@ -251,6 +254,8 @@ impl HotbarCommand {
 pub enum WindowRequest {
     OpenUrl(&'static str),
     OpenWindow(Box<SeparateWindow>),
+    /// Offers a restart with this interface, in the About window.
+    ChooseInterface(Interface),
     /// Lets the user choose kubeconfigs, for [`WindowMessage::AddFiles`].
     PickKubeconfigs,
     /// The front end does not have this yet.
@@ -262,9 +267,10 @@ use WindowMessage as M;
 
 impl MainWindow {
     /// The window as it was left the last time.
-    pub fn from_settings(first_page: Option<Page>) -> Self {
+    pub fn from_settings(start: &Start) -> Self {
         Self {
-            first_page,
+            first_page: start.page.clone(),
+            can_choose_interface: start.running.is_some(),
             prefs: settings::load_cluster_prefs(),
             theme: settings::load_theme(),
             hotbar: settings::load_hotbar_slots(),
@@ -356,7 +362,12 @@ impl MainWindow {
     pub fn commands(&self) -> Vec<Item> {
         let contexts = self.contexts.iter().map(|context| context.name.clone());
         let contexts: Vec<String> = contexts.collect();
-        palette::all_items(&contexts, self.discovery(), self.theme)
+        palette::all_items(
+            &contexts,
+            self.discovery(),
+            self.theme,
+            self.can_choose_interface,
+        )
     }
 
     pub fn pinned(&self) -> Vec<String> {
@@ -875,6 +886,9 @@ impl MainWindow {
                         out.send(M::BackgroundPrompts(Box::new(ai)));
                     }
                 });
+            }
+            ItemKind::Interface(interface) => {
+                cx.request(WindowRequest::ChooseInterface(interface));
             }
             ItemKind::ReportProblem => cx.request(WindowRequest::OpenUrl(links::REPORT_PROBLEM)),
             ItemKind::SuggestFeature => cx.request(WindowRequest::OpenUrl(links::SUGGEST_FEATURE)),

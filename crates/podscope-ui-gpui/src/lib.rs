@@ -44,14 +44,21 @@ mod yaml;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
 use frame::Frame;
+use podscope_core::interface::Start;
 use podscope_core::main_window::MainWindow;
 use podscope_core::update_view::Updates;
+use podscope_core::{notice, rescue};
 
-/// Opens the main window and returns when Podscope ends. `first_page` is the
-/// key of a page, like `page:pods`.
-pub fn run(first_page: Option<String>) {
-    let first_page = first_page.and_then(|key| podscope_core::palette::page_from_key(&key));
+/// Opens the main window and returns when Podscope ends. An error says why it
+/// did not open.
+pub fn run(start: Start) -> Result<(), String> {
+    let problem = Rc::new(RefCell::new(None));
+    let told = problem.clone();
     // The clients of the core belong to its runtime.
     let _runtime = podscope_core::model::handle().enter();
     let app = gpui_kit::application().with_assets(assets::Assets);
@@ -65,10 +72,41 @@ pub fn run(first_page: Option<String>) {
             ..TitleBar::window_options()
         };
         let window = open_window(options, cx, |window, cx| {
-            let model = MainWindow::from_settings(first_page);
-            let updates = Updates::from_settings();
-            cx.new(|cx| Frame::new(model, updates, window, cx))
+            let model = MainWindow::from_settings(&start);
+            let updates = Updates::from_settings(&start);
+            let frame = cx.new(|cx| Frame::new(model, updates, window, cx));
+            // The window listens to these by now.
+            if let Some(text) = start.rescued {
+                notice::show(false, text);
+            }
+            frame
         });
-        window.detach_and_log_err(cx);
+        cx.spawn(async move |cx| {
+            match window.await {
+                Ok((window, _)) => {
+                    // This fails if the user closed it already.
+                    let _ = cx.update(|cx| window.update(cx, |_, window, _| tell_drawn(window)));
+                    // A minimized window draws nothing.
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    rescue::drawn();
+                }
+                Err(error) => {
+                    let why = format!("{error:#}");
+                    rescue::failed(&why);
+                    *told.borrow_mut() = Some(why);
+                    // Without a window there is nothing that could end Podscope.
+                    cx.update(|cx| cx.quit());
+                }
+            }
+        })
+        .detach();
     });
+    rescue::closed();
+    problem.take().map_or(Ok(()), Err)
+}
+
+/// Tells the core when the first picture is on the screen, which it is once the
+/// one after it is due.
+fn tell_drawn(window: &mut Window) {
+    window.on_next_frame(|window, _| window.on_next_frame(|_, _| rescue::drawn()));
 }

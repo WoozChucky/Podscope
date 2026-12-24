@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod architecture_tests;
 
+use podscope_core::interface::{self, Interface};
 use podscope_tools::mcp_server;
 
 fn main() {
@@ -24,17 +25,34 @@ fn main() {
         return;
     }
 
-    match argument("--interface").as_deref() {
-        None | Some("web") => podscope_ui_dioxus::run(argument("--page")),
+    let asked = argument("--interface").map(|name| {
+        Interface::from_name(&name).unwrap_or_else(|| {
+            refuse(&format!(
+                "There is no interface \"{name}\". Use \"web\" or \"native\"."
+            ))
+        })
+    });
+    let has_both = cfg!(feature = "gpui");
+    if asked == Some(Interface::Native) && !has_both {
+        refuse(NO_NATIVE);
+    }
+    let (interface, start) = interface::begin(asked, has_both, argument("--page"));
+    match interface {
+        Interface::Web => podscope_ui_dioxus::run(start),
         #[cfg(feature = "gpui")]
-        Some("native") => podscope_ui_gpui::run(argument("--page")),
+        Interface::Native => {
+            if let Err(why) = podscope_ui_gpui::run(start) {
+                refuse(&format!(
+                    "The native interface did not start. Start Podscope again to use the web view.\n\n{why}"
+                ));
+            }
+        }
         #[cfg(not(feature = "gpui"))]
-        Some("native") => refuse("This build of Podscope has no native interface."),
-        Some(other) => refuse(&format!(
-            "There is no interface \"{other}\". Use \"web\" or \"native\"."
-        )),
+        Interface::Native => refuse(NO_NATIVE),
     }
 }
+
+const NO_NATIVE: &str = "This build of Podscope has no native interface.";
 
 /// What follows an option on the command line.
 fn argument(option: &str) -> Option<String> {

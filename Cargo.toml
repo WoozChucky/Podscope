@@ -19,6 +19,7 @@ publish = false
 gpui = ["dep:podscope-ui-gpui"]
 
 [dependencies]
+podscope-core = { path = "crates/podscope-core" }
 podscope-ui-dioxus = { path = "crates/podscope-ui-dioxus" }
 podscope-ui-gpui = { path = "crates/podscope-ui-gpui", optional = true }
 podscope-settings = { path = "crates/podscope-settings" }

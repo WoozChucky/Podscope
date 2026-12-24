@@ -3,7 +3,8 @@
 use std::rc::Rc;
 
 use dioxus::prelude::*;
-use podscope_core::update_view::{self, Offer, State, UpdateMessage as U, Updates};
+use podscope_core::interface::{self, Interface};
+use podscope_core::update_view::{self, Interfaces, Offer, State, UpdateMessage as U, Updates};
 
 use super::links;
 use super::markdown::Markdown;
@@ -100,6 +101,45 @@ pub fn VersionButton(updates: Part<Updates>) -> Element {
     }
 }
 
+/// The interfaces to choose from, and the restart that this takes.
+#[component]
+fn InterfaceChoice(updates: Part<Updates>, interfaces: Interfaces) -> Element {
+    rsx! {
+        div {
+            class: "about-interface",
+            role: "radiogroup",
+            aria_label: interface::TITLE,
+            for which in Interface::ALL {
+                label { key: "{which:?}", class: "checkbox-row",
+                    input {
+                        r#type: "radio",
+                        name: "interface",
+                        checked: interfaces.chosen == which,
+                        onchange: move |_| updates.send(U::ChooseInterface(which)),
+                    }
+                    span { class: "checkbox-label", {interface::label(which)} }
+                    if interface::is_preview(which) {
+                        span { class: "preview-tag", {interface::PREVIEW} }
+                    }
+                }
+            }
+            if let Some(text) = interfaces.restart_text() {
+                div { class: "update-text", role: "status", "{text}" }
+                if let Some(error) = interfaces.error {
+                    div { class: "page-status err", role: "alert", "{error}" }
+                }
+                div { class: "update-buttons",
+                    button {
+                        class: "btn primary",
+                        onclick: move |_| updates.send(U::Restart),
+                        {interface::RESTART}
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 fn AboutDialog(updates: Part<Updates>) -> Element {
     let close = move || updates.send(U::About(false));
@@ -154,6 +194,9 @@ fn AboutDialog(updates: Part<Updates>) -> Element {
                     }
                     span { class: "checkbox-label", {update_view::CHECK_ON_START} }
                 }
+            }
+            if let Some(interfaces) = model.interfaces.clone() {
+                InterfaceChoice { updates, interfaces }
             }
             div { class: "about-links",
                 for (label, url) in links::ABOUT {
