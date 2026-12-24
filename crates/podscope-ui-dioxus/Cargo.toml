@@ -50,5 +50,8 @@ rfd = "0.18.0"
 regex = "1.13.2"
 cargo-packager-updater = { version = "0.2.3", default-features = false, features = ["rustls-tls"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
 [dev-dependencies]
 podscope-core = { path = "../podscope-core", features = ["test-support"] }

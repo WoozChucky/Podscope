@@ -27,6 +27,7 @@ use crate::part::{use_part, Part};
 use crate::settings::{ClusterPref, Theme};
 use crate::ui::context_menu::{ctx_menu_event, use_menu_ctx, MenuItem};
 use crate::ui::icons::{Icon, IconName};
+use crate::ui::notice;
 
 /// The menu of a cluster, or of its tab if `tab` is the id of that.
 fn cluster_menu_items(
@@ -97,7 +98,9 @@ pub fn TopBar(
     let is_dragging = hotbar_dragged.read().is_some();
 
     rsx! {
-        CaptionBar { class: "topbar",
+        CaptionBar {
+            class: "topbar",
+            may_close: |()| notice::may_close(),
             div {
                 class: "hotbar",
                 title: SEARCH_TIP,
@@ -328,8 +331,10 @@ pub fn use_window_title(title: String) {
 ///
 /// Interactive children stop `mousedown` propagation so their clicks still work
 /// while the background drags the window.
+///
+/// `may_close` can keep the window open, and then says why.
 #[component]
-pub fn CaptionBar(class: String, children: Element) -> Element {
+pub fn CaptionBar(class: String, may_close: Callback<(), bool>, children: Element) -> Element {
     let window = dioxus::desktop::use_window();
 
     // With no native caption there is nothing else tracking the maximize
@@ -400,7 +405,11 @@ pub fn CaptionBar(class: String, children: Element) -> Element {
     };
     let on_close = {
         let window = window.clone();
-        move |_| window.close()
+        move |_| {
+            if may_close.call(()) {
+                window.close();
+            }
+        }
     };
 
     rsx! {

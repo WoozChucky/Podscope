@@ -17,6 +17,7 @@ use crate::part::{use_part, Part};
 use crate::rescue;
 use crate::settings::{self, Theme};
 use crate::ui::ai_chat::{AiChatDrawer, BackgroundPromptModal};
+use crate::ui::close_guard;
 use crate::ui::cluster_manager::{
     ClusterSettingsDialog, IconColorDialog, PasteKubeconfigDialog, RemoveClusterDialog,
 };
@@ -479,7 +480,9 @@ fn PageWindow(apart: SeparateWindow) -> Element {
     rsx! {
         style { {STYLE} }
         div { class: "app-shell subwindow-shell", "data-theme": "{theme}",
-            CaptionBar { class: "subwindow-header",
+            CaptionBar {
+                class: "subwindow-header",
+                may_close: |()| true,
                 span { class: "tab-icon", style: "{icon_style}", "⬢" }
                 span { class: "subwindow-title", title: "{context}", "{name}" }
                 CaptionSpace {}
@@ -842,6 +845,8 @@ pub fn App() -> Element {
         WindowRequest::NotYet(_) => {}
     });
     use_hook(|| main_window.set(Some(window)));
+    use_hook(|| close_guard::guard_this_window(notice::may_close));
+    use_future(notice::tell_kept_open);
     let rescued = start.rescued.clone();
     use_future(move || {
         let rescued = rescued.clone();
