@@ -57,6 +57,17 @@ pub fn page_key(page: &Page) -> String {
     }
 }
 
+/// The page with this [`page_key`], if there is one in any cluster.
+pub fn page_from_key(key: &str) -> Option<Page> {
+    match key.strip_prefix("generic:") {
+        Some(id) => Some(Page::Generic(id.to_string())),
+        None => {
+            let mut pages = PAGES.iter().map(|(page, ..)| page);
+            pages.find(|page| page_key(page) == key).cloned()
+        }
+    }
+}
+
 /// What to call a [`page_key`] whose page is not there.
 pub fn missing_label(key: &str) -> String {
     let name = key.split_once(':').map_or(key, |(_, name)| name);
@@ -148,115 +159,117 @@ pub fn toggle_theme_label(theme: Theme) -> &'static str {
     }
 }
 
+/// The pages of every cluster, with their icons and names.
+const PAGES: &[(Page, &str, &str)] = &[
+    (Page::Overview, "◎", "Overview"),
+    (Page::Pods, "⬢", "Pods"),
+    (Page::Deployments, "⬢", "Deployments"),
+    (Page::StatefulSets, "⬢", "StatefulSets"),
+    (Page::DaemonSets, "⬢", "DaemonSets"),
+    (Page::ReplicaSets, "⬢", "ReplicaSets"),
+    (Page::Jobs, "⬢", "Jobs"),
+    (Page::CronJobs, "⬢", "CronJobs"),
+    (Page::HPAs, "↕", "HPAs"),
+    (Page::ConfigMaps, "⚙", "ConfigMaps"),
+    (Page::Secrets, "⚙", "Secrets"),
+    (Page::Services, "⛯", "Services"),
+    (Page::Ingresses, "⛯", "Ingresses"),
+    (Page::PersistentVolumes, "⬒", "PersistentVolumes"),
+    (Page::PersistentVolumeClaims, "⬒", "PersistentVolumeClaims"),
+    (Page::Nodes, "⌧", "Nodes"),
+    (Page::Events, "≔", "Events"),
+    (Page::Metrics, "∿", "Metrics"),
+    (Page::CostMonitoring, "$", "Cost Monitoring"),
+    (Page::HelmReleases, "⎈", "Helm Releases"),
+    (Page::PortForwards, "⇆", "Port Forwards"),
+    (Page::Flux(FluxView::Dashboard), "⧉", "Flux Dashboard"),
+    (
+        Page::Flux(FluxView::Kustomizations),
+        "⧉",
+        "Flux Kustomizations",
+    ),
+    (
+        Page::Flux(FluxView::HelmReleases),
+        "⧉",
+        "Flux Helm Releases",
+    ),
+    (
+        Page::Flux(FluxView::GitRepositories),
+        "⧉",
+        "Flux Git Repositories",
+    ),
+    (
+        Page::Flux(FluxView::OciRepositories),
+        "⧉",
+        "Flux OCI Repositories",
+    ),
+    (
+        Page::Flux(FluxView::HelmRepositories),
+        "⧉",
+        "Flux Helm Repositories",
+    ),
+    (Page::Flux(FluxView::Buckets), "⧉", "Flux Buckets"),
+    (
+        Page::Flux(FluxView::ExternalArtifacts),
+        "⧉",
+        "Flux External Artifacts",
+    ),
+    (
+        Page::Flux(FluxView::ImageRepositories),
+        "⧉",
+        "Flux Image Repositories",
+    ),
+    (
+        Page::Flux(FluxView::ImagePolicies),
+        "⧉",
+        "Flux Image Policies",
+    ),
+    (
+        Page::Flux(FluxView::ImageUpdateAutomations),
+        "⧉",
+        "Flux Image Update Automations",
+    ),
+    (Page::Flux(FluxView::Alerts), "⧉", "Flux Alerts"),
+    (Page::Flux(FluxView::Providers), "⧉", "Flux Providers"),
+    (Page::Flux(FluxView::Receivers), "⧉", "Flux Receivers"),
+    // External Secrets subgroup (only reachable when the CRDs exist;
+    // the pages themselves show the not-installed state otherwise).
+    (
+        Page::ExternalSecrets(EsoView::Dashboard),
+        "☁",
+        "External Secrets Dashboard",
+    ),
+    (
+        Page::ExternalSecrets(EsoView::ExternalSecrets),
+        "☁",
+        "External Secrets",
+    ),
+    (
+        Page::ExternalSecrets(EsoView::SecretStores),
+        "☁",
+        "Secret Stores",
+    ),
+    (
+        Page::ExternalSecrets(EsoView::ClusterExternalSecrets),
+        "☁",
+        "Cluster External Secrets",
+    ),
+    (
+        Page::ExternalSecrets(EsoView::PushSecrets),
+        "☁",
+        "Push Secrets",
+    ),
+    (
+        Page::ExternalSecrets(EsoView::Generators),
+        "☁",
+        "Generators",
+    ),
+];
+
 /// Build the full (unfiltered) item list: every navigator page, then the
 /// discovery-driven kinds (CRDs included), then every known cluster context,
 /// then the theme toggle.
 pub fn all_items(contexts: &[String], discovery: &[NavEntry], theme: Theme) -> Vec<Item> {
-    const PAGES: &[(Page, &str, &str)] = &[
-        (Page::Overview, "◎", "Overview"),
-        (Page::Pods, "⬢", "Pods"),
-        (Page::Deployments, "⬢", "Deployments"),
-        (Page::StatefulSets, "⬢", "StatefulSets"),
-        (Page::DaemonSets, "⬢", "DaemonSets"),
-        (Page::ReplicaSets, "⬢", "ReplicaSets"),
-        (Page::Jobs, "⬢", "Jobs"),
-        (Page::CronJobs, "⬢", "CronJobs"),
-        (Page::HPAs, "↕", "HPAs"),
-        (Page::ConfigMaps, "⚙", "ConfigMaps"),
-        (Page::Secrets, "⚙", "Secrets"),
-        (Page::Services, "⛯", "Services"),
-        (Page::Ingresses, "⛯", "Ingresses"),
-        (Page::PersistentVolumes, "⬒", "PersistentVolumes"),
-        (Page::PersistentVolumeClaims, "⬒", "PersistentVolumeClaims"),
-        (Page::Nodes, "⌧", "Nodes"),
-        (Page::Events, "≔", "Events"),
-        (Page::Metrics, "∿", "Metrics"),
-        (Page::CostMonitoring, "$", "Cost Monitoring"),
-        (Page::HelmReleases, "⎈", "Helm Releases"),
-        (Page::PortForwards, "⇆", "Port Forwards"),
-        (Page::Flux(FluxView::Dashboard), "⧉", "Flux Dashboard"),
-        (
-            Page::Flux(FluxView::Kustomizations),
-            "⧉",
-            "Flux Kustomizations",
-        ),
-        (
-            Page::Flux(FluxView::HelmReleases),
-            "⧉",
-            "Flux Helm Releases",
-        ),
-        (
-            Page::Flux(FluxView::GitRepositories),
-            "⧉",
-            "Flux Git Repositories",
-        ),
-        (
-            Page::Flux(FluxView::OciRepositories),
-            "⧉",
-            "Flux OCI Repositories",
-        ),
-        (
-            Page::Flux(FluxView::HelmRepositories),
-            "⧉",
-            "Flux Helm Repositories",
-        ),
-        (Page::Flux(FluxView::Buckets), "⧉", "Flux Buckets"),
-        (
-            Page::Flux(FluxView::ExternalArtifacts),
-            "⧉",
-            "Flux External Artifacts",
-        ),
-        (
-            Page::Flux(FluxView::ImageRepositories),
-            "⧉",
-            "Flux Image Repositories",
-        ),
-        (
-            Page::Flux(FluxView::ImagePolicies),
-            "⧉",
-            "Flux Image Policies",
-        ),
-        (
-            Page::Flux(FluxView::ImageUpdateAutomations),
-            "⧉",
-            "Flux Image Update Automations",
-        ),
-        (Page::Flux(FluxView::Alerts), "⧉", "Flux Alerts"),
-        (Page::Flux(FluxView::Providers), "⧉", "Flux Providers"),
-        (Page::Flux(FluxView::Receivers), "⧉", "Flux Receivers"),
-        // External Secrets subgroup (only reachable when the CRDs exist;
-        // the pages themselves show the not-installed state otherwise).
-        (
-            Page::ExternalSecrets(EsoView::Dashboard),
-            "☁",
-            "External Secrets Dashboard",
-        ),
-        (
-            Page::ExternalSecrets(EsoView::ExternalSecrets),
-            "☁",
-            "External Secrets",
-        ),
-        (
-            Page::ExternalSecrets(EsoView::SecretStores),
-            "☁",
-            "Secret Stores",
-        ),
-        (
-            Page::ExternalSecrets(EsoView::ClusterExternalSecrets),
-            "☁",
-            "Cluster External Secrets",
-        ),
-        (
-            Page::ExternalSecrets(EsoView::PushSecrets),
-            "☁",
-            "Push Secrets",
-        ),
-        (
-            Page::ExternalSecrets(EsoView::Generators),
-            "☁",
-            "Generators",
-        ),
-    ];
     let mut items: Vec<Item> = PAGES
         .iter()
         .map(|(p, icon, label)| Item {

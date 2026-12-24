@@ -99,6 +99,8 @@ pub struct MainWindow {
     pub ask: Ask,
     hotbar_bank: usize,
     ai_runs: usize,
+    /// What the first cluster shows instead of the Overview.
+    pub first_page: Option<Page>,
     /// The cluster to open again at the next start.
     saved_cluster: Option<String>,
     has_read_contexts: bool,
@@ -400,6 +402,14 @@ impl MainWindow {
             let first = first_cluster(saved, found.current, &self.contexts);
             if let Some(name) = first.filter(|_| self.tabs.is_empty()) {
                 self.open_cluster(name, cx);
+                if let Some(page) = self.first_page.take() {
+                    self.tabs[0] = Tab {
+                        page: page.clone(),
+                        nav_history: vec![page.title()],
+                        view_tabs: vec![page],
+                        ..self.tabs[0].clone()
+                    };
+                }
             }
             return;
         }
@@ -1049,6 +1059,7 @@ mod tests {
 
         let mut window = MainWindow {
             saved_cluster: Some("home".into()),
+            first_page: palette::page_from_key("page:pods"),
             ..MainWindow::default()
         };
         let cx = send(&mut window, contexts(&["dev", "home"]));
@@ -1057,6 +1068,8 @@ mod tests {
             (vec!["home"], vec!["connect"])
         );
         assert!(window.is_discovering());
+        assert_eq!(window.tabs[0].view_tabs, [Page::Pods]);
+        assert_eq!(palette::page_from_key("page:nothing"), None);
     }
 
     #[test]
