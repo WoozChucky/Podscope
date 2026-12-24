@@ -2,13 +2,14 @@
 //! page, menus and buttons for the commands, and the dialogs.
 
 use dioxus::prelude::*;
+pub use podscope_core::clipboard::copy;
 use podscope_core::object_menu::{
     kind_of, tool_buttons, Command, Entry, ToolAction, ToolButton, ValueEntry,
 };
 pub use podscope_core::object_menu::{Jump, JumpTo, ToolIcon};
 use podscope_core::object_panel::{ObjectPanel, PanelMessage, PanelRequest, Values};
 
-use crate::actions::Action;
+use crate::actions::{with_replicas, Action};
 use crate::app::{AskSeed, Page};
 use crate::rows::RowView;
 use crate::ui::context_menu::MenuItem;
@@ -168,25 +169,6 @@ pub fn toolbar(
     buttons.map(|button| button.map(to_tool)).collect()
 }
 
-/// Put text on the clipboard. What is `private` is kept out of the clipboard
-/// history of Windows and is not synchronized to other devices.
-pub fn copy(text: String, private: bool) -> Result<(), String> {
-    let mut clipboard = arboard::Clipboard::new().map_err(|e| format!("Could not copy: {e}"))?;
-    let set = clipboard.set();
-    #[cfg(windows)]
-    let set = {
-        use arboard::SetExtWindows;
-        if private {
-            set.exclude_from_history().exclude_from_cloud()
-        } else {
-            set
-        }
-    };
-    #[cfg(not(windows))]
-    let _ = private;
-    set.text(text).map_err(|e| format!("Could not copy: {e}"))
-}
-
 // ------------------------------------------------------------- dialogs ---
 
 /// The dialogs of a panel. They belong to the page and not to the details of an
@@ -245,12 +227,7 @@ fn ConfirmAction(
         _ => String::new(),
     });
     let is_scale = matches!(action, Action::Scale(_));
-    let chosen = if is_scale {
-        let number = replicas.read().trim().parse::<u16>();
-        number.ok().map(|n| Action::Scale(n.into()))
-    } else {
-        Some(action)
-    };
+    let chosen = with_replicas(action, &replicas.read());
     let button = if action.is_destructive() {
         "btn danger"
     } else {

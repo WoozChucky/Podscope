@@ -1,5 +1,7 @@
 //! What the details of one object show.
 
+use std::time::Duration;
+
 use anyhow::Result;
 use k8s_openapi::api::core::v1::Event;
 use kube::api::{Api, ListParams};
@@ -7,6 +9,7 @@ use kube::Client;
 use podscope_kube::summary::{self, Field, Section, State};
 use serde_json::Value;
 
+use crate::model::{Context, Model};
 use crate::object_menu::DetailTab;
 use crate::rows::{self, RowView};
 
@@ -164,6 +167,73 @@ pub async fn fetch_events_for(
     Ok(rows.into_iter().map(|(_, r)| r).collect())
 }
 
+/// The events about an object, read again and again while they are shown.
+pub struct ObjectEvents {
+    client: Client,
+    kind: String,
+    name: String,
+    namespace: String,
+    uid: String,
+    /// `None` until they were read once.
+    rows: Option<Vec<EventRow>>,
+    pub error: Option<String>,
+}
+
+impl ObjectEvents {
+    pub fn new(client: Client, kind: &str, row: &RowView) -> Self {
+        let uid = row.object["metadata"]["uid"].as_str();
+        Self {
+            client,
+            kind: kind.to_string(),
+            name: row.name.clone(),
+            namespace: row.namespace.clone(),
+            uid: uid.unwrap_or_default().to_string(),
+            rows: None,
+            error: None,
+        }
+    }
+
+    pub fn rows(&self) -> &[EventRow] {
+        self.rows.as_deref().unwrap_or_default()
+    }
+
+    pub fn loading_text(&self) -> Option<&'static str> {
+        (self.rows.is_none() && self.error.is_none()).then_some("Loading events…")
+    }
+
+    pub fn empty_text(&self) -> Option<&'static str> {
+        let empty = self.rows.as_ref().is_some_and(Vec::is_empty);
+        empty.then_some("No recent events for this object")
+    }
+}
+
+impl Model for ObjectEvents {
+    type Message = Result<Vec<EventRow>>;
+    type Request = ();
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let (kind, name) = (self.kind.clone(), self.name.clone());
+        let (namespace, uid) = (self.namespace.clone(), self.uid.clone());
+        cx.start("events", move |out| async move {
+            loop {
+                out.send(fetch_events_for(&client, &kind, &name, &namespace, &uid).await);
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
+        });
+    }
+
+    fn update(&mut self, message: Self::Message, _cx: &mut Context<Self>) {
+        match message {
+            Ok(rows) => {
+                self.rows = Some(rows);
+                self.error = None;
+            }
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+    }
+}
+
 /// Sum one resource quantity (`requests`/`limits` × `cpu`/`memory`) over all
 /// containers of a pod; `None` when no container sets it. Used to show the
 /// pod's schedulable footprint next to its live usage in the Metrics tab.
@@ -206,6 +276,25 @@ mod tests {
         assert_eq!(tab("Pod"), DetailTab::Metrics);
         assert_eq!(tab("Service"), DetailTab::Summary);
         assert_eq!(tab_for("", "Event", DetailTab::Events), DetailTab::Summary);
+    }
+
+    #[test]
+    fn events_say_whether_they_are_loading_missing_or_failed() {
+        let conn = crate::test_support::conn();
+        let row = crate::test_support::row("shop", "web");
+        let mut events = ObjectEvents::new(conn.client, "Pod", &row);
+        let mut cx = Context::default();
+        events.start(&mut cx);
+        assert_eq!(cx.started(), ["events"]);
+        assert!(events.loading_text().is_some() && events.empty_text().is_none());
+
+        events.update(Err(anyhow::anyhow!("no route")), &mut cx);
+        assert_eq!(events.error.as_deref(), Some("no route"));
+        assert!(events.loading_text().is_none() && events.empty_text().is_none());
+
+        events.update(Ok(Vec::new()), &mut cx);
+        assert_eq!(events.error, None);
+        assert!(events.loading_text().is_none() && events.empty_text().is_some());
     }
 
     #[test]

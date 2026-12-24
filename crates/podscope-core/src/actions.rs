@@ -24,6 +24,18 @@ pub fn can_scale(page: &Page) -> bool {
         .is_some_and(|kind| podscope_kube::actions::can_scale(&kind))
 }
 
+/// The action with what was typed as the number of replicas, for one that has a
+/// number. `None` when it is not a number.
+pub fn with_replicas(action: Action, typed: &str) -> Option<Action> {
+    match action {
+        Action::Scale(_) => {
+            let replicas = typed.trim().parse::<u16>().ok()?;
+            Some(Action::Scale(replicas.into()))
+        }
+        other => Some(other),
+    }
+}
+
 pub async fn run_action(
     client: &Client,
     page: &Page,
@@ -40,6 +52,16 @@ pub async fn run_action(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_scaling_needs_a_number() {
+        let scale = Action::Scale(3);
+        assert_eq!(with_replicas(scale, " 5 "), Some(Action::Scale(5)));
+        for typed in ["", "-1", "x", "70000"] {
+            assert_eq!(with_replicas(scale, typed), None);
+        }
+        assert_eq!(with_replicas(Action::Delete, ""), Some(Action::Delete));
+    }
 
     #[test]
     fn non_resource_pages_never_resolve_to_a_pod_action() {

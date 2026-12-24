@@ -504,6 +504,19 @@ pub enum ToolIcon {
     Named(IconName),
 }
 
+impl ToolIcon {
+    /// Like [`IconName::strokes`].
+    pub fn strokes(self) -> &'static [&'static str] {
+        match self {
+            Self::Assistant => &[
+                "M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-7l-5 4v-4H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z",
+                "M6.5 10.5h3l1.5-3 2 6 1.5-3h3",
+            ],
+            Self::Named(name) => name.strokes(),
+        }
+    }
+}
+
 /// The entries of a menu that get a button, with `None` between groups.
 pub fn tool_groups(entries: Vec<Entry>) -> Vec<Option<Entry>> {
     let mut groups: Vec<Vec<Entry>> = vec![Vec::new()];

@@ -318,6 +318,12 @@ impl ResourceTable {
         self.rows.get(*self.shown.get(place)?)
     }
 
+    /// The row of this object, if it is still there.
+    pub fn find(&self, key: &Key) -> Option<&RowView> {
+        let mut rows = self.rows.iter();
+        rows.find(|row| row.namespace == key.0 && row.name == key.1)
+    }
+
     pub fn shown_rows(&self) -> impl ExactSizeIterator<Item = &RowView> {
         self.shown.iter().map(|index| &self.rows[*index])
     }
@@ -1428,6 +1434,18 @@ mod tests {
 
     fn key(namespace: &str, name: &str) -> Key {
         (namespace.to_string(), name.to_string())
+    }
+
+    #[test]
+    fn a_row_is_found_by_its_object_until_that_is_gone() {
+        let mut table = pods();
+        send(&mut table, TableMessage::Filter("three".into()));
+        let found = |table: &ResourceTable| table.find(&key("a", "two")).is_some();
+        assert!(found(&table), "also when it is filtered out");
+        assert!(table.find(&key("b", "two")).is_none());
+        let rows = vec![pod("a", "one", "10")];
+        send(&mut table, TableMessage::Rows(RowDelta::Replace(rows)));
+        assert!(!found(&table));
     }
 
     fn sort_index(table: &ResourceTable, label: &str) -> usize {
