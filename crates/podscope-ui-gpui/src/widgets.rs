@@ -225,6 +225,13 @@ pub fn meta(text: impl Into<SharedString>, cx: &App) -> Div {
         .child(text)
 }
 
+/// For everything in a title bar that can be clicked, buttons too. Windows takes
+/// a press that nobody keeps as the start of a move of the window, and then no
+/// click comes of it.
+pub fn keep_press(_: &MouseDownEvent, _: &mut Window, cx: &mut App) {
+    cx.stop_propagation();
+}
+
 /// Sends a message to the window when something is clicked.
 pub fn sends(
     main: &Main,

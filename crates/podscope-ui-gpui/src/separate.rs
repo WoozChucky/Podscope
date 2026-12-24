@@ -11,7 +11,7 @@ use podscope_core::workspace::{window_problem, SeparateWindow, Tab, RESTORE, RES
 use crate::frame::{Frame, Main};
 use crate::part::Part;
 use crate::theme::colors;
-use crate::widgets::{button, hint, row, Secondary};
+use crate::widgets::{button, hint, keep_press, row, Secondary};
 
 /// What the main window shows. It goes away when that is closed.
 pub type Owner = WeakEntity<Part<MainWindow>>;
@@ -90,5 +90,11 @@ pub fn header(main: &Main, owner: &Owner, cx: &App) -> impl IntoElement {
                 .text_color(rgba(p.text_primary))
                 .children(cluster),
         )
-        .child(row().flex_none().px(px(8.0)).child(restore))
+        .child(
+            row()
+                .on_mouse_down(MouseButton::Left, keep_press)
+                .flex_none()
+                .px(px(8.0))
+                .child(restore),
+        )
 }

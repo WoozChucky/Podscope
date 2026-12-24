@@ -1,5 +1,7 @@
 //! Uses the page in a window without a screen.
 
+use std::sync::Once;
+
 use gpui_kit::component::Root;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
@@ -29,6 +31,9 @@ use crate::resource_list::ResourceList;
 /// Gets GPUI ready, without the settings and clusters of whoever runs this.
 pub fn init(cx: &mut TestAppContext) {
     let nothing = std::env::temp_dir().join("podscope-ui-gpui-tests");
+    // The tests save settings there. Those of the last run would change this one.
+    static EMPTY: Once = Once::new();
+    EMPTY.call_once(|| drop(std::fs::remove_dir_all(&nothing)));
     std::env::set_var("KUBECONFIG", nothing.join("no-kubeconfig"));
     std::env::set_var("APPDATA", nothing);
     // The work of the core comes in from threads that GPUI does not know.

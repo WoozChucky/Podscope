@@ -16,7 +16,7 @@ use podscope_core::page::Page;
 use crate::cluster_menu::item;
 use crate::frame::Main;
 use crate::theme::colors;
-use crate::widgets::{button, focus_line, hint, row, sends, symbol};
+use crate::widgets::{button, focus_line, hint, keep_press, row, sends, symbol};
 
 /// A page on its way to the hotbar.
 struct DraggedPage(Page);
@@ -91,8 +91,7 @@ fn place(id: String, label: String, cx: &App) -> Stateful<Div> {
         .border_1()
         .rounded(cx.theme().radius)
         .text_size(px(11.0))
-        // Otherwise the title bar moves the window.
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Left, keep_press)
 }
 
 fn pin(main: &Main, slot: usize, command: HotbarCommand, cx: &App) -> AnyElement {

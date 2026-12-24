@@ -6,7 +6,7 @@ use podscope_core::main_window::WindowMessage as W;
 use podscope_core::page::Page;
 use podscope_settings::Theme;
 
-use crate::chrome_tests::Opened;
+use crate::chrome_tests::{keeps_press, Opened};
 use crate::theme;
 
 /// The window that is not the main one.
@@ -51,6 +51,7 @@ fn pages_go_to_a_window_of_their_own_and_come_back(cx: &mut TestAppContext) {
     act(window, cx, |window, cx| {
         assert_eq!(window.find("page-tab-Secrets").selected(), Some(true));
         assert!(window.try_find("search").is_none());
+        assert!(keeps_press(window, cx, "restore"));
         window.click("page-tab-Pods", cx);
     });
     act(window, cx, |window, cx| window.click("restore", cx));

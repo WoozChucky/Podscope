@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::Root;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    px, size, App, AppContext, Entity, TestAppContext, VisualTestContext, Window, WindowHandle,
+    point, px, size, App, AppContext, Entity, MouseButton, MouseDownEvent, MouseUpEvent,
+    PlatformInput, TestAppContext, VisualTestContext, Window, WindowHandle,
 };
 use podscope_core::interface::Interface;
 use podscope_core::k8s::{ContextInfo, Contexts};
@@ -104,6 +105,41 @@ impl Opened {
 
     pub fn pinned(&self, cx: &mut TestAppContext) -> Vec<String> {
         self.see(cx, MainWindow::pinned)
+    }
+}
+
+/// Whether the window keeps a press on `id` for itself. Windows takes any other
+/// one in a title bar as the start of a move of the window. The control then
+/// never sees the button go up, so a click on it does nothing.
+pub fn keeps_press(window: &mut Window, cx: &mut App, id: &'static str) -> bool {
+    let position = window.find(id).bounds().center();
+    let press = PlatformInput::MouseDown(MouseDownEvent {
+        position,
+        button: MouseButton::Left,
+        click_count: 1,
+        ..MouseDownEvent::default()
+    });
+    let is_kept = !window.dispatch_event(press, cx).propagate;
+    let release = PlatformInput::MouseUp(MouseUpEvent {
+        // Not a click.
+        position: point(px(-1.0), px(-1.0)),
+        button: MouseButton::Left,
+        click_count: 1,
+        ..MouseUpEvent::default()
+    });
+    window.dispatch_event(release, cx);
+    is_kept
+}
+
+#[gpui_kit::test]
+fn a_press_on_a_control_in_the_title_bar_does_not_move_the_window(cx: &mut TestAppContext) {
+    let all = Opened::new(cx);
+    let ids = ["search", "new-window", "split-view", "ask-ai", "theme"];
+    for id in ids {
+        assert!(
+            all.act(cx, |window, cx| keeps_press(window, cx, id)),
+            "{id}"
+        );
     }
 }
 

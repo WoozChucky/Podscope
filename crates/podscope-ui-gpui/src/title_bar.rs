@@ -21,7 +21,7 @@ use podscope_settings::Theme;
 
 use crate::frame::{close_button, Main};
 use crate::theme::colors;
-use crate::widgets::{focus_line, hint, icon, key, row, sends};
+use crate::widgets::{focus_line, hint, icon, keep_press, key, row, sends};
 use crate::{cluster_menu, hotbar};
 
 pub struct TopBar {
@@ -77,8 +77,7 @@ impl TopBar {
             .text_color(rgba(p.text_dimmed))
             .cursor_pointer()
             .focus_visible(|style| style.shadow(focus_line(p)))
-            // Otherwise the title bar moves the window.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, keep_press)
             .on_click(sends(&self.main, || W::Palette(true)))
             .child("⌕")
             .child(div().flex_1().truncate().child(SEARCH))
@@ -116,8 +115,7 @@ impl TopBar {
             .hover(|style| style.text_color(rgba(p.text_primary)))
             .focus_visible(|style| style.shadow(focus_line(p)))
             .tooltip(hint(tab.context))
-            // Otherwise the title bar moves the window.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, keep_press)
             .on_click(sends(&self.main, move || W::SelectCluster(id)))
             .child(
                 div()
@@ -228,6 +226,7 @@ impl Render for TopBar {
             )
             .child(
                 row()
+                    .on_mouse_down(MouseButton::Left, keep_press)
                     .flex_none()
                     .gap(px(8.0))
                     .pl(px(12.0))
