@@ -382,6 +382,24 @@ pub fn push_lines(buffer: &mut Vec<String>, lines: impl IntoIterator<Item = Stri
     drop
 }
 
+/// A tab in a line goes on at the next multiple of this many columns.
+pub const TAB: usize = 8;
+
+/// How many columns a line takes in a font whose letters are all as wide.
+pub fn columns(line: &str) -> usize {
+    line.chars().fold(0, |column, c| match c {
+        '\t' => (column / TAB + 1) * TAB,
+        // Chinese letters and the like take two.
+        '\u{1100}'.. => column + 2,
+        _ => column + 1,
+    })
+}
+
+/// Write a downloaded log. The error is for the user.
+pub fn save(path: &std::path::Path, text: &str) -> Result<(), String> {
+    std::fs::write(path, text).map_err(|e| format!("Could not save the log: {e}"))
+}
+
 /// Add the error of one container to those of the others and return the text
 /// for all of them.
 pub fn add_stream_error(errors: &mut Vec<String>, container: &str, error: &str) -> String {
@@ -914,6 +932,13 @@ mod tests {
         assert_eq!(push_lines(&mut buffer, ["new".to_string()]), 1);
         assert_eq!(buffer.len(), MAX_LINES);
         assert_eq!(buffer.last().unwrap(), "new");
+    }
+
+    #[test]
+    fn tabs_and_wide_letters_take_more_columns() {
+        assert_eq!(columns("abc"), 3);
+        assert_eq!(columns("abc\tdéf"), 11);
+        assert_eq!(columns("日本"), 4);
     }
 
     #[test]

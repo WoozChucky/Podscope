@@ -44,8 +44,8 @@ pub struct LogView {
     plain: Vec<String>,
     /// How many lines there were before the first one here.
     dropped: usize,
-    /// The place of the longest line, if it is known.
-    longest: Option<usize>,
+    /// The place of the longest line and its columns.
+    longest: Option<(usize, usize)>,
     /// Counts the changes to the lines.
     version: u64,
     /// Counts the streams, to leave out late lines of an earlier one.
@@ -201,10 +201,9 @@ impl LogView {
         pieces.map(|piece| piece.text).collect()
     }
 
-    /// About how many characters the longest line has.
+    /// The columns of the longest line, also if it is not shown.
     pub fn longest(&self) -> usize {
-        let line = self.longest.and_then(|index| self.plain.get(index));
-        line.map_or(0, |line| line.chars().count())
+        self.longest.map_or(0, |(_, columns)| columns)
     }
 
     pub fn is_searching(&self) -> bool {
@@ -341,10 +340,13 @@ impl LogView {
         self.version += 1;
         // More can arrive at once than there is room for.
         let kept = old.saturating_sub(dropped);
-        self.longest = self.longest.and_then(|index| index.checked_sub(dropped));
-        let from = if self.longest.is_some() { kept } else { 0 };
-        let candidates = self.longest.into_iter().chain(from..self.plain.len());
-        self.longest = candidates.max_by_key(|index| self.plain[*index].len());
+        let longest = self.longest.take();
+        let longest = longest.and_then(|(index, n)| Some((index.checked_sub(dropped)?, n)));
+        // All have to be looked at when the longest one went away.
+        let from = if longest.is_some() { kept } else { 0 };
+        let new = self.plain.iter().enumerate().skip(from);
+        let new = new.map(|(index, line)| (index, logs::columns(line)));
+        self.longest = longest.into_iter().chain(new).max_by_key(|(_, n)| *n);
         if let Some(pattern) = &self.pattern {
             let gone = self.search.drop_lines(dropped.min(old));
             self.active = self.active.saturating_sub(gone);

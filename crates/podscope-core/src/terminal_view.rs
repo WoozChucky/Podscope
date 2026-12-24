@@ -125,6 +125,11 @@ impl TerminalView {
         self.shell.is_none() && self.ended.is_none()
     }
 
+    /// The columns and rows of the grid.
+    pub fn size(&self) -> (usize, usize) {
+        self.size
+    }
+
     /// Another shell has another number.
     pub fn session(&self) -> u64 {
         self.session
