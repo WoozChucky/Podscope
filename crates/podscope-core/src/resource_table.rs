@@ -80,26 +80,40 @@ impl Columns {
         (chosen, widths)
     }
 
+    /// The columns that a later version added next to the name.
+    fn added(page: &Page) -> &'static [&'static str] {
+        match page {
+            Page::Pods => &["CPU", "Memory", "QoS"],
+            Page::Nodes => &["CPU", "Memory", "Taints"],
+            _ => &[],
+        }
+    }
+
+    /// The columns of a new user, which are also those after a reset.
+    fn first(page: &Page, defaults: &[String]) -> Vec<String> {
+        migrate_table_columns(defaults, None, false, Self::added(page))
+    }
+
     fn load(page: &Page, defaults: &[String]) -> Self {
         let (chosen_key, widths_key) = Self::keys(page);
         let saved = settings::load_table_columns(&chosen_key);
         let chosen = if saved.is_some() {
             visible_table_columns(defaults, saved, false)
         } else {
-            let (old, legacy_pods, additions): (_, bool, &[&str]) = match page {
+            let (old, legacy_pods) = match page {
                 Page::Pods => {
                     let v2 = settings::load_table_columns("page:Pods:v2");
                     let legacy = v2.is_none();
                     let old = v2.or_else(|| settings::load_table_columns("page:Pods"));
-                    (old, legacy, &["CPU", "Memory", "QoS"])
+                    (old, legacy)
                 }
-                Page::Nodes => {
-                    let old = settings::load_table_columns("page:Nodes");
-                    (old, false, &["CPU", "Memory", "Taints"])
-                }
-                _ => (None, false, &[]),
+                Page::Nodes => (settings::load_table_columns("page:Nodes"), false),
+                _ => (None, false),
             };
-            migrate_table_columns(defaults, old, legacy_pods, additions)
+            match old {
+                Some(_) => migrate_table_columns(defaults, old, legacy_pods, Self::added(page)),
+                None => Self::first(page, defaults),
+            }
         };
         Self {
             widths: settings::load_table_column_widths(&widths_key),
@@ -884,7 +898,7 @@ impl Model for ResourceTable {
                 }
             }
             M::ResetColumns => {
-                self.columns.chosen = self.spec.columns.clone();
+                self.columns.chosen = Columns::first(&self.page, &self.spec.columns);
                 self.save_columns(cx);
             }
             M::SetWidth(key, width) => {
@@ -1678,6 +1692,18 @@ mod tests {
         );
         assert_eq!(table.creating, Some(Creating::default()));
         assert!(!table.panel.status.as_ref().unwrap().0);
+    }
+
+    #[test]
+    fn a_reset_brings_back_the_columns_of_the_first_start() {
+        for (page, ahead) in [(Page::Pods, "QoS"), (Page::Nodes, "Taints")] {
+            let mut table = table(page.clone());
+            let first = Columns::first(&page, &table.spec.columns);
+            assert_eq!(first[..3], ["CPU", "Memory", ahead]);
+            send(&mut table, TableMessage::ShowColumn("CPU".into(), false));
+            send(&mut table, TableMessage::ResetColumns);
+            assert_eq!(table.columns.chosen, first);
+        }
     }
 
     #[test]
