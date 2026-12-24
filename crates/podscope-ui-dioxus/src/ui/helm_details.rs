@@ -4,25 +4,17 @@ use std::sync::Arc;
 
 use dioxus::prelude::*;
 
+use podscope_core::helm_view::{self, HelmTab, ReleaseCommand, ReleaseText};
+use podscope_core::k8s::ClusterConn;
+
 use crate::helm::{self, Release, ReleaseResource, ResourceHealth};
 use crate::helm_cli::{self, HistoryEntry};
-use crate::k8s::ClusterConn;
 use crate::ui::context_menu::{use_menu_ctx, MenuItem};
-use crate::ui::helm_ops::normalize_user_values;
 use crate::ui::icons::IconName;
 use crate::ui::loading::LoadingIndicator;
 use crate::ui::object_details::tool_buttons;
 use crate::ui::object_menu::{self, Jump, Tool, ToolIcon, ToolRun};
 use crate::ui::yaml::YamlView;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub enum HelmTab {
-    #[default]
-    Summary,
-    Values,
-    History,
-    Notes,
-}
 
 /// What can be done with a release from its row and from its details.
 #[derive(Clone, Copy, PartialEq)]
@@ -42,105 +34,37 @@ impl HelmTargets {
 
     pub fn copy_items(self, release: &Release) -> Vec<MenuItem> {
         let mut error = self.error;
-        let copy = |label: &str, text: String| {
+        let copy = |what: ReleaseText| {
+            let text = what.of(release);
             let copy = move |()| {
                 if let Err(e) = object_menu::copy(text.clone(), false) {
                     error.set(Some(e));
                 }
             };
-            MenuItem::action(label, Callback::new(copy))
+            MenuItem::action(what.label(), Callback::new(copy))
         };
-        let chart = format!("{} {}", release.chart, release.chart_version);
-        vec![
-            copy("Name", release.name.clone()),
-            copy("Chart and Version", chart),
-        ]
+        ReleaseText::ALL.map(copy).into()
     }
 
     fn tools(self, release: &Release) -> Vec<Option<Tool>> {
-        let tool = |icon, label: &str, tip: &str, danger, run| {
-            Some(Tool {
-                icon: ToolIcon::Named(icon),
-                label: label.to_string(),
-                tip: tip.to_string(),
-                danger,
-                run,
-            })
-        };
         let open = |dialog| ToolRun::Now(Self::open(dialog, release));
-        let copy = tool(
-            IconName::Copy,
-            "Copy",
-            "Copy",
-            false,
-            ToolRun::Menu(self.copy_items(release)),
-        );
-        if !helm_cli::available() || !release.can_change() {
-            return vec![copy];
-        }
-        vec![
-            tool(
-                IconName::Upgrade,
-                "Upgrade",
-                "Upgrade: change the version or the values",
-                false,
-                open(self.upgrade),
-            ),
-            tool(
-                IconName::RollBack,
-                "Roll back",
-                "Roll back: return to an earlier revision",
-                false,
-                open(self.rollback),
-            ),
-            None,
-            copy,
-            None,
-            tool(
-                IconName::Delete,
-                "Uninstall",
-                "Uninstall: deletes everything in the release",
-                true,
-                open(self.uninstall),
-            ),
-        ]
-    }
-}
-
-/// "pending-upgrade" as "Pending upgrade".
-fn status_text(status: &str) -> String {
-    let text = status.replace('-', " ");
-    let mut letters = text.chars();
-    match letters.next() {
-        Some(first) => first.to_uppercase().chain(letters).collect(),
-        None => "Unknown".to_string(),
-    }
-}
-
-/// CSS class, name, and place in the list: what needs attention comes first.
-fn health(of: &ResourceHealth) -> (&'static str, &'static str, u8) {
-    match of {
-        ResourceHealth::Missing => ("error", "Missing", 0),
-        ResourceHealth::Failing => ("error", "Failing", 1),
-        ResourceHealth::Unknown => ("unknown", "Unknown", 2),
-        ResourceHealth::Healthy => ("ok", "Healthy", 3),
-    }
-}
-
-/// CSS class and text of the badge that sums up the resources.
-fn health_badge(resources: &[ReleaseResource]) -> (&'static str, String) {
-    let count = |wanted: &[ResourceHealth]| {
-        let matching = resources.iter().filter(|r| wanted.contains(&r.health));
-        matching.count()
-    };
-    let bad = count(&[ResourceHealth::Failing, ResourceHealth::Missing]);
-    let unknown = count(&[ResourceHealth::Unknown]);
-    if bad > 0 {
-        ("error", format!("{bad} not healthy"))
-    } else if unknown > 0 {
-        ("", format!("{unknown} unknown"))
-    } else {
-        ("ok", "All healthy".to_string())
+        let tool = |command: ReleaseCommand| {
+            let (icon, run) = match command {
+                ReleaseCommand::Upgrade => (IconName::Upgrade, open(self.upgrade)),
+                ReleaseCommand::RollBack => (IconName::RollBack, open(self.rollback)),
+                ReleaseCommand::Copy => (IconName::Copy, ToolRun::Menu(self.copy_items(release))),
+                ReleaseCommand::Uninstall => (IconName::Delete, open(self.uninstall)),
+            };
+            Tool {
+                icon: ToolIcon::Named(icon),
+                label: command.tool_label().to_string(),
+                tip: command.tool_tip().to_string(),
+                danger: command.is_danger(),
+                run,
+            }
+        };
+        let tools = helm_view::release_tools(helm_view::can_change(release));
+        tools.into_iter().map(|command| command.map(tool)).collect()
     }
 }
 
@@ -164,11 +88,9 @@ pub fn HelmDetails(
         use_resource(move || {
             let shared = shared.clone();
             async move {
-                let mut all = helm::fetch_release_resources(&shared.0.client, &shared.1)
+                helm_view::release_resources(&shared.0.client, &shared.1)
                     .await
-                    .map_err(|e| format!("{e:#}"))?;
-                all.sort_by_key(|resource| health(&resource.health).2);
-                Ok::<_, String>(all)
+                    .map_err(|e| format!("{e:#}"))
             }
         })
     };
@@ -178,9 +100,8 @@ pub fn HelmDetails(
             let shared = shared.clone();
             async move {
                 let (context, release) = (&shared.0.context, &shared.1);
-                helm_cli::release_values(context, &release.name, &release.storage_namespace)
+                helm_view::user_values(context, &release.name, &release.storage_namespace)
                     .await
-                    .map(|text| normalize_user_values(&text))
                     .map_err(|e| format!("{e:#}"))
             }
         })
@@ -208,20 +129,9 @@ pub fn HelmDetails(
     });
 
     let notes_text = notes.read().clone().unwrap_or_default();
-    let notes_text = notes_text.trim();
-    // The tab says so already.
-    let notes_text = notes_text.strip_prefix("NOTES:").unwrap_or(notes_text);
-    let notes_text = notes_text.trim_start_matches(['\r', '\n']);
-    let mut tabs = vec![(HelmTab::Summary, "Summary")];
-    if helm_cli::available() {
-        tabs.push((HelmTab::Values, "Values"));
-        tabs.push((HelmTab::History, "History"));
-    }
-    if !notes_text.is_empty() {
-        tabs.push((HelmTab::Notes, "Notes"));
-    }
-    let shown = tabs.iter().map(|(this, _)| *this).find(|t| *t == tab());
-    let shown = shown.unwrap_or_default();
+    let notes_text = helm_view::notes_text(&notes_text);
+    let tabs = helm_view::release_tabs(helm_cli::available(), notes_text);
+    let shown = helm_view::shown_tab(&tabs, tab());
 
     rsx! {
         div { class: "drawer-backdrop", onclick: move |_| on_close.call(()) }
@@ -291,7 +201,8 @@ pub fn HelmDetails(
 #[component]
 fn Summary(release: Release) -> Element {
     let tone = helm::status_dot(&release.status);
-    let status = status_text(&release.status);
+    let chart = helm_view::chart_text(&release);
+    let status = helm_view::status_text(&release.status);
     let updated = helm::when(&release.updated);
     rsx! {
         div { class: "sum-state {tone}",
@@ -309,7 +220,7 @@ fn Summary(release: Release) -> Element {
                 div {
                     div { class: "sum-state-text", "Helm cannot change this release" }
                     div { class: "sum-state-reason",
-                        "Its records are in namespace {release.storage_namespace} and its resources in {release.namespace}, which Flux can set up but the Helm CLI does not support. Change the HelmRelease that it belongs to instead."
+                        "{helm_view::cannot_change_reason(&release)}"
                     }
                 }
             }
@@ -318,7 +229,7 @@ fn Summary(release: Release) -> Element {
             div { class: "drawer-section-title", "Release" }
             dl { class: "sum-fields",
                 dt { "Chart" }
-                dd { "{release.chart} {release.chart_version}" }
+                dd { "{chart}" }
                 dt { "App version" }
                 dd { "{release.app_version}" }
                 dt { "Revision" }
@@ -338,7 +249,7 @@ fn Resources(
     resources: Vec<ReleaseResource>,
     on_jump: EventHandler<Jump>,
 ) -> Element {
-    let (tone, badge) = health_badge(&resources);
+    let (tone, badge) = helm_view::health_badge(&resources);
     rsx! {
         div { class: "drawer-section",
             div { class: "helm-resources-head",
@@ -362,12 +273,12 @@ fn Resources(
                         tbody {
                             for resource in resources {
                                 {
+                                    let elsewhere = helm_view::is_elsewhere(&resource, &namespace);
+                                    let group = helm_view::resource_group(&resource).to_string();
                                     let ReleaseResource { api_version, kind, namespace: own, name, health: state } = resource;
-                                    let group = api_version.rsplit_once('/').map_or("", |(group, _)| group);
-                                    let jump = Jump::to_object(group, &kind, &own, &name, &conn.discovery)
+                                    let jump = Jump::to_object(&group, &kind, &own, &name, &conn.discovery)
                                         .filter(|_| state != ResourceHealth::Missing);
-                                    let (tone, text, _) = health(&state);
-                                    let elsewhere = !own.is_empty() && own != namespace;
+                                    let (tone, text, _) = helm_view::health(&state);
                                     rsx! {
                                         tr { key: "{api_version}/{kind}/{own}/{name}",
                                             td {
@@ -410,12 +321,12 @@ fn Values(text: String) -> Element {
     let mut show = use_signal(|| false);
     rsx! {
         if text.trim().is_empty() {
-            div { class: "drawer-tab-empty", "No values were set. The defaults of the chart apply." }
+            div { class: "drawer-tab-empty", "{helm_view::NO_VALUES}" }
         } else if show() {
             div { class: "drawer-section", YamlView { text: text.trim_end().to_string() } }
         } else {
             div { class: "drawer-tab-empty",
-                p { "The values are hidden because they can hold passwords." }
+                p { "{helm_view::VALUES_HIDDEN}" }
                 button { class: "btn", onclick: move |_| show.set(true), "Show values" }
             }
         }
@@ -424,7 +335,7 @@ fn Values(text: String) -> Element {
 
 #[component]
 fn History(entries: Vec<HistoryEntry>) -> Element {
-    let current = entries.iter().map(|entry| entry.revision).max();
+    let current = helm_view::current_revision(&entries);
     rsx! {
         if entries.is_empty() {
             div { class: "drawer-tab-empty", "This release has no history." }
@@ -441,7 +352,7 @@ fn History(entries: Vec<HistoryEntry>) -> Element {
                 }
                 dl { class: "sum-fields",
                     dt { "Status" }
-                    dd { "{status_text(&entry.status)}" }
+                    dd { "{helm_view::status_text(&entry.status)}" }
                     dt { "Chart" }
                     dd { "{entry.chart}" }
                     if !entry.description.is_empty() {
@@ -451,35 +362,5 @@ fn History(entries: Vec<HistoryEntry>) -> Element {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_status_reads_as_text() {
-        assert_eq!(status_text("deployed"), "Deployed");
-        assert_eq!(status_text("pending-upgrade"), "Pending upgrade");
-        assert_eq!(status_text(""), "Unknown");
-    }
-
-    #[test]
-    fn the_badge_names_the_worst() {
-        use ResourceHealth::*;
-        let badge = |all: &[ResourceHealth]| {
-            let all = all.iter().map(|health| ReleaseResource {
-                api_version: "v1".into(),
-                kind: "Service".into(),
-                namespace: "a".into(),
-                name: "b".into(),
-                health: *health,
-            });
-            health_badge(&all.collect::<Vec<_>>()).1
-        };
-        assert_eq!(badge(&[Healthy, Healthy]), "All healthy");
-        assert_eq!(badge(&[Healthy, Unknown]), "1 unknown");
-        assert_eq!(badge(&[Missing, Unknown, Failing]), "2 not healthy");
     }
 }

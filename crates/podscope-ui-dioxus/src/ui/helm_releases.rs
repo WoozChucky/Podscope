@@ -4,15 +4,16 @@
 //! rollback and uninstall dialogs plus row context menus.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use dioxus::prelude::*;
 
+use podscope_core::helm_view::{self, HelmTab, ReleaseCommand, ReleaseMenuEntry};
+use podscope_core::k8s::ClusterConn;
+
 use crate::helm::{self, Release};
 use crate::helm_cli;
-use crate::k8s::ClusterConn;
 use crate::ui::context_menu::{ctx_menu_event, use_menu_ctx, MenuItem};
-use crate::ui::helm_details::{HelmDetails, HelmTab, HelmTargets};
+use crate::ui::helm_details::{HelmDetails, HelmTargets};
 use crate::ui::helm_ops::{
     HelmInstallDialog, HelmRollbackDialog, HelmUninstallDialog, HelmUpgradeDialog,
 };
@@ -72,12 +73,7 @@ pub fn HelmReleasesPage(
                         // away (e.g. uninstalled with the helm CLI).
                         let sel = selected.read().clone();
                         if let Some(sel) = sel {
-                            match rs.iter().find(|r| {
-                                r.name == sel.name && r.storage_namespace == sel.storage_namespace
-                            }) {
-                                Some(fresh) => selected.set(Some(fresh.clone())),
-                                None => selected.set(None),
-                            }
+                            selected.set(helm_view::find_release(&rs, &sel));
                         }
                         releases.set(rs);
                         error.set(None);
@@ -92,7 +88,7 @@ pub fn HelmReleasesPage(
                 // stored history, so poll slowly instead of like the resource
                 // lists (10s) — unless a write operation asked for a refresh.
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                    _ = tokio::time::sleep(helm_view::RELEASES_REFRESH) => {}
                     _ = refresh_loop.notified() => {}
                 }
             }
@@ -103,18 +99,8 @@ pub fn HelmReleasesPage(
     let err = error.read().clone();
     let has_err = err.is_some();
     // Namespace scoping is client-side, like the resource lists.
-    let visible: Vec<Release> = releases
-        .read()
-        .iter()
-        .filter(|r| ns_filter.is_empty() || ns_filter.iter().any(|n| n == &r.namespace))
-        .cloned()
-        .collect();
-    // The install dialog pre-fills a single selected namespace.
-    let install_default_ns = if ns_filter.len() == 1 {
-        Some(ns_filter[0].clone())
-    } else {
-        None
-    };
+    let visible = helm_view::visible_releases(&releases.read(), &ns_filter);
+    let install_default_ns = helm_view::install_namespace(&ns_filter);
     let selected_value = selected.read().clone();
     let is_loaded = *loaded.read();
     let helm_available = helm_cli::available();
@@ -141,8 +127,8 @@ pub fn HelmReleasesPage(
                 } else {
                     span {
                         class: "toolbar-meta helm-cli-missing",
-                        title: "Install Helm 3+ or place helm.exe next to the app to enable install, upgrade, rollback and uninstall",
-                        "helm CLI not found — write operations disabled"
+                        title: helm_view::HELM_MISSING_HINT,
+                        "{helm_view::HELM_MISSING}"
                     }
                 }
                 span { class: "toolbar-meta dim", "Releases of Helm 3 and later" }
@@ -177,13 +163,13 @@ pub fn HelmReleasesPage(
                                 let key = format!("{}/{}", r.storage_namespace, r.name);
                                 let is_sel = selected_value
                                     .as_ref()
-                                    .map(|s| s.storage_namespace == r.storage_namespace && s.name == r.name)
+                                    .map(|s| helm_view::same_release(s, r))
                                     .unwrap_or(false);
                                 let dot = helm::status_dot(&r.status);
                                 let status = r.status.clone();
                                 let ns = r.namespace.clone();
                                 let name = r.name.clone();
-                                let chart = format!("{} {}", r.chart, r.chart_version);
+                                let chart = helm_view::chart_text(r);
                                 let app = r.app_version.clone();
                                 let updated = helm::when(&r.updated);
                                 let updated_at = r.updated.clone();
@@ -195,30 +181,26 @@ pub fn HelmReleasesPage(
                                 let oncontextmenu = {
                                     let r = r.clone();
                                     move |ev: MouseEvent| {
-                                        let on_details = {
-                                            let r = r.clone();
-                                            move |()| row_click.call(r.clone())
+                                        let item = |entry| match entry {
+                                            ReleaseMenuEntry::OpenDetails => {
+                                                let r = r.clone();
+                                                let on_details = move |()| row_click.call(r.clone());
+                                                MenuItem::action(helm_view::OPEN_DETAILS, Callback::new(on_details))
+                                            }
+                                            ReleaseMenuEntry::Separator => MenuItem::separator(),
+                                            ReleaseMenuEntry::Command(command) => {
+                                                let label = command.menu_label();
+                                                let open = |dialog| MenuItem::action(label, HelmTargets::open(dialog, &r));
+                                                match command {
+                                                    ReleaseCommand::Upgrade => open(upgrade_target),
+                                                    ReleaseCommand::RollBack => open(rollback_target),
+                                                    ReleaseCommand::Copy => MenuItem::submenu(label, targets.copy_items(&r)),
+                                                    ReleaseCommand::Uninstall => open(uninstall_target),
+                                                }
+                                            }
                                         };
-                                        let mut items =
-                                            vec![MenuItem::action("Open Details", Callback::new(on_details))];
-                                        // Write ops need the helm CLI.
-                                        if helm_cli::available() && r.can_change() {
-                                            items.extend([
-                                                MenuItem::separator(),
-                                                MenuItem::action("Upgrade…", HelmTargets::open(upgrade_target, &r)),
-                                                MenuItem::action("Rollback…", HelmTargets::open(rollback_target, &r)),
-                                            ]);
-                                        }
-                                        items.extend([
-                                            MenuItem::separator(),
-                                            MenuItem::submenu("Copy", targets.copy_items(&r)),
-                                        ]);
-                                        if helm_cli::available() && r.can_change() {
-                                            items.extend([
-                                                MenuItem::separator(),
-                                                MenuItem::action("Uninstall…", HelmTargets::open(uninstall_target, &r)),
-                                            ]);
-                                        }
+                                        let entries = helm_view::release_menu(helm_view::can_change(&r));
+                                        let items = entries.into_iter().map(item).collect();
                                         ctx_menu_event(ev, menu, items);
                                     }
                                 };
@@ -249,13 +231,7 @@ pub fn HelmReleasesPage(
                         div { class: "page-placeholder",
                             div { class: "placeholder-icon", "⎈" }
                             div {
-                                {if ns_filter.len() == 1 {
-                                    "No Helm releases in this namespace"
-                                } else if !ns_filter.is_empty() {
-                                    "No Helm releases in the selected namespaces"
-                                } else {
-                                    "No Helm releases found"
-                                }}
+                                "{helm_view::no_releases_text(&ns_filter)}"
                             }
                         }
                     }

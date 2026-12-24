@@ -11,79 +11,14 @@ use std::sync::Arc;
 
 use dioxus::prelude::*;
 
-use crate::helm::{self, Release};
-use crate::helm_cli::{self, ChartVersion, HistoryEntry, OpOptions, Repo};
-use crate::k8s::{ClusterConn, ContextInfo};
-use crate::rows;
+use podscope_core::helm_view::{self, ChartRequest};
+use podscope_core::k8s::{ClusterConn, ContextInfo};
+use podscope_core::rows;
+
+use crate::helm::Release;
+use crate::helm_cli::{self, ChartVersion, HistoryEntry, Repo};
 use crate::ui::notice::{outcome, run_to_end};
 use crate::ui::yaml::{YamlEditor, YamlView};
-
-/// The repository part of a `helm search repo` chart name (`repo/chart`).
-fn chart_repo(c: &ChartVersion) -> &str {
-    c.name.rsplit_once('/').map(|(r, _)| r).unwrap_or("")
-}
-
-/// The chart part of a `helm search repo` chart name (`repo/chart`).
-fn chart_name(c: &ChartVersion) -> &str {
-    c.name.rsplit_once('/').map(|(_, ch)| ch).unwrap_or(&c.name)
-}
-
-/// Clean `helm get values` output for the values editor:
-/// - `{}` / `null` / empty → an empty editor (no user-supplied values).
-/// - the `USER-SUPPLIED VALUES:` header helm prints above the payload is
-///   stripped, so a re-submit round-trips only the YAML itself (keeping the
-///   header would merge a junk null-valued key into the release).
-pub(crate) fn normalize_user_values(txt: &str) -> String {
-    let t = txt.trim();
-    if t.is_empty() || t == "{}" || t == "null" {
-        return String::new();
-    }
-    let mut lines = txt.lines();
-    if lines.next().map(|l| l.trim()) == Some("USER-SUPPLIED VALUES:") {
-        let body: String = lines.collect::<Vec<_>>().join("\n");
-        let bt = body.trim();
-        if bt.is_empty() || bt == "{}" || bt == "null" {
-            return String::new();
-        }
-        return format!("{body}\n");
-    }
-    txt.to_string()
-}
-
-/// The revision to suggest for a rollback: the one before the current one that
-/// was in use.
-fn previous_revision(history: &[HistoryEntry]) -> Option<i64> {
-    let current = history.iter().map(|e| e.revision).max()?;
-    history
-        .iter()
-        .filter(|e| e.revision < current)
-        .filter(|e| matches!(e.status.as_str(), "deployed" | "superseded"))
-        .map(|e| e.revision)
-        .max()
-}
-
-/// Repository, chart and version to offer for an upgrade. The version is left
-/// open when the one in use is not in any repository, and everything is when
-/// the chart is not: an upgrade must not be to something nobody chose.
-fn current_chart(charts: &[ChartVersion], chart: &str, version: &str) -> (String, String, String) {
-    let mut same_chart = charts.iter().filter(|c| chart_name(c) == chart);
-    if let Some(c) = same_chart.clone().find(|c| c.version == version) {
-        return (chart_repo(c).into(), chart.into(), version.into());
-    }
-    same_chart
-        .next()
-        .map(|c| (chart_repo(c).into(), chart.into(), String::new()))
-        .unwrap_or_default()
-}
-
-/// The first chart of a repository and its newest version.
-fn first_chart(charts: &[ChartVersion], repo: &str) -> (String, String) {
-    charts
-        .iter()
-        .find(|c| chart_repo(c) == repo)
-        .map(|c| (chart_name(c).into(), c.version.clone()))
-        .unwrap_or_default()
-}
 
 // ---------------------------------------------------------------------------
 // Repository management
@@ -138,12 +73,14 @@ pub fn HelmReposDialog(on_close: EventHandler<()>, on_changed: EventHandler<()>)
     });
 
     let on_add = Callback::new(move |()| {
-        let name = new_name.read().trim().to_string();
-        let url = new_url.read().trim().to_string();
-        if name.is_empty() || url.is_empty() {
-            error.set(Some("Repository name and URL are both required.".into()));
-            return;
-        }
+        let checked = helm_view::check_new_repo(&new_name.read(), &new_url.read());
+        let (name, url) = match checked {
+            Ok(repo) => repo,
+            Err(e) => {
+                error.set(Some(e));
+                return;
+            }
+        };
         busy.set(true);
         error.set(None);
         spawn(async move {
@@ -264,7 +201,7 @@ pub fn HelmReposDialog(on_close: EventHandler<()>, on_changed: EventHandler<()>)
 #[component]
 pub fn HelmInstallDialog(
     conn: ClusterConn,
-    default_namespace: Option<String>,
+    default_namespace: String,
     on_close: EventHandler<()>,
     on_done: EventHandler<()>,
 ) -> Element {
@@ -275,11 +212,7 @@ pub fn HelmInstallDialog(
     let mut sel_chart = use_signal(String::new);
     let mut sel_version = use_signal(String::new);
     let mut rel = use_signal(String::new);
-    let mut ns = use_signal(|| {
-        default_namespace
-            .clone()
-            .unwrap_or_else(|| "default".into())
-    });
+    let mut ns = use_signal(|| default_namespace.clone());
     let mut values = use_signal(String::new);
     let mut wait = use_signal(|| false);
     let mut rollback = use_signal(|| false);
@@ -309,7 +242,7 @@ pub fn HelmInstallDialog(
                 repos.set(rs);
             }
             if let Ok(cs) = helm_cli::search_charts("").await {
-                let (chart, version) = first_chart(&cs, &sel_repo.peek());
+                let (chart, version) = helm_view::first_chart(&cs, &sel_repo.peek());
                 sel_chart.set(chart);
                 sel_version.set(version);
                 charts.set(cs);
@@ -327,25 +260,14 @@ pub fn HelmInstallDialog(
                 repos.set(rs);
             }
             if let Ok(cs) = helm_cli::search_charts("").await {
-                let first = cs.first().map(|c| {
-                    let repo = chart_repo(c).to_string();
-                    let (chart, version) = first_chart(&cs, &repo);
-                    (repo, chart, version)
-                });
-                // Keep the selection valid across the reload (check before
-                // the list is moved into the signal).
-                let cur_repo = sel_repo.read().clone();
-                let cur_chart = sel_chart.read().clone();
-                let still_there = cs
-                    .iter()
-                    .any(|c| chart_repo(c) == cur_repo && chart_name(c) == cur_chart);
+                // Keep the selection valid across the reload.
+                let replaced =
+                    helm_view::replaced_selection(&cs, &sel_repo.read(), &sel_chart.read());
                 charts.set(cs);
-                if !still_there {
-                    if let Some((r, ch, v)) = first {
-                        sel_repo.set(r);
-                        sel_chart.set(ch);
-                        sel_version.set(v);
-                    }
+                if let Some((r, ch, v)) = replaced {
+                    sel_repo.set(r);
+                    sel_chart.set(ch);
+                    sel_version.set(v);
                 }
             }
         });
@@ -367,38 +289,17 @@ pub fn HelmInstallDialog(
     let preview_v = preview.read().clone();
     let repos_open = *show_repos.read();
 
-    let charts_in_repo: Vec<&ChartVersion> = charts_v
-        .iter()
-        .filter(|c| chart_repo(c) == sel_repo_v)
-        .collect();
     let repo_names: Vec<String> = repos_v.iter().map(|r| r.name.clone()).collect();
-    let chart_names: Vec<String> = {
-        let mut seen: Vec<String> = Vec::new();
-        for c in &charts_in_repo {
-            let n = chart_name(c).to_string();
-            if !seen.contains(&n) {
-                seen.push(n);
-            }
-        }
-        seen
-    };
-    let versions_of_chart: Vec<String> = charts_in_repo
-        .iter()
-        .filter(|c| chart_name(c) == sel_chart_v)
-        .map(|c| c.version.clone())
-        .collect();
+    let chart_names = helm_view::chart_names(&charts_v, &sel_repo_v);
+    let versions_of_chart = helm_view::chart_versions(&charts_v, &sel_repo_v, &sel_chart_v);
 
-    let title = if sel_repo_v.is_empty() || sel_chart_v.is_empty() {
-        "Helm Install".to_string()
-    } else {
-        format!("Helm Install: {}/{}", sel_repo_v, sel_chart_v)
-    };
+    let title = helm_view::install_title(&sel_repo_v, &sel_chart_v);
 
     // Repo picker: keep chart/version consistent when the repo changes.
     let on_repo_change = move |ev: FormEvent| {
         let r = ev.value();
         sel_repo.set(r.clone());
-        let (chart, version) = first_chart(&charts.read(), &r);
+        let (chart, version) = helm_view::first_chart(&charts.read(), &r);
         sel_chart.set(chart);
         sel_version.set(version);
     };
@@ -407,13 +308,7 @@ pub fn HelmInstallDialog(
     let on_chart_change = move |ev: FormEvent| {
         let ch = ev.value();
         sel_chart.set(ch.clone());
-        let repo = sel_repo();
-        let v = charts
-            .read()
-            .iter()
-            .find(|c| chart_name(c) == ch && chart_repo(c) == repo)
-            .map(|c| c.version.clone())
-            .unwrap_or_default();
+        let v = helm_view::newest_version(&charts.read(), &sel_repo(), &ch);
         sel_version.set(v);
     };
 
@@ -433,13 +328,7 @@ pub fn HelmInstallDialog(
         busy.set(true);
         error.set(None);
         spawn(async move {
-            let chart_ref = format!("{repo}/{chart}");
-            let ver = if version.is_empty() {
-                None
-            } else {
-                Some(version.as_str())
-            };
-            let res = helm_cli::chart_values(&chart_ref, ver).await;
+            let res = helm_view::chart_defaults(&repo, &chart, &version).await;
             busy.set(false);
             match res {
                 Ok(v) => values.set(v),
@@ -451,40 +340,31 @@ pub fn HelmInstallDialog(
     // Shared submit path for Install and Preview (dry run). A `Callback`
     // because both the Install and Preview buttons capture it.
     let submit = Callback::new(move |dry_run: bool| {
-        let repo = sel_repo.read().clone();
-        let chart = sel_chart.read().clone();
-        let version = sel_version.read().clone();
-        let release = rel.read().trim().to_string();
-        let namespace = ns.read().clone();
-        let vals = values.read().clone();
-        let wait = *wait.read();
-        let rb = *rollback.read();
-        if release.is_empty() {
-            error.set(Some("A release name is required.".into()));
-            return;
-        }
-        if repo.is_empty() || chart.is_empty() {
-            error.set(Some("Pick a chart to install.".into()));
-            return;
-        }
+        let request = ChartRequest {
+            release: rel.read().clone(),
+            namespace: ns.read().clone(),
+            repo: sel_repo.read().clone(),
+            chart: sel_chart.read().clone(),
+            version: sel_version.read().clone(),
+            values: values.read().clone(),
+            wait: *wait.read(),
+            rollback_on_failure: *rollback.read(),
+        };
+        let request = match request.check_install() {
+            Ok(request) => request,
+            Err(e) => {
+                error.set(Some(e));
+                return;
+            }
+        };
         busy.set(true);
         applying.set(!dry_run);
         error.set(None);
         preview.set(None);
         let context = context.clone();
         let cluster = context.name.clone();
-        let done = format!("Installed {release}");
-        let work = async move {
-            let chart_ref = format!("{repo}/{chart}");
-            let o = OpOptions {
-                namespace,
-                values: vals,
-                wait,
-                rollback_on_failure: rb,
-            };
-            let version = Some(version.as_str()).filter(|v| !v.is_empty());
-            helm_cli::install(&context, &release, &chart_ref, version, &o, dry_run).await
-        };
+        let done = helm_view::installed_text(&request.release);
+        let work = async move { request.install(&context, dry_run).await };
         run_to_end(
             &cluster,
             busy,
@@ -515,12 +395,8 @@ pub fn HelmInstallDialog(
         }
     };
 
-    let can_install = !busy_v && !rel_v.trim().is_empty() && !sel_chart_v.is_empty();
-    let preview_btn_label = if preview_v.is_some() {
-        "Hide preview"
-    } else {
-        "Preview"
-    };
+    let can_install = helm_view::can_install(busy_v, &rel_v, &sel_chart_v);
+    let preview_btn_label = helm_view::preview_label(preview_v.is_some());
 
     rsx! {
         div {
@@ -658,7 +534,7 @@ pub fn HelmInstallDialog(
                     onchange: on_wait,
                     disabled: busy_v,
                 }
-                span { class: "checkbox-label", "Wait for resources to be ready (up to 5 minutes)" }
+                span { class: "checkbox-label", "{helm_view::WAIT_LABEL}" }
             }
             div { class: "checkbox-row",
                 input {
@@ -667,7 +543,7 @@ pub fn HelmInstallDialog(
                     onchange: on_rollback,
                     disabled: busy_v,
                 }
-                span { class: "checkbox-label", "Roll back if the operation fails" }
+                span { class: "checkbox-label", "{helm_view::ROLL_BACK_LABEL}" }
             }
             if let Some(pv) = preview_v {
                 div { class: "settings-section",
@@ -768,7 +644,8 @@ pub fn HelmUpgradeDialog(
                     repos.set(rs);
                 }
                 if let Ok(cs) = helm_cli::search_charts("").await {
-                    let (repo, chart, version) = current_chart(&cs, &cur_chart, &cur_version);
+                    let (repo, chart, version) =
+                        helm_view::current_chart(&cs, &cur_chart, &cur_version);
                     sel_repo.set(repo);
                     sel_chart.set(chart);
                     sel_version.set(version);
@@ -788,14 +665,12 @@ pub fn HelmUpgradeDialog(
             let name = name.clone();
             let namespace = namespace.clone();
             async move {
-                match helm_cli::release_values(&context, &name, &namespace).await {
+                match helm_view::user_values(&context, &name, &namespace).await {
                     Ok(v) => {
-                        values.set(normalize_user_values(&v));
+                        values.set(v);
                         values_known.set(true);
                     }
-                    Err(e) => error.set(Some(format!(
-                        "The current values could not be read, and an upgrade would lose them: {e:#}"
-                    ))),
+                    Err(e) => error.set(Some(helm_view::values_unreadable(&e))),
                 }
             }
         });
@@ -824,26 +699,9 @@ pub fn HelmUpgradeDialog(
     let preview_v = preview.read().clone();
     let repos_open = *show_repos.read();
 
-    let charts_in_repo: Vec<&ChartVersion> = charts_v
-        .iter()
-        .filter(|c| chart_repo(c) == sel_repo_v)
-        .collect();
     let repo_names: Vec<String> = repos_v.iter().map(|r| r.name.clone()).collect();
-    let chart_names: Vec<String> = {
-        let mut seen: Vec<String> = Vec::new();
-        for c in &charts_in_repo {
-            let n = chart_name(c).to_string();
-            if !seen.contains(&n) {
-                seen.push(n);
-            }
-        }
-        seen
-    };
-    let versions_of_chart: Vec<String> = charts_in_repo
-        .iter()
-        .filter(|c| chart_name(c) == sel_chart_v)
-        .map(|c| c.version.clone())
-        .collect();
+    let chart_names = helm_view::chart_names(&charts_v, &sel_repo_v);
+    let versions_of_chart = helm_view::chart_versions(&charts_v, &sel_repo_v, &sel_chart_v);
 
     let chart_in_use = cur_chart.clone();
     let version_in_use = cur_version.clone();
@@ -851,13 +709,8 @@ pub fn HelmUpgradeDialog(
         let r = ev.value();
         sel_repo.set(r.clone());
         // Stay with the chart of the release if this repository has it.
-        let charts = charts.read();
-        let here: Vec<_> = charts
-            .iter()
-            .filter(|c| chart_repo(c) == r)
-            .cloned()
-            .collect();
-        let (_, chart, version) = current_chart(&here, &chart_in_use, &version_in_use);
+        let (chart, version) =
+            helm_view::current_chart_in(&charts.read(), &r, &chart_in_use, &version_in_use);
         sel_chart.set(chart);
         sel_version.set(version);
     };
@@ -865,13 +718,7 @@ pub fn HelmUpgradeDialog(
     let on_chart_change = move |ev: FormEvent| {
         let ch = ev.value();
         sel_chart.set(ch.clone());
-        let repo = sel_repo();
-        let v = charts
-            .read()
-            .iter()
-            .find(|c| chart_name(c) == ch && chart_repo(c) == repo)
-            .map(|c| c.version.clone())
-            .unwrap_or_default();
+        let v = helm_view::newest_version(&charts.read(), &sel_repo(), &ch);
         sel_version.set(v);
     };
 
@@ -889,13 +736,7 @@ pub fn HelmUpgradeDialog(
         busy.set(true);
         error.set(None);
         spawn(async move {
-            let chart_ref = format!("{repo}/{chart}");
-            let ver = if version.is_empty() {
-                None
-            } else {
-                Some(version.as_str())
-            };
-            let res = helm_cli::chart_values(&chart_ref, ver).await;
+            let res = helm_view::chart_defaults(&repo, &chart, &version).await;
             busy.set(false);
             match res {
                 Ok(v) => {
@@ -913,36 +754,31 @@ pub fn HelmUpgradeDialog(
     let name = release.name.clone();
     let namespace = release.namespace.clone();
     let submit = Callback::new(move |dry_run: bool| {
-        let name = name.clone();
-        let namespace = namespace.clone();
-        let repo = sel_repo.read().clone();
-        let chart = sel_chart.read().clone();
-        let version = sel_version.read().clone();
-        let vals = values.read().clone();
-        let wait = *wait.read();
-        let rb = *rollback.read();
-        if repo.is_empty() || chart.is_empty() || version.is_empty() {
-            error.set(Some("Pick a chart and a version to upgrade to.".into()));
-            return;
-        }
+        let request = ChartRequest {
+            release: name.clone(),
+            namespace: namespace.clone(),
+            repo: sel_repo.read().clone(),
+            chart: sel_chart.read().clone(),
+            version: sel_version.read().clone(),
+            values: values.read().clone(),
+            wait: *wait.read(),
+            rollback_on_failure: *rollback.read(),
+        };
+        let request = match request.check_upgrade() {
+            Ok(request) => request,
+            Err(e) => {
+                error.set(Some(e));
+                return;
+            }
+        };
         busy.set(true);
         applying.set(!dry_run);
         error.set(None);
         preview.set(None);
         let context = context.clone();
         let cluster = context.name.clone();
-        let done = format!("Upgraded {name}");
-        let work = async move {
-            let chart_ref = format!("{repo}/{chart}");
-            let o = OpOptions {
-                namespace,
-                values: vals,
-                wait,
-                rollback_on_failure: rb,
-            };
-            let version = Some(version.as_str()).filter(|v| !v.is_empty());
-            helm_cli::upgrade(&context, &name, &chart_ref, version, &o, dry_run).await
-        };
+        let done = helm_view::upgraded_text(&request.release);
+        let work = async move { request.upgrade(&context, dry_run).await };
         run_to_end(
             &cluster,
             busy,
@@ -973,13 +809,9 @@ pub fn HelmUpgradeDialog(
         }
     };
 
-    let can_upgrade =
-        !busy_v && values_known() && !sel_chart_v.is_empty() && !sel_version_v.is_empty();
-    let preview_btn_label = if preview_v.is_some() {
-        "Hide preview"
-    } else {
-        "Preview"
-    };
+    let can_upgrade = helm_view::can_upgrade(busy_v, values_known(), &sel_chart_v, &sel_version_v);
+    let can_preview = !busy_v && (preview_v.is_some() || can_upgrade);
+    let preview_btn_label = helm_view::preview_label(preview_v.is_some());
 
     rsx! {
         div {
@@ -1088,7 +920,7 @@ pub fn HelmUpgradeDialog(
                     onchange: on_wait,
                     disabled: busy_v,
                 }
-                span { class: "checkbox-label", "Wait for resources to be ready (up to 5 minutes)" }
+                span { class: "checkbox-label", "{helm_view::WAIT_LABEL}" }
             }
             div { class: "checkbox-row",
                 input {
@@ -1097,7 +929,7 @@ pub fn HelmUpgradeDialog(
                     onchange: on_rollback,
                     disabled: busy_v,
                 }
-                span { class: "checkbox-label", "Roll back if the operation fails" }
+                span { class: "checkbox-label", "{helm_view::ROLL_BACK_LABEL}" }
             }
             if let Some(pv) = preview_v {
                 div { class: "settings-section",
@@ -1118,7 +950,7 @@ pub fn HelmUpgradeDialog(
                 }
                 button {
                     class: "btn",
-                    disabled: busy_v || (preview_btn_label == "Preview" && !can_upgrade),
+                    disabled: !can_preview,
                     onclick: on_preview,
                     "{preview_btn_label}"
                 }
@@ -1176,7 +1008,7 @@ pub fn HelmRollbackDialog(
             async move {
                 match helm_cli::history(&context, &name, &namespace).await {
                     Ok(h) => {
-                        if let Some(r) = previous_revision(&h) {
+                        if let Some(r) = helm_view::previous_revision(&h) {
                             if sel_rev.peek().is_empty() {
                                 sel_rev.set(r.to_string());
                             }
@@ -1195,10 +1027,13 @@ pub fn HelmRollbackDialog(
     let cluster = context.name.clone();
     let on_rollback = Callback::new(move |()| {
         let context = context.clone();
-        let rev = sel_rev.read().parse::<i64>().ok();
-        let Some(rev) = rev else {
-            error.set(Some("Pick a revision to roll back to.".into()));
-            return;
+        let checked = helm_view::check_revision(&sel_rev.read());
+        let rev = match checked {
+            Ok(rev) => rev,
+            Err(e) => {
+                error.set(Some(e));
+                return;
+            }
         };
         let wait = *wait.read();
         let name = name.clone();
@@ -1206,7 +1041,7 @@ pub fn HelmRollbackDialog(
         busy.set(true);
         error.set(None);
         let cluster = context.name.clone();
-        let done = format!("Rolled {name} back to revision {rev}");
+        let done = helm_view::rolled_back_text(&name, rev);
         run_to_end(
             &cluster,
             busy,
@@ -1230,7 +1065,7 @@ pub fn HelmRollbackDialog(
     });
 
     let hist_v = history.read().clone();
-    let current_rev = hist_v.iter().flatten().map(|e| e.revision).max();
+    let current_rev = hist_v.as_deref().and_then(helm_view::current_revision);
     let busy_v = *busy.read();
     let err = error.read().clone();
     let wait_v = *wait.read();
@@ -1271,15 +1106,14 @@ pub fn HelmRollbackDialog(
                             onchange: on_rev_change,
                             disabled: busy_v,
                             if sel_rev_v.is_empty() {
-                                option { value: "", selected: true, "No earlier working revision. Choose one…" }
+                                option { value: "", selected: true, "{helm_view::NO_PREVIOUS_REVISION}" }
                             }
                             for e in h.iter().rev() {
                                 option {
                                     key: "{e.revision}",
                                     value: "{e.revision}",
                                     selected: e.revision.to_string() == sel_rev_v,
-                                    if Some(e.revision) == current_rev { "Current: " }
-                                    "#{e.revision} · {e.status} · {e.chart} · {helm::when(&e.updated)}"
+                                    "{helm_view::revision_label(e, current_rev)}"
                                 }
                             }
                         }
@@ -1291,7 +1125,7 @@ pub fn HelmRollbackDialog(
                             onchange: on_wait,
                             disabled: busy_v,
                         }
-                        span { class: "checkbox-label", "Wait for resources to be ready (up to 5 minutes)" }
+                        span { class: "checkbox-label", "{helm_view::WAIT_LABEL}" }
                     }
                 }
             }
@@ -1343,7 +1177,7 @@ pub fn HelmUninstallDialog(
         busy.set(true);
         error.set(None);
         let cluster = context.name.clone();
-        let done = format!("Uninstalled {name}");
+        let done = helm_view::uninstalled_text(&name);
         run_to_end(
             &cluster,
             busy,
@@ -1386,7 +1220,7 @@ pub fn HelmUninstallDialog(
                 "?"
             }
             p { class: "modal-text dialog-warning",
-                "Helm deletes the resources this release created, along with its history, so it cannot be rolled back afterwards."
+                "{helm_view::UNINSTALL_WARNING}"
             }
             if let Some(e) = err {
                 div { class: "dialog-error", "{e}" }
@@ -1406,73 +1240,5 @@ pub fn HelmUninstallDialog(
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn upgrade_offers_only_what_is_installed() {
-        let charts = helm_cli::parse_charts(
-            r#"[{"name":"a/other","version":"9.0.0"},
-                {"name":"a/web","version":"2.0.0"},
-                {"name":"b/web","version":"2.0.0"},
-                {"name":"b/web","version":"1.0.0"}]"#,
-        )
-        .unwrap();
-        let offer = |chart: &str, version: &str| {
-            let (repo, chart, version) = current_chart(&charts, chart, version);
-            format!("{repo}/{chart} {version}")
-        };
-        assert_eq!(offer("web", "1.0.0"), "b/web 1.0.0");
-        assert_eq!(offer("web", "0.1.0"), "a/web ");
-        assert_eq!(offer("missing", "1.0.0"), "/ ");
-    }
-
-    #[test]
-    fn a_rollback_goes_to_an_earlier_revision_that_worked() {
-        let entry = |revision: i64, status: &str| HistoryEntry {
-            revision,
-            updated: String::new(),
-            status: status.to_string(),
-            chart: String::new(),
-            app_version: String::new(),
-            description: String::new(),
-        };
-        let suggested = |statuses: &[&str]| {
-            let entries = statuses.iter().zip(1..).map(|(s, n)| entry(n, s));
-            previous_revision(&entries.collect::<Vec<_>>())
-        };
-        assert_eq!(
-            suggested(&["superseded", "superseded", "deployed"]),
-            Some(2)
-        );
-        assert_eq!(suggested(&["superseded", "failed", "deployed"]), Some(1));
-        assert_eq!(suggested(&["deployed", "failed"]), Some(1));
-        assert_eq!(suggested(&["failed", "deployed"]), None);
-        assert_eq!(suggested(&["deployed"]), None);
-        assert_eq!(suggested(&[]), None);
-    }
-
-    #[test]
-    fn user_values_strips_header() {
-        let raw = "USER-SUPPLIED VALUES:\nmessage: hello\n";
-        assert_eq!(normalize_user_values(raw), "message: hello\n");
-    }
-
-    #[test]
-    fn user_values_empty_forms() {
-        assert_eq!(normalize_user_values(""), "");
-        assert_eq!(normalize_user_values("{}"), "");
-        assert_eq!(normalize_user_values("null"), "");
-        assert_eq!(normalize_user_values("USER-SUPPLIED VALUES:\n{}\n"), "");
-    }
-
-    #[test]
-    fn user_values_passthrough_without_header() {
-        let raw = "replicaCount: 2\n";
-        assert_eq!(normalize_user_values(raw), raw);
     }
 }
