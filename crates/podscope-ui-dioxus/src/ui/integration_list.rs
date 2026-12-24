@@ -18,6 +18,7 @@ use crate::ui::object_menu::{
     panel_dialogs, row_menu, use_jumps, Jump, NamespacePicker, PanelHost,
 };
 use crate::ui::resource_list::{render_cell, use_main_window};
+use crate::ui::table_view::{row_class, use_table_view, widest, Piece};
 
 /// Placeholder shown when the cluster has none of the kinds of the page.
 pub fn not_installed(title: &str, source: Source) -> Element {
@@ -131,9 +132,12 @@ pub fn IntegrationListPage(
                         div { "{text}" }
                     }
                 } else {
-                    table { class: "res-table",
+                    table {
+                        class: "res-table res-table-placed",
+                        // Not all rows are there, so screen readers need their number.
+                        aria_rowcount: state.shown_rows().len() as i64 + 1,
                         thead {
-                            tr {
+                            tr { aria_rowindex: 1,
                                 th { "Namespace" }
                                 th { "Name" }
                                 for column in source.columns() {
@@ -141,11 +145,7 @@ pub fn IntegrationListPage(
                                 }
                             }
                         }
-                        tbody {
-                            for row in state.shown_rows() {
-                                {table_row(&state, table, row, menu, send)}
-                            }
-                        }
+                        TableRows { table, menu, send }
                     }
                     if let Some(text) = state.empty_text() {
                         div { class: "page-placeholder",
@@ -161,9 +161,45 @@ pub fn IntegrationListPage(
     }
 }
 
+/// The rows in view. Scrolling draws only these again and not the whole page.
+#[component]
+fn TableRows(
+    table: Part<IntegrationTable>,
+    menu: MenuState,
+    send: Callback<PanelMessage>,
+) -> Element {
+    let view = use_table_view();
+    // The columns are as wide as their texts, so the widest ones are always
+    // there, or the columns would move while scrolling.
+    let keep = use_memo(move || {
+        let state = table.read();
+        widest(state.shown_rows().iter().map(|row| {
+            let cells = row.cells.iter().map(|cell| cell.text.as_str());
+            let names = [row.namespace.as_str(), row.name.as_str()];
+            names.into_iter().chain(cells).collect()
+        }))
+    });
+    let state = table.read();
+    let shown = state.shown_rows();
+    let columns = state.source().columns().len() + 2;
+    let pieces = view.pieces(shown.len(), &keep.read()).into_iter();
+    let rows = pieces.flat_map(|piece| match piece {
+        Piece::Space(places) => vec![view.space(&places, columns)],
+        Piece::Rows(places) => {
+            let rows = places.filter_map(|place| Some((place, shown.get(place)?)));
+            rows.map(|(place, row)| table_row(&state, table, place, row, menu, send))
+                .collect()
+        }
+    });
+    rsx! {
+        tbody { id: view.id(), onmounted: move |_| view.watch(), {rows} }
+    }
+}
+
 fn table_row(
     state: &IntegrationTable,
     table: Part<IntegrationTable>,
+    place: usize,
     row: &RowView,
     menu: MenuState,
     send: Callback<PanelMessage>,
@@ -172,8 +208,10 @@ fn table_row(
     let clicked = object.clone();
     rsx! {
         tr {
-            key: "{IntegrationTable::key(row)}",
-            class: if state.is_selected(row) { "selected" } else { "" },
+            // By place: rows that change under a watch must not move the page.
+            key: "{place}",
+            class: row_class(place, state.is_selected(row)),
+            aria_rowindex: place as i64 + 2,
             onclick: move |_| send.call(PanelMessage::Open((*clicked).clone())),
             oncontextmenu: move |ev: MouseEvent| {
                 let items = {
