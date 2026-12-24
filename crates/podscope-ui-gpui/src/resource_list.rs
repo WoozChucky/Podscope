@@ -74,6 +74,11 @@ impl ResourceList {
         }
     }
 
+    #[cfg(test)]
+    pub fn table(&self) -> Table {
+        self.table.clone()
+    }
+
     pub fn send(&self, message: M, cx: &mut Context<Self>) {
         self.table.update(cx, |table, cx| table.send(message, cx));
     }

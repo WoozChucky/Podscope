@@ -49,3 +49,6 @@ webbrowser = "1.2"
 rfd = "0.18.0"
 regex = "1.13.2"
 cargo-packager-updater = { version = "0.2.3", default-features = false, features = ["rustls-tls"] }
+
+[dev-dependencies]
+podscope-core = { path = "../podscope-core", features = ["test-support"] }

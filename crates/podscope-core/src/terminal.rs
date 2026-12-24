@@ -15,7 +15,7 @@
 
 use std::collections::VecDeque;
 
-/// Default grid size, used until a real resize is wired in.
+/// Default grid size.
 pub const DEFAULT_COLS: usize = 120;
 pub const DEFAULT_ROWS: usize = 30;
 /// Lines kept in the main screen's scrollback buffer.
@@ -146,7 +146,11 @@ pub struct Screen {
     /// Set by the alternate-screen exit sequence; the UI drains it to restore
     /// the main screen's scroll position.
     pub take_return_to_main: bool,
+    /// The program wants to be told what is pasted and what is typed.
+    pub bracketed_paste: bool,
     scrollback: VecDeque<Vec<Cell>>,
+    /// Rows that ever went into the scrollback, also those it dropped since.
+    scrolled_off: usize,
     pending_cr: bool,
 }
 
@@ -174,7 +178,9 @@ impl Screen {
             cursor_visible: true,
             screen_switched: false,
             take_return_to_main: false,
+            bracketed_paste: false,
             scrollback: VecDeque::with_capacity(SCROLLBACK),
+            scrolled_off: 0,
             pending_cr: false,
         };
         s.rebuild_tab_stops();
@@ -203,9 +209,35 @@ impl Screen {
     }
 
     /// Rows of scrollback currently stored for the main screen, oldest
-    /// first. Each row has exactly `cols` cells.
+    /// first. Each row has as many cells as the screen had then.
     pub fn scrollback_rows(&self) -> &VecDeque<Vec<Cell>> {
         &self.scrollback
+    }
+
+    /// The number of the row at the top of the screen, counted from the first
+    /// one there was.
+    pub fn first_row(&self) -> usize {
+        self.scrolled_off
+    }
+
+    /// The row with this number, if it is still there.
+    pub fn row(&self, number: usize) -> Option<&[Cell]> {
+        match number.checked_sub(self.scrolled_off) {
+            Some(row) => self.visible_rows().get(row).copied(),
+            None => {
+                let back = self.scrolled_off - number;
+                let place = self.scrollback.len().checked_sub(back)?;
+                self.scrollback.get(place).map(Vec::as_slice)
+            }
+        }
+    }
+
+    fn push_scrollback(&mut self, row: Vec<Cell>) {
+        self.scrollback.push_back(row);
+        self.scrolled_off += 1;
+        if self.scrollback.len() > SCROLLBACK {
+            self.scrollback.pop_front();
+        }
     }
 
     /// Rows of the active buffer, top to bottom; each row has exactly `cols`
@@ -266,10 +298,7 @@ impl Screen {
         for _ in 0..n {
             let cols = self.cols;
             let line: Vec<Cell> = self.main.iter().take(cols).copied().collect();
-            self.scrollback.push_back(line);
-            if self.scrollback.len() > SCROLLBACK {
-                self.scrollback.pop_front();
-            }
+            self.push_scrollback(line);
             self.main.drain(..cols);
             // Regrow to the full grid (resize truncates when given a
             // smaller length, so pass rows*cols, not cols).
@@ -345,43 +374,55 @@ impl Screen {
         self.pending_cr = false;
     }
 
-    /// Apply a resize. Called when the terminal view is (re)measured.
-    /// Not wired yet: the modal uses a fixed grid size.
-    #[allow(dead_code)]
+    /// Apply a resize. Rows are cut off or filled up at the right, as in xterm;
+    /// a program that hears of its new size draws its rows again.
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let cols = cols.max(2);
         let rows = rows.max(2);
         if cols == self.cols && rows == self.rows {
             return;
         }
+        // The rows above the cursor make room, so that the cursor stays in view.
+        let (main_row, alt_row) = match (self.buffer, self.saved_cursor) {
+            (BufferKind::Main, _) => (self.cursor_row, 0),
+            (BufferKind::Alt, saved) => (saved.map_or(0, |saved| saved.row), self.cursor_row),
+        };
+        let main_above = (main_row + 1).saturating_sub(rows);
+        let alt_above = (alt_row + 1).saturating_sub(rows);
+        for row in 0..main_above {
+            let row = self.main[row * self.cols..(row + 1) * self.cols].to_vec();
+            self.push_scrollback(row);
+        }
+        self.main = resized(&self.main, self.cols, main_above, cols, rows);
+        self.alt = resized(&self.alt, self.cols, alt_above, cols, rows);
+        let above = |buffer| match buffer {
+            BufferKind::Main => main_above,
+            BufferKind::Alt => alt_above,
+        };
+        self.cursor_row = (self.cursor_row - above(self.buffer)).min(rows - 1);
+        self.cursor_col = self.cursor_col.min(cols - 1);
+        if let Some(saved) = self.saved_cursor.as_mut() {
+            saved.row = saved.row.saturating_sub(above(saved.buffer)).min(rows - 1);
+            saved.col = saved.col.min(cols - 1);
+        }
         self.cols = cols;
         self.rows = rows;
-        self.main.resize(cols * rows, Cell::default());
-        self.alt.resize(cols * rows, Cell::default());
         self.top = 0;
         self.bottom = rows;
         self.rebuild_tab_stops();
-        self.cursor_row = self.cursor_row.min(rows - 1);
-        self.cursor_col = self.cursor_col.min(cols - 1);
-        if let Some(sc) = self.saved_cursor.as_mut() {
-            sc.row = sc.row.min(rows - 1);
-            sc.col = sc.col.min(cols - 1);
-        }
-        // Normalize scrollback lines to the new width.
-        for row in self.scrollback.iter_mut() {
-            if row.len() != cols {
-                row.resize(cols, Cell::default());
-            }
-        }
         self.screen_switched = true;
     }
+}
 
-    /// Total rows currently rendered (scrollback + visible), for scroll math.
-    /// Not used by the virtual-scroll renderer; kept for the future resize work.
-    #[allow(dead_code)]
-    pub fn total_rows(&self) -> usize {
-        self.scrollback.len() + self.rows
+/// The rows of `cells` from `above` on, in a grid of another size.
+fn resized(cells: &[Cell], old_cols: usize, above: usize, cols: usize, rows: usize) -> Vec<Cell> {
+    let mut grid = Vec::with_capacity(cols * rows);
+    for row in cells.chunks(old_cols).skip(above).take(rows) {
+        grid.extend(row.iter().take(cols));
+        grid.resize(grid.len() + cols.saturating_sub(old_cols), Cell::default());
     }
+    grid.resize(cols * rows, Cell::default());
+    grid
 }
 
 impl Default for Screen {
@@ -614,6 +655,7 @@ impl vte::Perform for Screen {
                         7 => self.autowrap = set,        // DECAWM
                         6 => self.origin_mode = set,     // DECOM
                         47 | 1047 | 1049 => self.set_alt_buffer(set),
+                        2004 => self.bracketed_paste = set,
                         _ => {}
                     }
                 }
@@ -633,7 +675,12 @@ impl vte::Perform for Screen {
             b'M' => self.reverse_linefeed(), // RI
             b'7' => self.save_cursor(), // DECSC
             b'8' => self.restore_cursor(), // DECRC
-            b'c' => *self = Screen::new(self.cols, self.rows), // RIS
+            b'c' => {
+                // RIS. The numbers of the rows go on.
+                let scrolled_off = self.scrolled_off;
+                *self = Screen::new(self.cols, self.rows);
+                self.scrolled_off = scrolled_off;
+            }
             _ => {}
         }
     }
@@ -1061,6 +1108,44 @@ mod tests {
             screen_after(&format!("{text}\x1b[1;3r\x1b[1;1H\x1b[2M")),
             ["three", "", "", "four"]
         );
+    }
+
+    #[test]
+    fn a_new_size_keeps_the_rows_and_the_cursor_in_view() {
+        let mut screen = Screen::new(6, 4);
+        let mut parser = vte::Parser::new();
+        parser.advance(&mut screen, b"one\r\ntwo\r\nthree\r\nfo");
+        let text = |cells: &[Cell]| -> String {
+            let text: String = cells.iter().map(|cell| cell.ch).collect();
+            text.trim_end().into()
+        };
+        let rows = |screen: &Screen| -> Vec<String> {
+            screen.visible_rows().into_iter().map(text).collect()
+        };
+        screen.resize(4, 2);
+        assert_eq!(rows(&screen), ["thre", "fo"]);
+        assert_eq!((screen.cursor_row, screen.cursor_col), (1, 2));
+        assert_eq!((screen.scrollback_len(), screen.first_row()), (2, 2));
+        assert_eq!(text(screen.row(0).unwrap()), "one");
+        assert_eq!(text(screen.row(3).unwrap()), "fo");
+        assert!(screen.row(4).is_none());
+
+        screen.resize(8, 3);
+        parser.advance(&mut screen, b"ur\r\nand five");
+        assert_eq!(rows(&screen), ["thre", "four", "and five"]);
+    }
+
+    #[test]
+    fn a_new_size_keeps_the_main_screen_behind_a_full_screen_program() {
+        let mut screen = Screen::new(6, 4);
+        let mut parser = vte::Parser::new();
+        parser.advance(&mut screen, b"one\r\ntwo\x1b[?1049h\x1b[4;1Hvim");
+        screen.resize(8, 2);
+        assert_eq!((screen.cursor_row, screen.cursor_col), (1, 3));
+        parser.advance(&mut screen, b"\x1b[?1049l!");
+        let text: String = screen.row(1).unwrap().iter().map(|cell| cell.ch).collect();
+        assert_eq!(text, "two!    ");
+        assert_eq!(screen.scrollback_len(), 0);
     }
 
     #[test]

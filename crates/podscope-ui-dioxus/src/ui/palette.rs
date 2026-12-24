@@ -5,9 +5,7 @@ use std::collections::HashMap;
 
 use dioxus::prelude::*;
 use keyboard_types::Key;
-pub use podscope_core::palette::{
-    all_items, built_in_shortcut, item_key, page_key, Item, ItemKind,
-};
+pub use podscope_core::palette::{all_items, item_key, page_key, Item, ItemKind};
 use podscope_core::palette::{filter_items, shortcut_from_key};
 
 use crate::app::Page;

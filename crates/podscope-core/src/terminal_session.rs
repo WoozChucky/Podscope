@@ -5,20 +5,26 @@
 
 use std::time::Duration;
 
-use futures::SinkExt;
+use futures::channel::mpsc::UnboundedReceiver;
+use futures::{SinkExt, StreamExt};
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Status;
 use kube::api::{Api, AttachParams, AttachedProcess, TerminalSize};
 
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::{timeout_at, Instant};
+
+use crate::selection::{word_at, Place, Selection};
 use crate::terminal::{Cell, Color, Screen};
 
-/// Grid size announced to the container's TTY (also the render size).
+/// Grid size announced to the container's TTY (also the render size), until a
+/// front end says another one.
 pub const COLS: usize = 110;
 pub const ROWS: usize = 28;
 /// Minimum gap between UI re-renders triggered by terminal output.
 pub const RENDER_INTERVAL: Duration = Duration::from_millis(100);
 /// Lines scrolled per wheel notch.
-const SCROLL_STEP: usize = 3;
+pub const SCROLL_STEP: isize = 3;
 
 /// Emulator state shared between the reader tasks and the drawing.
 pub struct TermState {
@@ -27,8 +33,12 @@ pub struct TermState {
 }
 
 /// What to draw of a terminal at one moment.
+#[derive(Default)]
 pub struct TermView {
     pub rows: Vec<Vec<Cell>>,
+    /// The number of the first of these rows, counted from the first one there
+    /// was.
+    pub first_row: usize,
     /// Row and column of the cursor, `None` while it is hidden.
     pub cursor: Option<(usize, usize)>,
     /// Scrollback rows above the viewport (0 = following live).
@@ -53,14 +63,50 @@ impl TermState {
         self.parser.advance(&mut self.screen, bytes);
     }
 
-    /// The scroll position one wheel notch away from `offset`, towards the
-    /// newest output with `down`, else into the history.
-    pub fn scrolled(&self, offset: usize, down: bool) -> usize {
+    /// The scroll position `rows` away from `offset`: into the history, or
+    /// towards the newest output if it is negative.
+    pub fn scrolled(&self, offset: usize, rows: isize) -> usize {
         let sb = self.screen.scrollback_len();
-        if down {
-            offset.saturating_sub(SCROLL_STEP).min(sb)
-        } else {
-            (offset + SCROLL_STEP).min(sb)
+        offset.saturating_add_signed(rows).min(sb)
+    }
+
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        self.screen.resize(cols, rows);
+    }
+
+    /// What to send for pasted text. A program that asked for it is told where
+    /// the text starts and ends, so that it does not run its lines.
+    pub fn paste_bytes(&self, text: &str) -> Vec<u8> {
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        if !self.screen.bracketed_paste {
+            return text.into_bytes();
+        }
+        // The text must not be able to say that it ends.
+        let text = text.replace('\u{1b}', "");
+        format!("\u{1b}[200~{text}\u{1b}[201~").into_bytes()
+    }
+
+    /// The marked text, by row and column. Blanks at the ends of rows are left
+    /// out.
+    pub fn text(&self, marked: &Selection) -> String {
+        let (first, last) = marked.lines();
+        let rows = (first..=last).filter_map(|number| {
+            let cells = self.screen.row(number)?;
+            let columns = marked.columns(number, cells.len())?;
+            let text: String = cells[columns].iter().map(|cell| cell.ch).collect();
+            Some(text.trim_end().to_string())
+        });
+        rows.collect::<Vec<_>>().join("\n")
+    }
+
+    /// What a click marks: nothing yet, the word, or the whole row.
+    pub fn marked_by_click(&self, place: Place, clicks: usize) -> Selection {
+        let cells = self.screen.row(place.line).unwrap_or_default();
+        let chars = cells.iter().map(|cell| cell.ch).enumerate();
+        match clicks {
+            0 | 1 => Selection::at(place),
+            2 => Selection::on(place.line, word_at(chars, cells.len(), place.column)),
+            _ => Selection::on(place.line, 0..cells.len()),
         }
     }
 
@@ -77,7 +123,8 @@ impl TermState {
         }
         let screen = &self.screen;
         let sb = screen.scrollback_len();
-        let mut rows: Vec<Vec<Cell>> = Vec::with_capacity(ROWS);
+        let count = screen.rows;
+        let mut rows: Vec<Vec<Cell>> = Vec::with_capacity(count);
         if off == 0 {
             rows.extend(screen.visible_rows().iter().map(|r| r.to_vec()));
         } else {
@@ -86,15 +133,15 @@ impl TermState {
                     .scrollback_rows()
                     .iter()
                     .skip(sb - off)
-                    .take(ROWS)
+                    .take(count)
                     .cloned(),
             );
-            if rows.len() < ROWS {
+            if rows.len() < count {
                 rows.extend(
                     screen
                         .visible_rows()
                         .iter()
-                        .take(ROWS - rows.len())
+                        .take(count - rows.len())
                         .map(|r| r.to_vec()),
                 );
             }
@@ -102,6 +149,7 @@ impl TermState {
         let cursor_on = off == 0 && screen.cursor_visible && !ended;
         TermView {
             rows,
+            first_row: screen.first_row() - off,
             cursor: cursor_on.then_some((screen.cursor_row, screen.cursor_col)),
             offset: off,
             back_to_live,
@@ -151,22 +199,85 @@ pub async fn open_shell(
         ..Default::default()
     };
     let api = Api::<Pod>::namespaced(client, namespace);
-    let mut proc = api
-        .exec(pod, ["/bin/sh"], &ap)
+    api.exec(pod, ["/bin/sh"], &ap)
         .await
-        .map_err(|e| format!("{e:#}"))?;
+        .map_err(|e| format!("{e:#}"))
+}
 
-    // Tell the container's TTY the grid size so line wrapping matches
-    // what we render.
-    if let Some(mut size_tx) = proc.terminal_size() {
-        let _ = size_tx
-            .send(TerminalSize {
-                width: COLS as u16,
-                height: ROWS as u16,
-            })
-            .await;
+/// What a shell gets while it runs.
+#[derive(Debug, PartialEq)]
+pub enum ToShell {
+    Input(Vec<u8>),
+    /// The columns and rows of its grid, so that lines wrap where they end here.
+    Size(usize, usize),
+}
+
+/// Passes on what is typed, in the order it was typed.
+pub async fn write_to_shell(
+    mut queue: UnboundedReceiver<ToShell>,
+    mut input: Option<impl AsyncWrite + Unpin>,
+    mut size: Option<futures::channel::mpsc::Sender<TerminalSize>>,
+) {
+    while let Some(next) = queue.next().await {
+        match next {
+            ToShell::Input(bytes) => {
+                let Some(writer) = &mut input else {
+                    continue;
+                };
+                if writer.write_all(&bytes).await.is_err() {
+                    return;
+                }
+            }
+            ToShell::Size(cols, rows) => {
+                if let Some(sender) = &mut size {
+                    let size = TerminalSize {
+                        width: cols as u16,
+                        height: rows as u16,
+                    };
+                    let _ = sender.send(size).await;
+                }
+            }
+        }
     }
-    Ok(proc)
+}
+
+/// Passes on the output of a shell until it ends. `show` draws it, at most once
+/// in `pause`: the first of it and what comes after a quiet time at once, and
+/// the end of a burst too.
+pub async fn read_from_shell(
+    output: Option<impl AsyncRead + Unpin>,
+    pause: Duration,
+    mut feed: impl FnMut(&[u8]),
+    show: impl Fn(),
+) {
+    let Some(mut output) = output else {
+        return;
+    };
+    let mut buffer = vec![0u8; 8192];
+    // When to draw next, and whether there is something new to draw.
+    let mut next = Instant::now();
+    let mut is_waiting = false;
+    loop {
+        let read = output.read(&mut buffer);
+        let read = match is_waiting {
+            true => timeout_at(next, read).await,
+            false => Ok(read.await),
+        };
+        match read {
+            Ok(Ok(0) | Err(_)) => break,
+            Ok(Ok(count)) => {
+                feed(&buffer[..count]);
+                is_waiting = true;
+            }
+            Err(_) => {}
+        }
+        if is_waiting && Instant::now() >= next {
+            show();
+            next = Instant::now() + pause;
+            is_waiting = false;
+        }
+    }
+    show();
 }
 
 /// What to say when a session ends. Without a status the connection broke.
@@ -237,15 +348,16 @@ mod tests {
         assert_eq!(live.cursor, Some((ROWS - 1, 0)));
         assert_eq!(state.view(0, true).cursor, None);
 
-        let offset = state.scrolled(0, false);
-        assert_eq!(offset, SCROLL_STEP);
+        let offset = state.scrolled(0, SCROLL_STEP);
+        assert_eq!(offset, 3);
         let history = state.view(offset, false);
         assert_eq!(history.rows.len(), ROWS);
         assert_eq!(text(&history.rows[0]), "line 2");
-        assert_eq!((history.cursor, history.offset), (None, SCROLL_STEP));
+        assert_eq!((history.cursor, history.offset), (None, 3));
+        assert_eq!((live.first_row, history.first_row), (5, 2));
         // Neither direction leaves the scrollback.
-        assert_eq!(state.scrolled(offset, false), 5);
-        assert_eq!(state.scrolled(1, true), 0);
+        assert_eq!(state.scrolled(offset, SCROLL_STEP), 5);
+        assert_eq!(state.scrolled(1, -SCROLL_STEP), 0);
     }
 
     #[test]
@@ -259,6 +371,98 @@ mod tests {
         assert!(view.back_to_live);
         assert_eq!(view.offset, 0);
         assert!(!state.view(0, false).back_to_live);
+    }
+
+    #[test]
+    fn marked_text_is_found_in_the_history_too() {
+        let mut state = TermState::default();
+        for n in 0..ROWS + 4 {
+            state.feed(format!("line {n}\r\n").as_bytes());
+        }
+        let place = |line, column| Place { line, column };
+        let marked = Selection {
+            from: place(4, 5),
+            to: place(6, 4),
+        };
+        // The first of these rows is above the screen.
+        assert_eq!(state.view(0, false).first_row, 5);
+        assert_eq!(state.text(&marked), "4\nline 5\nline");
+        let click = |clicks| state.text(&state.marked_by_click(place(3, 1), clicks));
+        assert_eq!((click(1), click(2)), (String::new(), "line".to_string()));
+        assert_eq!(click(3), "line 3");
+    }
+
+    #[test]
+    fn a_program_can_ask_to_be_told_what_is_pasted() {
+        let mut state = TermState::default();
+        assert_eq!(state.paste_bytes("a\r\nb\nc"), b"a\rb\rc");
+        state.feed(b"\x1b[?2004h");
+        assert_eq!(
+            state.paste_bytes("a\n\x1b[201~b"),
+            b"\x1b[200~a\r[201~b\x1b[201~"
+        );
+        state.feed(b"\x1b[?2004l");
+        assert_eq!(state.paste_bytes("a"), b"a");
+    }
+
+    #[tokio::test]
+    async fn output_is_shown_at_once_and_a_burst_only_now_and_then() {
+        use std::cell::RefCell;
+        let (mut shell, output) = tokio::io::duplex(64);
+        let text = RefCell::new(String::new());
+        let shown = &RefCell::new(Vec::new());
+        let pause = Duration::from_millis(300);
+        let read = read_from_shell(
+            Some(output),
+            pause,
+            |bytes| {
+                text.borrow_mut()
+                    .push_str(std::str::from_utf8(bytes).unwrap())
+            },
+            || shown.borrow_mut().push(text.borrow().clone()),
+        );
+        let write = async {
+            let wait_for = |count| async move {
+                while shown.borrow().len() < count {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            shell.write_all(b"$").await.unwrap();
+            wait_for(1).await;
+            let start = Instant::now();
+            for part in ["a", "b", "c"] {
+                shell.write_all(part.as_bytes()).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            wait_for(2).await;
+            assert!(start.elapsed() > pause / 2);
+            assert_eq!(*shown.borrow(), ["$", "$abc"]);
+            shell.write_all(b"d").await.unwrap();
+            drop(shell);
+        };
+        tokio::join!(read, write);
+        assert_eq!(shown.borrow().last().unwrap(), "$abcd");
+    }
+
+    #[tokio::test]
+    async fn input_and_sizes_go_out_in_order() {
+        let (queue, waiting) = futures::channel::mpsc::unbounded();
+        let (size, mut sizes) = futures::channel::mpsc::channel(4);
+        let (mut shell, input) = tokio::io::duplex(64);
+        for next in [
+            ToShell::Size(80, 20),
+            ToShell::Input(b"ls".to_vec()),
+            ToShell::Input(b"\r".to_vec()),
+        ] {
+            queue.unbounded_send(next).unwrap();
+        }
+        drop(queue);
+        write_to_shell(waiting, Some(input), Some(size)).await;
+        let mut typed = String::new();
+        shell.read_to_string(&mut typed).await.unwrap();
+        assert_eq!(typed, "ls\r");
+        let size = sizes.next().await.unwrap();
+        assert_eq!((size.width, size.height), (80, 20));
     }
 
     #[test]

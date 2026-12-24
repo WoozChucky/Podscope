@@ -4,29 +4,25 @@
 //! & filtering with match highlighting, and a Download (Visible / All Logs)
 //! action.
 //!
-//! The component is self-contained: it fetches the pod's container list
-//! itself and streams either the picked container or all containers concurrently.
+//! It is drawn from [`podscope_core::log_view`]. Here the API timestamp prefix
+//! (when enabled) gets its own dimmed span, and search matches are highlighted,
+//! with an outline on the active one.
 //!
-//! Search, line layout and the log streams are in [`podscope_core::logs`].
-//! Here the API timestamp prefix (when enabled) gets its own dimmed span, and
-//! search matches are highlighted, with an outline on the active one.
-//!
-//! Rendering is virtualized: lines live in a ring buffer and
-//! only the rows intersecting the scroll viewport are mounted, so
-//! multi-thousand-line logs stay responsive.
+//! Rendering is virtualized: only the rows intersecting the scroll viewport are
+//! mounted, so multi-thousand-line logs stay responsive.
 
 use std::rc::Rc;
 
 use dioxus::html::events::{MountedEvent, ScrollBehavior, ScrollEvent};
 use dioxus::html::geometry::PixelsVector2D;
 use dioxus::prelude::*;
-use futures::StreamExt;
-use k8s_openapi::api::core::v1::Pod;
-use kube::api::Api;
-use podscope_core::logs::{self, SearchState};
+use podscope_core::log_view::{
+    LogMessage as M, LogRequest, LogView, ALL_CONTAINERS, CONTAINER_HINT,
+};
+use podscope_core::logs::match_scroll_top;
 
-use crate::ansi;
 use crate::k8s::ClusterConn;
+use crate::part::use_part;
 
 /// Rendered line height in px — must match `.logs-line` in main.css.
 const LINE_HEIGHT: f64 = 19.0;
@@ -34,15 +30,12 @@ const LINE_HEIGHT: f64 = 19.0;
 /// expose blank space.
 const OVERSCAN: usize = 12;
 
-// ---------------------------------------------------------------- actions
-
-/// Save `content` to a user-chosen `<pod>.log` file via the native save
-/// dialog. Cancelling the dialog is not an error.
-fn save_log(content: String, pod_name: &str) {
-    let fname = logs::log_file_name(pod_name);
+/// Save `content` to a user-chosen file via the native save dialog. Cancelling
+/// the dialog is not an error.
+fn save_log(name: String, content: String) {
     spawn(async move {
         if let Some(handle) = rfd::AsyncFileDialog::new()
-            .set_file_name(&fname)
+            .set_file_name(&name)
             .save_file()
             .await
         {
@@ -51,91 +44,13 @@ fn save_log(content: String, pod_name: &str) {
     });
 }
 
-/// Download → All Logs: refetch the pod's logs and save them.
-#[allow(clippy::too_many_arguments)]
-fn download_all_logs(
-    client: kube::Client,
-    ns: String,
-    pod: String,
-    containers: Vec<String>,
-    all_containers: bool,
-    timestamps: bool,
-    previous: bool,
-    mut busy: Signal<bool>,
-) {
-    busy.set(true);
+fn scroll_to(view: Rc<MountedData>, top: f64) {
     spawn(async move {
-        let text = logs::fetch_all_logs(
-            client,
-            &ns,
-            &pod,
-            &containers,
-            all_containers,
-            timestamps,
-            previous,
-        )
-        .await;
-        busy.set(false);
-        save_log(text, &pod);
+        let _ = view
+            .scroll(PixelsVector2D::new(0.0, top), ScrollBehavior::Instant)
+            .await;
     });
 }
-
-/// Jump to match `idx` (wrapping), un-check Follow so the stream doesn't
-/// yank the view back to the bottom, and scroll the match line towards the
-/// top of the viewport.
-fn goto_match(
-    search: Memo<SearchState>,
-    mut active: Signal<usize>,
-    mut follow: Signal<bool>,
-    mut scroll_top: Signal<f64>,
-    viewport_h: Signal<f64>,
-    view_data: Signal<Option<Rc<MountedData>>>,
-    idx: usize,
-) {
-    let n = search.read().matches.len();
-    if n == 0 {
-        return;
-    }
-    let idx = logs::wrap_match(idx, n);
-    active.set(idx);
-    follow.set(false);
-    let line_idx = search.read().matches[idx].line_idx;
-    let target = logs::match_scroll_top(line_idx, LINE_HEIGHT, *viewport_h.read());
-    scroll_top.set(target);
-    if let Some(data) = view_data.read().clone() {
-        spawn(async move {
-            let _ = data
-                .scroll(PixelsVector2D::new(0.0, target), ScrollBehavior::Instant)
-                .await;
-        });
-    }
-}
-
-/// Clear the log buffers and restart the stream with the current options.
-/// A plain fn (not a closure) so every handler can call it without fighting
-/// closure-capture mutability rules.
-fn restart_stream(
-    mut lf: UseFuture,
-    mut lines: Signal<Vec<String>>,
-    mut plain: Signal<Vec<String>>,
-    mut error: Signal<Option<String>>,
-) {
-    lines.set(Vec::new());
-    plain.set(Vec::new());
-    error.set(None);
-    lf.restart();
-}
-
-/// Append one line to both buffers (raw for rendering — the ANSI codes
-/// carry the colors — and stripped for searching), enforcing the line cap
-/// on each.
-fn push_line(mut lines: Signal<Vec<String>>, mut plain: Signal<Vec<String>>, line: String) {
-    let stripped = ansi::strip(&line);
-    logs::push_line(&mut lines.write(), line);
-    logs::push_line(&mut plain.write(), stripped);
-}
-
-// ---------------------------------------------------------------- component
 
 #[component]
 pub fn PodLogs(
@@ -146,218 +61,27 @@ pub fn PodLogs(
     /// without one — the pod's first container is used instead).
     initial_container: Option<String>,
 ) -> Element {
-    // Plain (non-signal) copies for the stream closure: kube's Client is
-    // cheap to clone, and the closure clones these again per invocation.
-    let client = conn.client.clone();
-
-    // The pod is fixed for the lifetime of the view (a dock tab is per-pod;
-    // the toolbar's dropdown picks which container to stream).
-    let mut containers = use_signal(Vec::<String>::new);
-    let mut container = use_signal(|| initial_container.clone());
-    let mut follow = use_signal(|| true);
-    let mut timestamps = use_signal(|| false);
-    let mut previous = use_signal(|| false);
-    // Raw lines (ANSI codes intact — the renderer turns them into colors)
-    // and a stripped mirror used for searching, so a query can never match
-    // inside a color code. Both buffers stay in lockstep.
-    let mut lines = use_signal(Vec::<String>::new);
-    let mut plain = use_signal(Vec::<String>::new);
-    let mut error = use_signal(|| None::<String>);
-    let mut streaming = use_signal(|| false);
+    // The line to scroll to, once it is drawn.
+    let mut show_line = use_signal(|| None::<usize>);
+    let logs = use_part(
+        || LogView::new(conn.client.clone(), &namespace, &pod, initial_container),
+        move |_, request| match request {
+            LogRequest::ShowLine(line) => show_line.set(Some(line)),
+            LogRequest::Save { name, text } => save_log(name, text),
+        },
+    );
 
     // Virtual-list scroll state: pixels scrolled from the top and the
     // viewport height in px (updated from onscroll / onmounted).
     let mut scroll_top = use_signal(|| 0.0f64);
     let mut viewport_h = use_signal(|| 600.0f64);
-
-    // ---- search / filter ----
-    let mut query = use_signal(String::new);
-    let mut case_sensitive = use_signal(|| false);
-    let mut regex_mode = use_signal(|| false);
-    let mut filter_mode = use_signal(|| false);
-    // Active match index into SearchState::matches, clamped at render.
-    let mut active = use_signal(|| 0usize);
-    // A memo, not a signal set by an effect: line numbers and offsets are only
-    // valid for the exact lines they were computed from, and an effect runs
-    // after the render that already shows other lines.
-    let search = use_memo(move || {
-        logs::compute_search_state(
-            &query.read(),
-            case_sensitive(),
-            regex_mode(),
-            filter_mode(),
-            &plain.read(),
-        )
-    });
-
     // Mounted handle of the log container, for programmatic scrolling
-    // (match navigation, follow auto-scroll). Declared before the search
-    // effect because jumping to the first match needs it.
+    // (match navigation, follow auto-scroll).
     let mut view_data = use_signal(|| None::<Rc<MountedData>>);
-
-    // Non-reactive memory of the last query/toggle key, so the effect can
-    // tell "the user typed something" (reset the active match and scroll
-    // to the first one) apart from "the stream appended a line" (keep the
-    // active match where it is). A plain Rc<RefCell> — reading or writing
-    // it never schedules the effect, so it can't feed itself.
-    let last_key = Rc::new(std::cell::RefCell::new((
-        String::new(),
-        false, // case_sensitive
-        false, // regex_mode
-        false, // filter_mode
-    )));
-
-    // Move to the first match when the search changes, but not when the
-    // stream appends a line.
-    use_effect(move || {
-        let q = query();
-        let key = (q.clone(), case_sensitive(), regex_mode(), filter_mode());
-        let changed = *last_key.borrow() != key;
-        if changed {
-            *last_key.borrow_mut() = key;
-            let first = search.read().matches.first().map(|m| m.line_idx);
-            // A new query (or toggle) restarts match navigation at the
-            // first match and scrolls it into view, so the active
-            // highlight is never left off-screen by a stale index.
-            active.set(0);
-            if !q.is_empty() {
-                follow.set(false);
-                if let Some(line_idx) = first {
-                    let target = logs::match_scroll_top(line_idx, LINE_HEIGHT, *viewport_h.peek());
-                    scroll_top.set(target);
-                    if let Some(data) = view_data.peek().clone() {
-                        spawn(async move {
-                            let _ = data
-                                .scroll(PixelsVector2D::new(0.0, target), ScrollBehavior::Instant)
-                                .await;
-                        });
-                    }
-                }
-            }
-        }
-    });
-
-    // Clones for the download handlers below: the stream future consumes
-    // the originals, and each handler closure must be `Fn` (clone per call).
-    let pod_vis = pod.clone();
-    let client_dl = client.clone();
-    let ns_dl = namespace.clone();
-    let pod_dl = pod.clone();
-
-    // One stream task; option changes call `restart_stream` explicitly
-    // (Dioxus 0.7 `use_future` does not re-run when signals change). The
-    // outer closure clones its non-Copy captures on every invocation so it
-    // stays `Fn`, which `use_future` requires (it calls it on each restart).
-    let log_future = use_future(move || {
-        let client = client.clone();
-        let namespace = namespace.clone();
-        let pod = pod.clone();
-        let initial_container = initial_container.clone();
-        async move {
-            // Resolve which container to stream before opening it: fetch the
-            // pod's container list once (restarts re-use the known list),
-            // then stream the requested container or the pod's first one.
-            if containers.read().is_empty() {
-                match logs::fetch_log_containers(&client, &namespace, &pod).await {
-                    Ok(cs) => {
-                        let pick = logs::pick_container(initial_container.as_ref(), &cs);
-                        containers.set(cs);
-                        container.set(pick);
-                    }
-                    Err(e) => {
-                        streaming.set(false);
-                        error.set(Some(e));
-                        return;
-                    }
-                }
-            }
-            let selected = container.read().clone();
-            let all_containers = selected.is_none();
-            let selected_containers = logs::selected_containers(selected, &containers.read());
-            if selected_containers.is_empty() {
-                streaming.set(false);
-                error.set(Some(logs::NO_CONTAINERS.to_string()));
-                return;
-            }
-            let timestamps_on = *timestamps.read();
-            let lp = logs::stream_params(*follow.read(), timestamps_on, *previous.read());
-            streaming.set(true);
-            let api = Api::<Pod>::namespaced(client, &namespace);
-            let mut streams = logs::open_log_streams(api, &pod, &selected_containers, &lp);
-            let mut errors = Vec::new();
-            while let Some((source, result)) = streams.next().await {
-                match result {
-                    Ok(line) => {
-                        let line = logs::shown_line(&source, line, all_containers, timestamps_on);
-                        push_line(lines, plain, line);
-                    }
-                    Err(e) => {
-                        error.set(Some(logs::add_stream_error(&mut errors, &source, &e)));
-                    }
-                }
-            }
-            streaming.set(false);
-        }
-    });
-
-    // All handlers capture only Copy handles (signals + the future handle)
-    // and are `FnMut`, which the event system accepts.
-    let on_container = move |ev: FormEvent| {
-        let value = ev.value();
-        container.set(if value.is_empty() { None } else { Some(value) });
-        restart_stream(log_future, lines, plain, error);
-    };
-    let on_follow = move |ev: FormEvent| {
-        follow.set(ev.checked());
-        restart_stream(log_future, lines, plain, error);
-    };
-    let on_timestamps = move |ev: FormEvent| {
-        timestamps.set(ev.checked());
-        restart_stream(log_future, lines, plain, error);
-    };
-    let on_previous = move |ev: FormEvent| {
-        previous.set(ev.checked());
-        restart_stream(log_future, lines, plain, error);
-    };
-    let on_clear = move |_: MouseEvent| {
-        // Keep the stream running; just drop what is displayed.
-        lines.set(Vec::new());
-        plain.set(Vec::new());
-        error.set(None);
-    };
-    let on_retry = move |_: MouseEvent| {
-        restart_stream(log_future, lines, plain, error);
-    };
-
-    // ---- download ----
     let mut dl_menu = use_signal(|| false);
-    let dl_busy = use_signal(|| false);
 
-    let on_download_visible = move |_: MouseEvent| {
-        // The plain-text buffer (no escape codes) — what the viewer shows.
-        let content = search.read().visible_text(&plain.read());
-        dl_menu.set(false);
-        save_log(content, &pod_vis);
-    };
-    let on_download_all = move |_: MouseEvent| {
-        dl_menu.set(false);
-        let selected = container.read().clone();
-        let all_containers = selected.is_none();
-        let selected_containers = logs::selected_containers(selected, &containers.read());
-        download_all_logs(
-            client_dl.clone(),
-            ns_dl.clone(),
-            pod_dl.clone(),
-            selected_containers,
-            all_containers,
-            *timestamps.read(),
-            *previous.read(),
-            dl_busy,
-        );
-    };
-
-    // Store the log container's mounted handle so effects and match
-    // navigation can scroll it, and capture the initial viewport height.
+    // Store the log container's mounted handle so effects can scroll it, and
+    // capture the initial viewport height.
     let on_view_mount = move |ev: MountedEvent| {
         let data = ev.data();
         view_data.set(Some(data.clone()));
@@ -372,30 +96,6 @@ pub fn PodLogs(
             }
         });
     };
-    // Keep the view pinned to the newest line while following. The effect
-    // tracks `lines`, so it re-runs whenever a line lands, and scrolls the
-    // log container itself to the bottom via its mounted-element handle.
-    use_effect(move || {
-        // Read the count so the effect re-runs on every appended line.
-        let _line_count = lines.read().len();
-        if !*follow.read() {
-            return;
-        }
-        let Some(data) = view_data.read().clone() else {
-            return;
-        };
-        spawn(async move {
-            if let Ok(size) = data.get_scroll_size().await {
-                let _ = data
-                    .scroll(
-                        PixelsVector2D::new(0.0, size.height),
-                        ScrollBehavior::Instant,
-                    )
-                    .await;
-            }
-        });
-    });
-
     let on_scroll = move |ev: ScrollEvent| {
         let d = ev.data();
         scroll_top.set(d.scroll_top());
@@ -405,100 +105,91 @@ pub fn PodLogs(
         }
     };
 
-    // ---- render-time geometry ----
-    let searching = !query().is_empty();
-    let st = search.read();
-    let matches = st.matches.clone();
-    let n_matches = matches.len();
-    let active_idx = st.active_index(active());
-    let match_count = st.matches.len();
-    let count_text = st.count_text(active_idx);
-    // The active match's offsets — layout_line marks its pieces.
-    let active_match = if n_matches == 0 {
-        None
-    } else {
-        Some((matches[active_idx].start, matches[active_idx].end))
-    };
-    let active_line = if n_matches == 0 {
-        None
-    } else {
-        Some(matches[active_idx].line_idx)
-    };
+    // Scroll the match towards the top of the viewport.
+    use_effect(move || {
+        if let Some(line) = show_line() {
+            let target = match_scroll_top(line, LINE_HEIGHT, *viewport_h.peek());
+            scroll_top.set(target);
+            if let Some(view) = view_data.peek().clone() {
+                scroll_to(view, target);
+            }
+        }
+    });
+    // Keep the view pinned to the newest line while following. This runs again
+    // whenever the lines change.
+    let followed = use_memo(move || {
+        let logs = logs.read();
+        logs.follow.then(|| logs.version())
+    });
+    use_effect(move || {
+        if followed().is_none() {
+            return;
+        }
+        let Some(view) = view_data.read().clone() else {
+            return;
+        };
+        spawn(async move {
+            if let Ok(size) = view.get_scroll_size().await {
+                scroll_to(view, size.height);
+            }
+        });
+    });
 
-    let lines_ref = lines.read();
-    // The view: buffer indices to render (identity in search mode, the
-    // filtered subset in filter mode). Match line_idx values index this.
-    let view = st.view(lines_ref.len());
-    let total = view.len();
-    let view_h = *viewport_h.read();
+    let model = logs.read();
+    let total = model.len();
     let first = ((*scroll_top.read() / LINE_HEIGHT) as usize).saturating_sub(OVERSCAN);
-    let rows = (view_h / LINE_HEIGHT).ceil() as usize + OVERSCAN * 2;
+    let rows = (*viewport_h.read() / LINE_HEIGHT).ceil() as usize + OVERSCAN * 2;
     let last = (first + rows).min(total);
     let pad_top = (first as f64) * LINE_HEIGHT;
     let pad_bottom = (total.saturating_sub(last) as f64) * LINE_HEIGHT;
-
-    // The window of lines to mount, with their matches attached. The text
-    // is the RAW line (ANSI codes intact — layout_line turns them into
-    // colors); the plain buffer only feeds search.
-    let per_line = st.matches_by_line(first..last);
-    let window: Vec<(usize, String)> = (first..last)
-        .map(|li| (li, lines_ref[view[li]].clone()))
-        .collect();
-    drop(lines_ref);
-    drop(st);
-
-    let container_value = container.read().clone().unwrap_or_default();
-    let follow_value = *follow.read();
-    let timestamps_value = *timestamps.read();
-    let previous_value = *previous.read();
-    let streaming_value = *streaming.read();
-    let error_text = error.read().clone();
-    let busy = *dl_busy.read();
-    let menu_open = *dl_menu.read();
-    let cs_value = *case_sensitive.read();
-    let rx_value = *regex_mode.read();
-    let flt_value = *filter_mode.read();
-    // Container dropdown (picks the container to stream):
-    // the pod's containers, fetched with the first stream. Until the fetch
-    // lands the dropdown is hidden — there is nothing to pick yet.
-    let container_list = containers.read().clone();
+    let container = model.container.as_deref().unwrap_or_default();
+    let toggle_class = |on: bool| {
+        if on {
+            "logs-search-toggle on"
+        } else {
+            "logs-search-toggle"
+        }
+    };
 
     rsx! {
         div { class: "logs-panel",
             div { class: "logs-toolbar",
-                if !container_list.is_empty() {
+                if !model.containers.is_empty() {
                     select {
                         class: "container-select",
-                        title: "Container (all-container logs are combined in arrival order)",
+                        title: CONTAINER_HINT,
                         aria_label: "Container",
-                        onchange: on_container,
-                        option { value: "", selected: container_value.is_empty(), "All containers" }
-                        for c in container_list {
-                            option { value: "{c}", selected: c == container_value, "{c}" }
+                        onchange: move |ev: FormEvent| {
+                            let name = ev.value();
+                            logs.send(M::PickContainer((!name.is_empty()).then_some(name)));
+                        },
+                        option { value: "", selected: container.is_empty(), {ALL_CONTAINERS} }
+                        for c in model.containers.iter() {
+                            option { value: "{c}", selected: *c == container, "{c}" }
                         }
                     }
                 }
                 label { class: "logs-toggle",
                     input {
                         r#type: "checkbox",
-                        checked: follow_value,
-                        oninput: on_follow,
+                        checked: model.follow,
+                        oninput: move |ev: FormEvent| logs.send(M::Follow(ev.checked())),
                     }
                     "Follow"
                 }
                 label { class: "logs-toggle",
                     input {
                         r#type: "checkbox",
-                        checked: timestamps_value,
-                        oninput: on_timestamps,
+                        checked: model.timestamps,
+                        oninput: move |ev: FormEvent| logs.send(M::Timestamps(ev.checked())),
                     }
                     "Timestamps"
                 }
                 label { class: "logs-toggle",
                     input {
                         r#type: "checkbox",
-                        checked: previous_value,
-                        oninput: on_previous,
+                        checked: model.previous,
+                        oninput: move |ev: FormEvent| logs.send(M::Previous(ev.checked())),
                     }
                     "Previous"
                 }
@@ -511,90 +202,96 @@ pub fn PodLogs(
                         r#type: "text",
                         placeholder: "Search in logs",
                         spellcheck: false,
-                        value: "{query}",
-                        oninput: move |ev: FormEvent| query.set(ev.value()),
+                        value: "{model.query}",
+                        oninput: move |ev: FormEvent| logs.send(M::Search(ev.value())),
                         onkeydown: move |ev: KeyboardEvent| {
                             if ev.key() == Key::Enter {
                                 ev.prevent_default();
-                                if ev.modifiers().shift() {
-                                    goto_match(search, active, follow, scroll_top, viewport_h, view_data, logs::previous_match(active_idx, match_count));
+                                logs.send(if ev.modifiers().shift() {
+                                    M::PreviousMatch
                                 } else {
-                                    goto_match(search, active, follow, scroll_top, viewport_h, view_data, active_idx + 1);
-                                }
+                                    M::NextMatch
+                                });
                             } else if ev.key() == Key::Escape {
                                 ev.prevent_default();
-                                query.set(String::new());
+                                logs.send(M::Search(String::new()));
                             }
                         },
                     }
-                    if searching {
-                        span { class: "logs-search-count", "{count_text}" }
+                    if model.is_searching() {
+                        span { class: "logs-search-count", {model.match_text()} }
                         button {
                             class: "logs-search-nav",
                             title: "Previous match (Shift+Enter)",
-                            disabled: n_matches == 0,
-                            onclick: move |_| goto_match(search, active, follow, scroll_top, viewport_h, view_data, logs::previous_match(active_idx, match_count)),
+                            disabled: !model.has_matches(),
+                            onclick: move |_| logs.send(M::PreviousMatch),
                             "‹"
                         }
                         button {
                             class: "logs-search-nav",
                             title: "Next match (Enter)",
-                            disabled: n_matches == 0,
-                            onclick: move |_| goto_match(search, active, follow, scroll_top, viewport_h, view_data, active_idx + 1),
+                            disabled: !model.has_matches(),
+                            onclick: move |_| logs.send(M::NextMatch),
                             "›"
                         }
                     }
                     button {
-                        class: if cs_value { "logs-search-toggle on" } else { "logs-search-toggle" },
+                        class: toggle_class(model.case_sensitive),
                         title: "Match case",
-                        onclick: move |_| case_sensitive.set(!case_sensitive()),
+                        onclick: move |_| logs.send(M::ToggleCase),
                         "Aa"
                     }
                     button {
-                        class: if rx_value { "logs-search-toggle on" } else { "logs-search-toggle" },
+                        class: toggle_class(model.is_regex),
                         title: "Regular expression",
-                        onclick: move |_| regex_mode.set(!regex_mode()),
+                        onclick: move |_| logs.send(M::ToggleRegex),
                         ".*"
                     }
                     button {
-                        class: if flt_value { "logs-search-toggle on" } else { "logs-search-toggle" },
-                        title: if flt_value { "Filtering: showing only matching lines" } else { "Filter to matching lines" },
-                        onclick: move |_| filter_mode.set(!filter_mode()),
+                        class: toggle_class(model.is_filter),
+                        title: model.filter_hint(),
+                        onclick: move |_| logs.send(M::ToggleFilter),
                         "Filter"
                     }
                 }
 
-                if streaming_value {
+                if model.is_streaming {
                     span { class: "logs-status",
                         span { class: "status-dot ok" }
                         "streaming"
                     }
                 }
-                span { class: "logs-count dim", "{total} lines" }
+                span { class: "logs-count dim", {model.count_text()} }
 
                 // ---- download menu ----
                 div { class: "logs-download",
                     button {
                         class: "btn",
-                        title: if busy { "Downloading logs…" } else { "Download logs" },
-                        disabled: total == 0 || busy,
+                        title: model.download_hint(),
+                        disabled: !model.can_download(),
                         onclick: move |ev: MouseEvent| {
                             ev.stop_propagation();
                             dl_menu.set(!dl_menu());
                         },
-                        if busy { "Downloading…" } else { "Download ▾" }
+                        if model.is_downloading { "Downloading…" } else { "Download ▾" }
                     }
-                    if menu_open {
+                    if dl_menu() {
                         div { class: "ctx-backdrop", onclick: move |_| dl_menu.set(false) }
                         div { class: "ask-menu logs-download-menu",
                             button {
                                 class: "ask-menu-item",
-                                onclick: on_download_visible,
+                                onclick: move |_| {
+                                    dl_menu.set(false);
+                                    logs.send(M::DownloadShown);
+                                },
                                 "Visible Logs"
                             }
                             button {
                                 class: "ask-menu-item",
-                                onclick: on_download_all,
+                                onclick: move |_| {
+                                    dl_menu.set(false);
+                                    logs.send(M::DownloadAll);
+                                },
                                 "All Logs"
                             }
                         }
@@ -603,16 +300,16 @@ pub fn PodLogs(
                 button {
                     class: "btn",
                     title: "Clear logs",
-                    onclick: on_clear,
+                    onclick: move |_| logs.send(M::Clear),
                     "Clear"
                 }
             }
-            if let Some(err) = error_text {
+            if let Some(err) = &model.error {
                 div { class: "logs-error",
                     span { "{err}" }
                     button {
                         class: "btn",
-                        onclick: on_retry,
+                        onclick: move |_| logs.send(M::Retry),
                         "Retry"
                     }
                 }
@@ -622,30 +319,23 @@ pub fn PodLogs(
                 onscroll: on_scroll,
                 onmounted: on_view_mount,
                 div { class: "logs-spacer", style: "height: {pad_top}px;" }
-                for (li, text) in window {
-                    {
-                        let ms = per_line.get(&li).cloned().unwrap_or_default();
-                        let active = if active_line == Some(li) { active_match } else { None };
-                        let pieces = logs::layout_line(&text, timestamps_value, &ms, active);
-                        rsx! {
-                            div {
-                                key: "ln{li}",
-                                class: "logs-line",
-                                for p in pieces {
-                                    span {
-                                        class: if p.ts {
-                                            "logs-ts"
-                                        } else if p.active {
-                                            "logs-hl active"
-                                        } else if p.hl {
-                                            "logs-hl"
-                                        } else {
-                                            ""
-                                        },
-                                        style: p.style.as_ref().map(|st| st.css(!p.hl)).unwrap_or_default(),
-                                        "{p.text}"
-                                    }
-                                }
+                for li in first..last {
+                    div {
+                        key: "ln{li}",
+                        class: "logs-line",
+                        for p in model.pieces(li) {
+                            span {
+                                class: if p.ts {
+                                    "logs-ts"
+                                } else if p.active {
+                                    "logs-hl active"
+                                } else if p.hl {
+                                    "logs-hl"
+                                } else {
+                                    ""
+                                },
+                                style: p.style.as_ref().map(|st| st.css(!p.hl)).unwrap_or_default(),
+                                "{p.text}"
                             }
                         }
                     }
@@ -653,29 +343,5 @@ pub fn PodLogs(
                 div { class: "logs-spacer", style: "height: {pad_bottom}px;" }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // The viewer indexes the lines with the filter's result, so both have to
-    // be from the same moment.
-    #[test]
-    fn filter_result_follows_the_lines_at_once() {
-        let mut dom = VirtualDom::new(|| {
-            let mut plain = use_signal(|| ["one", "two", "one"].map(String::from).to_vec());
-            let search = use_memo(move || {
-                logs::compute_search_state("one", false, false, true, &plain.read())
-            });
-            use_hook(|| {
-                assert_eq!(search.read().filtered, Some(vec![0, 2]));
-                plain.set(Vec::new());
-                assert_eq!(search.read().filtered, Some(vec![]));
-            });
-            rsx! {}
-        });
-        dom.rebuild_in_place();
     }
 }

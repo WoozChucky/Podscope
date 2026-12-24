@@ -3,6 +3,9 @@
 mod charts;
 mod dashboards;
 mod dialogs;
+mod dock;
+#[cfg(test)]
+mod dock_tests;
 mod frame;
 mod integration_list;
 mod metrics_page;
@@ -14,6 +17,8 @@ mod overview;
 #[cfg(test)]
 mod page_tests;
 mod part;
+mod pod_logs;
+mod pod_terminal;
 mod port_forwards;
 mod resource_list;
 mod sidebar;
@@ -39,6 +44,7 @@ pub fn run(first_page: Option<String>) {
     let app = gpui_kit::application().with_assets(assets::Assets);
     app.run(move |cx| {
         gpui_kit::init(cx);
+        dock::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

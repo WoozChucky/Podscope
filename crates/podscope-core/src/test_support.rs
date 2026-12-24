@@ -32,7 +32,7 @@ pub fn conn_to(server: &str) -> ClusterConn {
             source: None,
             file: PathBuf::new(),
         }),
-        server: server.into(),
+        server: server.to_string(),
         version: None,
         cache: Default::default(),
         discovery: Default::default(),

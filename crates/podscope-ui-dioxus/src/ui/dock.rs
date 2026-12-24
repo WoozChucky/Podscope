@@ -15,11 +15,8 @@ use crate::ui::context_menu::{ctx_menu_event, use_menu_ctx, MenuItem};
 use crate::ui::object_details::ObjectEvents;
 use crate::ui::pod_logs::PodLogs;
 use crate::ui::pod_terminal::TerminalPane;
+use podscope_core::dock::{fitting_height, NOT_CONNECTED};
 pub use podscope_core::dock::{DockMenuAction, DockRequest, DockTab, DockTabKind};
-
-/// Smallest / largest dock heights (px) the drag handle may reach.
-const DOCK_MIN_H: f64 = 140.0;
-const DOCK_MAX_MARGIN: f64 = 80.0;
 
 #[component]
 pub fn DockPanel(
@@ -38,7 +35,8 @@ pub fn DockPanel(
     on_close_tab: EventHandler<u64>,
     /// The chevron-down button: collapse the dock (tabs survive).
     on_minimize: EventHandler<()>,
-    /// Kebab menu: close / close all / close all others / close right.
+    /// Kebab menu, for the tab in front.
+    actions: Vec<(DockMenuAction, &'static str)>,
     on_dock_action: EventHandler<DockMenuAction>,
     on_resize: EventHandler<f64>,
 ) -> Element {
@@ -67,11 +65,7 @@ pub fn DockPanel(
         let on_resize = on_resize;
         move |ev: MouseEvent| {
             let win = if win_h() > 0.0 { win_h() } else { 900.0 };
-            // Keep the drag sane on very short windows (low must not exceed
-            // high, or clamp panics).
-            let max = (win - DOCK_MAX_MARGIN).max(DOCK_MIN_H);
-            let h = (win - ev.client_coordinates().y).clamp(DOCK_MIN_H, max);
-            on_resize.call(h);
+            on_resize.call(fitting_height(win - ev.client_coordinates().y, win));
         }
     };
     let on_overlay_up = {
@@ -79,51 +73,12 @@ pub fn DockPanel(
         move |_: MouseEvent| dragging.set(false)
     };
 
-    // The dock menu. Items that would do nothing are left out.
     let menu = use_menu_ctx();
-    let active_id = active.as_ref().map(|a| a.id);
-    let n_tabs = tabs.len();
-    let n_before_active = active_id
-        .and_then(|aid| tabs.iter().position(|t| t.id == aid))
-        .unwrap_or(0);
-    let n_after_active = active_id
-        .and_then(|aid| tabs.iter().position(|t| t.id == aid))
-        .map(|i| n_tabs - i - 1)
-        .unwrap_or(0);
-    let on_open_menu = {
-        let on_dock_action = on_dock_action;
-        move |ev: MouseEvent| {
-            let mut items = Vec::new();
-            if active_id.is_some() {
-                items.push(MenuItem::action(
-                    "Close tab",
-                    Callback::new(move |()| on_dock_action.call(DockMenuAction::Close)),
-                ));
-            }
-            items.push(MenuItem::action(
-                "Close all tabs",
-                Callback::new(move |()| on_dock_action.call(DockMenuAction::CloseAll)),
-            ));
-            if n_tabs > 1 {
-                items.push(MenuItem::action(
-                    "Close other tabs",
-                    Callback::new(move |()| on_dock_action.call(DockMenuAction::CloseAllOthers)),
-                ));
-            }
-            if n_before_active > 0 {
-                items.push(MenuItem::action(
-                    "Close tabs to the left",
-                    Callback::new(move |()| on_dock_action.call(DockMenuAction::CloseLeft)),
-                ));
-            }
-            if n_after_active > 0 {
-                items.push(MenuItem::action(
-                    "Close tabs to the right",
-                    Callback::new(move |()| on_dock_action.call(DockMenuAction::CloseRight)),
-                ));
-            }
-            ctx_menu_event(ev, menu, items);
-        }
+    let on_open_menu = move |ev: MouseEvent| {
+        let items = actions.iter().map(|&(action, label)| {
+            MenuItem::action(label, Callback::new(move |()| on_dock_action.call(action)))
+        });
+        ctx_menu_event(ev, menu, items.collect());
     };
 
     let active_id = active.as_ref().map(|tab| tab.id);
@@ -237,14 +192,14 @@ fn DockPane(tab: DockTab, conn: Option<ClusterConn>, shown: bool) -> Element {
                                 kind: kind_label,
                                 name: target,
                                 namespace,
-                                uid: "-".to_string(),
+                                uid: String::new(),
                             }
                         },
                     }}
                 }
             } else {
                 div { class: "dock-placeholder",
-                    "Cluster not connected — this tab is unavailable."
+                    {NOT_CONNECTED}
                 }
             }
         }
@@ -264,5 +219,39 @@ pub fn DockMinimizedBar(on_open: EventHandler<()>) -> Element {
                 "▴"
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use podscope_core::test_support::conn;
+
+    use super::*;
+
+    #[test]
+    fn every_kind_of_tab_can_be_drawn() {
+        let mut dom = VirtualDom::new(|| {
+            let kinds = [
+                DockTabKind::Logs,
+                DockTabKind::Terminal,
+                DockTabKind::Events,
+            ];
+            let tabs = kinds.map(|kind| DockTab {
+                id: kind as u64,
+                context: "dev".into(),
+                kind,
+                namespace: "shop".into(),
+                target: "web-1".into(),
+                kind_label: "Pod".into(),
+                container: None,
+            });
+            rsx! {
+                for tab in tabs {
+                    DockPane { key: "{tab.id}", tab, conn: conn(), shown: true }
+                }
+            }
+        });
+        dom.rebuild_in_place();
+        dom.render_immediate(&mut dioxus::core::NoOpMutations);
     }
 }
