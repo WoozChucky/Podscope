@@ -5,16 +5,16 @@
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use anyhow::anyhow;
 use dioxus::html::events::{MountedEvent, ScrollBehavior};
 use dioxus::html::geometry::PixelsVector2D;
 use dioxus::prelude::*;
+use podscope_core::chat::{
+    self, Conversation, ExternalSearchConfirmation, Msg, ToolCallAcc, TurnCtx, MAX_TOOL_ROUNDS,
+};
 use serde_json::{json, Value};
 
-use crate::ai::{self, AiEvent, ChatMode, ProviderKind, Role, ToolCall, WireMessage};
-use crate::ai_prompts::{self, ChatContext, ResourceRef};
+use crate::ai::{self, AiEvent, ChatMode, ProviderKind};
 use crate::app::{AskAiRequest, AskResource};
 use crate::k8s::ClusterConn;
 use crate::settings::{self, AiSettings, PromptShortcut};
@@ -22,214 +22,12 @@ use crate::ui::markdown::Markdown;
 use crate::ui::shell::AssistantIcon;
 use crate::ui::text_box::TextBox;
 
-// ------------------------------------------------------------- conversation ---
-
-/// One displayed conversation entry. The wire history (with tool-call ids)
-/// is kept alongside; this is the render view of it.
-#[derive(Clone, PartialEq)]
-pub enum Msg {
-    User {
-        text: String,
-    },
-    Assistant {
-        text: String,
-    },
-    ToolCall {
-        name: String,
-        args: String,
-    },
-    ToolResult {
-        name: String,
-        ok: bool,
-        detail: String,
-    },
-    Error {
-        text: String,
-    },
-}
-
-/// Conversations live in `%APPDATA%\podscope\ai\{context}.json`.
-fn conv_path(context: &str) -> std::path::PathBuf {
-    let mut p = std::env::var_os("APPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    p.push("podscope");
-    p.push("ai");
-    let safe: String = context
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    p.push(format!("{safe}.json"));
-    p
-}
-
-fn wire_to_json(w: &WireMessage) -> Value {
-    json!({
-        "role": w.role.as_str(),
-        "content": w.content,
-        "tool_calls": w.tool_calls.iter().map(|c| json!({
-            "id": c.id, "name": c.name, "arguments": c.arguments,
-        })).collect::<Vec<_>>(),
-        "tool_call_id": w.tool_call_id,
-    })
-}
-
-fn wire_from_json(v: &Value) -> Option<WireMessage> {
-    let role = match v.get("role")?.as_str()? {
-        "system" => Role::System,
-        "user" => Role::User,
-        "assistant" => Role::Assistant,
-        "tool" => Role::Tool,
-        _ => return None,
-    };
-    let tool_calls = v
-        .get("tool_calls")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|c| {
-                    Some(ToolCall {
-                        id: c.get("id")?.as_str()?.to_string(),
-                        name: c.get("name")?.as_str()?.to_string(),
-                        arguments: c.get("arguments")?.as_str()?.to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    Some(WireMessage {
-        role,
-        content: v.get("content")?.as_str()?.to_string(),
-        tool_calls,
-        tool_call_id: v
-            .get("tool_call_id")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        provider_content: None,
-    })
-}
-
-/// The render view of a wire history (system messages — directives and the
-/// seeded command instructions — stay invisible).
-fn msgs_from_wire(wire: &[WireMessage]) -> Vec<Msg> {
-    let mut names: std::collections::HashMap<&str, &str> = Default::default();
-    for w in wire {
-        for c in &w.tool_calls {
-            names.insert(c.id.as_str(), c.name.as_str());
-        }
-    }
-    let mut out = Vec::new();
-    for w in wire {
-        match w.role {
-            Role::User => out.push(Msg::User {
-                text: w.content.clone(),
-            }),
-            Role::Assistant => {
-                if !w.content.is_empty() {
-                    out.push(Msg::Assistant {
-                        text: w.content.clone(),
-                    });
-                }
-                for c in &w.tool_calls {
-                    out.push(Msg::ToolCall {
-                        name: c.name.clone(),
-                        args: c.arguments.clone(),
-                    });
-                }
-            }
-            Role::Tool => {
-                let id = w.tool_call_id.as_deref().unwrap_or("");
-                out.push(Msg::ToolResult {
-                    name: names.get(id).copied().unwrap_or("tool").to_string(),
-                    ok: !w.content.starts_with("Error:"),
-                    detail: w.content.clone(),
-                });
-            }
-            Role::System => {}
-        }
-    }
-    out
-}
-
-/// Load the persisted conversation for a context (empty when none yet).
-fn load_conversation(context: &str) -> (Vec<Msg>, Vec<WireMessage>) {
-    let Ok(text) = std::fs::read_to_string(conv_path(context)) else {
-        return (Vec::new(), Vec::new());
-    };
-    let Ok(v) = serde_json::from_str::<Value>(&text) else {
-        return (Vec::new(), Vec::new());
-    };
-    let Some(arr) = v.get("wire").and_then(Value::as_array) else {
-        return (Vec::new(), Vec::new());
-    };
-    let wire: Vec<WireMessage> = arr.iter().filter_map(wire_from_json).collect();
-    let msgs = msgs_from_wire(&wire);
-    (msgs, wire)
-}
-
-fn save_conversation(context: &str, wire: &[WireMessage]) {
-    let path = conv_path(context);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let v = json!({
-        "wire": wire.iter().map(wire_to_json).collect::<Vec<_>>(),
-    });
-    let _ = std::fs::write(path, v.to_string());
-}
-
-/// Give every tool call without a result one. Providers reject a history in
-/// which a call was never answered, as happens when a reply is stopped.
-fn answer_open_calls(wire: &mut Vec<WireMessage>) {
-    let Some(last) = wire.iter().rposition(|m| !m.tool_calls.is_empty()) else {
-        return;
-    };
-    let mut end = last + 1;
-    while wire.get(end).is_some_and(|m| m.role == Role::Tool) {
-        end += 1;
-    }
-    let open: Vec<WireMessage> = wire[last]
-        .tool_calls
-        .iter()
-        .filter(|call| {
-            !wire[last + 1..end]
-                .iter()
-                .any(|m| m.tool_call_id.as_deref() == Some(call.id.as_str()))
-        })
-        .map(|call| WireMessage::tool(&call.id, "Error: stopped before this ran."))
-        .collect();
-    wire.splice(end..end, open);
-}
-
-/// Change the saved AI settings. They are read again first, because other
-/// parts of the app save them too.
+/// Change the saved AI settings and show the result.
 fn change_ai_settings(mut shown: Signal<AiSettings>, change: impl FnOnce(&mut AiSettings)) {
-    let mut next = settings::load_ai();
-    change(&mut next);
-    settings::save_ai(&next);
-    shown.set(next);
+    shown.set(chat::change_ai_settings(change));
 }
 
 // ------------------------------------------------------------------- turn ---
-
-/// A tool call being assembled from streaming deltas.
-#[derive(Clone, Default)]
-struct ToolCallAcc {
-    id: String,
-    name: String,
-    arguments: String,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct ExternalSearchConfirmation {
-    query: String,
-}
 
 fn answer_external_search(
     mut sender: Signal<Option<tokio::sync::oneshot::Sender<bool>>>,
@@ -242,22 +40,6 @@ fn answer_external_search(
     request.set(None);
 }
 
-/// Everything one turn needs beyond the conversation state.
-struct TurnCtx {
-    client: kube::Client,
-    discovery: crate::discovery::DiscoveryCache,
-    integration_versions: podscope_integrations::VersionCache,
-    settings: AiSettings,
-    cluster_id: String,
-    namespaces: Vec<String>,
-    nav_history: Vec<String>,
-    /// (kind, name, namespace) of the attached resource chip, if any.
-    resource: Option<(String, String, Option<String>)>,
-}
-
-/// Cap on tool rounds per turn (keeps an agent from looping forever).
-const MAX_TOOL_ROUNDS: usize = 24;
-
 /// Run one user turn: stream the reply, execute any tool calls, feed the
 /// results back, repeat until the model stops calling tools. Updates the
 /// conversation, stream-text, busy and cancel signals as it goes and
@@ -267,7 +49,7 @@ async fn send_turn(
     turn: TurnCtx,
     user_text: String,
     instruction: Option<String>,
-    mut conv: Signal<(Vec<Msg>, Vec<WireMessage>)>,
+    mut conv: Signal<Conversation>,
     mut stream_text: Signal<String>,
     mut busy: Signal<bool>,
     mut cancel: Signal<Option<Arc<AtomicBool>>>,
@@ -276,17 +58,6 @@ async fn send_turn(
     session: Signal<u64>,
     allow_internet_search: bool,
 ) {
-    let TurnCtx {
-        client,
-        discovery,
-        integration_versions,
-        settings: sett,
-        cluster_id,
-        namespaces,
-        nav_history,
-        resource,
-    } = turn;
-
     // The signals show another conversation once the session has changed, so
     // this turn must not touch them any more.
     let own_session = *session.peek();
@@ -296,45 +67,26 @@ async fn send_turn(
     cancel.set(Some(cancel_flag.clone()));
     busy.set(true);
 
-    // Record the user message and, for a seeded command, its
-    // instruction as a system message right after it.
-    {
-        let mut c = conv.write();
-        for earlier in &mut c.1 {
-            earlier.provider_content = None;
-        }
-        c.0.push(Msg::User {
-            text: user_text.clone(),
-        });
-        c.1.push(WireMessage::user(&user_text));
-        if let Some(instr) = &instruction {
-            c.1.push(WireMessage::system(instr.clone()));
-        }
-    }
+    chat::record_user_message(&mut conv.write(), &user_text, instruction.as_deref());
 
-    let resolved = ai::resolve(&sett);
+    let sett = &turn.settings;
+    let resolved = ai::resolve(sett);
     let Some(model) = resolved.models.first().cloned() else {
         let mut c = conv.write();
-        c.0.push(Msg::Error {
-            text: "No AI provider configured. Open the AI settings and add a model.".to_string(),
-        });
+        c.0.push(chat::no_provider_error());
         busy.set(false);
         cancel.set(None);
         return;
     };
 
-    let run_id = ai::register_run(&cluster_id, &user_text, sett.chat_mode, cancel_flag.clone());
+    let run_id = ai::register_run(
+        &turn.cluster_id,
+        &user_text,
+        sett.chat_mode,
+        cancel_flag.clone(),
+    );
     let http = ai::http_client();
-    let tools: Vec<ai::ToolSpec> = crate::ai_tools::tool_specs_for_chat(
-        allow_internet_search && sett.chat_mode == ChatMode::Agent,
-    )
-    .into_iter()
-    .map(|tool| ai::ToolSpec {
-        name: tool.name,
-        description: tool.description,
-        parameters: tool.parameters,
-    })
-    .collect();
+    let tools = chat::chat_tools(sett.chat_mode, allow_internet_search);
 
     let mut rounds = 0usize;
     loop {
@@ -344,32 +96,13 @@ async fn send_turn(
         rounds += 1;
         if rounds > MAX_TOOL_ROUNDS {
             let mut c = conv.write();
-            c.0.push(Msg::Error {
-                text: format!("Stopped after {MAX_TOOL_ROUNDS} tool rounds."),
-            });
+            c.0.push(chat::tool_rounds_error());
             break;
         }
 
         // The directive + implicit context are rebuilt every round (the
         // user may have navigated while the agent was working).
-        let res_ref = resource.as_ref().map(|(kind, name, ns)| ResourceRef {
-            kind: kind.as_str(),
-            name: name.as_str(),
-            namespace: ns.as_deref(),
-        });
-        let ctx = ChatContext {
-            cluster_id: &cluster_id,
-            resource_kind: None,
-            resource: res_ref.as_ref(),
-            namespaces: &namespaces,
-            nav_history: &nav_history,
-        };
-        let system = ai_prompts::build_system(sett.chat_mode, &resolved.system_prompt, &ctx);
-        let mut messages = vec![WireMessage::system(system)];
-        messages.extend(ai::trim_to_context(
-            conv.read().1.clone(),
-            resolved.context_window,
-        ));
+        let messages = turn.request_messages(&resolved, conv.read().1.clone());
 
         // Stream one assistant response, collecting text + tool calls.
         let acc = Arc::new(Mutex::new(Vec::<ToolCallAcc>::new()));
@@ -398,21 +131,7 @@ async fn send_turn(
                     arguments,
                 } => {
                     if let Ok(mut v) = acc_in.lock() {
-                        while v.len() <= index {
-                            v.push(ToolCallAcc::default());
-                        }
-                        let a = &mut v[index];
-                        if let Some(id) = id {
-                            if a.id.is_empty() {
-                                a.id = id;
-                            }
-                        }
-                        if let Some(name) = name {
-                            if a.name.is_empty() {
-                                a.name = name;
-                            }
-                        }
-                        a.arguments.push_str(&arguments);
+                        chat::add_tool_call_delta(&mut v, index, id, name, &arguments);
                     }
                 }
                 AiEvent::Text(_) | AiEvent::Done => {}
@@ -436,64 +155,19 @@ async fn send_turn(
             break;
         }
 
-        let mut calls: Vec<ToolCall> = acc
+        let calls = acc
             .lock()
-            .map(|v| {
-                v.iter()
-                    .filter(|a| !a.name.is_empty())
-                    .map(|a| ToolCall {
-                        id: if a.id.is_empty() {
-                            format!("call_{}", a.name)
-                        } else {
-                            a.id.clone()
-                        },
-                        name: a.name.clone(),
-                        arguments: if a.arguments.trim().is_empty() {
-                            "{}".to_string()
-                        } else {
-                            a.arguments.clone()
-                        },
-                    })
-                    .collect()
-            })
+            .map(|v| chat::finished_tool_calls(&v, cut_off))
             .unwrap_or_default();
 
-        if cut_off {
-            // The arguments of the last call may be incomplete.
-            calls.clear();
-        }
-
         // Finalise the assistant turn in both views.
-        {
-            let mut c = conv.write();
-            if !text_acc.is_empty() {
-                c.0.push(Msg::Assistant {
-                    text: text_acc.clone(),
-                });
-            }
-            for call in &calls {
-                c.0.push(Msg::ToolCall {
-                    name: call.name.clone(),
-                    args: call.arguments.clone(),
-                });
-            }
-            if !text_acc.is_empty() || !calls.is_empty() {
-                if calls.is_empty() {
-                    c.1.push(WireMessage::assistant(text_acc));
-                } else {
-                    let mut reply = WireMessage::assistant_tools(text_acc, calls.clone());
-                    reply.provider_content = provider_content;
-                    c.1.push(reply);
-                }
-            }
-            if cut_off {
-                c.0.push(Msg::Error {
-                    text: "The answer reached the output limit. Ask for a shorter one, or raise \
-                           \"Max output tokens\" in the AI settings."
-                        .to_string(),
-                });
-            }
-        }
+        chat::record_reply(
+            &mut conv.write(),
+            text_acc,
+            &calls,
+            provider_content,
+            cut_off,
+        );
 
         if calls.is_empty() || cancel_flag.load(Ordering::Relaxed) {
             break;
@@ -507,48 +181,29 @@ async fn send_turn(
             }
             let args: Value = serde_json::from_str(&call.arguments).unwrap_or_else(|_| json!({}));
             let result = if call.name == "internet_search" {
-                if !allow_internet_search {
-                    Err(anyhow!(
-                        "Internet search is only available in a visible Agent conversation."
-                    ))
-                } else if let Some(query) = args.get("query").and_then(Value::as_str) {
-                    let (sender, receiver) = tokio::sync::oneshot::channel();
-                    external_confirmation.set(Some(ExternalSearchConfirmation {
-                        query: query.to_string(),
-                    }));
-                    confirmation_sender.set(Some(sender));
-                    let mut receiver = receiver;
-                    let approved = loop {
-                        tokio::select! {
-                            result = &mut receiver => break result.unwrap_or(false),
-                            _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                                if cancel_flag.load(Ordering::Relaxed) {
-                                    break false;
-                                }
-                            }
+                match chat::internet_search_query(&args, allow_internet_search) {
+                    Ok(query) => {
+                        let (sender, receiver) = tokio::sync::oneshot::channel();
+                        external_confirmation.set(Some(ExternalSearchConfirmation {
+                            query: query.to_string(),
+                        }));
+                        confirmation_sender.set(Some(sender));
+                        let approved = chat::wait_for_search_answer(receiver, &cancel_flag).await;
+                        if left() {
+                            ai::finish_run(run_id);
+                            return;
                         }
-                    };
-                    if left() {
-                        ai::finish_run(run_id);
-                        return;
+                        confirmation_sender.set(None);
+                        external_confirmation.set(None);
+                        chat::answered_internet_search(&args, approved).await
                     }
-                    confirmation_sender.set(None);
-                    external_confirmation.set(None);
-                    if approved {
-                        crate::ai_tools::confirmed_internet_search(&args).await
-                    } else {
-                        Err(anyhow!(
-                            "The user declined the Internet search, or the AI run was stopped."
-                        ))
-                    }
-                } else {
-                    Err(anyhow!("Internet search requires a query."))
+                    Err(e) => Err(e),
                 }
             } else {
                 crate::ai_tools::dispatch_read_only(
-                    &client,
-                    &discovery,
-                    &integration_versions,
+                    &turn.client,
+                    &turn.discovery,
+                    &turn.integration_versions,
                     &call.name,
                     &args,
                 )
@@ -558,21 +213,12 @@ async fn send_turn(
                 ai::finish_run(run_id);
                 return;
             }
-            let text = crate::ai_tools::tool_result_text(&call.name, result);
-            let msg = WireMessage::tool(&call.id, text);
-            let ok = !msg.content.starts_with("Error:");
-            let mut c = conv.write();
-            c.0.push(Msg::ToolResult {
-                name: call.name.clone(),
-                ok,
-                detail: msg.content.clone(),
-            });
-            c.1.push(msg);
+            chat::record_tool_result(&mut conv.write(), call, result);
         }
     }
 
-    answer_open_calls(&mut conv.write().1);
-    save_conversation(&cluster_id, &conv.read().1);
+    chat::answer_open_calls(&mut conv.write().1);
+    chat::save_conversation(&turn.cluster_id, &conv.read().1);
     ai::finish_run(run_id);
     busy.set(false);
     cancel.set(None);
@@ -596,7 +242,7 @@ pub fn AiChatDrawer(
     on_close: EventHandler<()>,
 ) -> Element {
     // Conversation: render view + the wire history that goes back to the API.
-    let mut conv = use_signal(|| (Vec::<Msg>::new(), Vec::<WireMessage>::new()));
+    let mut conv = use_signal(Conversation::default);
     let mut stream_text = use_signal(String::new);
     let mut busy = use_signal(|| false);
     let mut cancel = use_signal(|| None::<Arc<AtomicBool>>);
@@ -645,16 +291,11 @@ pub fn AiChatDrawer(
     use_effect(use_reactive((&context,), move |(ctx,)| {
         if *loaded_for.peek() != ctx {
             if *busy.peek() {
-                let mut wire = conv.peek().1.clone();
-                answer_open_calls(&mut wire);
-                if !stream_text.peek().is_empty() {
-                    wire.push(WireMessage::assistant(stream_text.peek().clone()));
-                }
-                save_conversation(&loaded_for.peek(), &wire);
+                let wire = chat::interrupted_history(conv.peek().1.clone(), &stream_text.peek());
+                chat::save_conversation(&loaded_for.peek(), &wire);
             }
             end_session();
-            let (msgs, wire) = load_conversation(&ctx);
-            conv.set((msgs, wire));
+            conv.set(chat::load_conversation(&ctx));
             input.set(String::new());
             chip.set(None);
             instruction.set(None);
@@ -715,8 +356,8 @@ pub fn AiChatDrawer(
     let ctx_for_clear = context.clone();
     let on_clear = move |_| {
         end_session();
-        conv.set((Vec::new(), Vec::new()));
-        save_conversation(&ctx_for_clear, &[]);
+        conv.set(Conversation::default());
+        chat::save_conversation(&ctx_for_clear, &[]);
     };
     let start_save_prompt = move |_| {
         if input.read().trim().is_empty() {
@@ -731,16 +372,11 @@ pub fn AiChatDrawer(
         move |_| {
             let label = prompt_label.read().trim().to_string();
             let prompt = input.read().trim().to_string();
-            if label.is_empty() || prompt.is_empty() {
+            if !chat::can_save_prompt(&label, &prompt) {
                 return;
             }
             change_ai_settings(sett, |s| {
-                s.prompt_shortcuts
-                    .retain(|shortcut| shortcut.label != label);
-                s.prompt_shortcuts.push(PromptShortcut { label, prompt });
-                if s.prompt_shortcuts.len() > 20 {
-                    s.prompt_shortcuts.remove(0);
-                }
+                chat::add_prompt_shortcut(&mut s.prompt_shortcuts, label, prompt)
             });
             show_save_prompt.set(false);
         }
@@ -799,31 +435,13 @@ pub fn AiChatDrawer(
     let connected = conn.is_some();
     let input_value = input();
     let prompt_shortcuts = sett.read().prompt_shortcuts.clone();
-    let welcome = welcome_text(configured);
-    let pinging_label = if busy_value {
-        "Stop generating"
-    } else {
-        "Send"
-    };
+    let welcome = chat::welcome_text(configured);
+    let pinging_label = chat::send_label(busy_value);
 
     // "What the AI can see" disclosure, precomputed (no printf in rsx).
-    let what_namespaces = if namespaces.is_empty() {
-        "none (all namespaces)".to_string()
-    } else {
-        namespaces.join(", ")
-    };
-    let what_resource = match chip_value.as_ref() {
-        Some(c) => match &c.namespace {
-            Some(ns) => format!("{} \"{}\" in \"{}\"", c.kind, c.name, ns),
-            None => format!("{} \"{}\" (cluster-scoped)", c.kind, c.name),
-        },
-        None => "none attached".to_string(),
-    };
-    let what_pages = if nav_history.is_empty() {
-        "none yet".to_string()
-    } else {
-        nav_history.join(" → ")
-    };
+    let what_namespaces = chat::seen_namespaces(&namespaces);
+    let what_resource = chat::seen_resource(chip_value.as_ref());
+    let what_pages = chat::seen_pages(&nav_history);
 
     rsx! {
         crate::ui::resizable_panel::ResizablePanel { kind: crate::settings::PanelKind::Ai, class: open_cls.to_string(),
@@ -893,16 +511,16 @@ pub fn AiChatDrawer(
                         span { "{what_pages}" }
                     }
                     div { class: "chat-what-note",
-                        "The AI can run read-only cluster tools (list/get resources, events, logs, metrics, CRDs) and cost estimates. It cannot change anything."
+                        {chat::TOOLS_NOTE}
                     }
                 }
             }
             if let Some(request) = external_confirmation_value {
                 div { class: "modal-backdrop", onclick: move |_| answer_external_search(confirmation_sender, external_confirmation, false) }
                 div { class: "modal external-search-confirmation",
-                    div { class: "modal-title", "Allow Internet search?" }
+                    div { class: "modal-title", {chat::SEARCH_TITLE} }
                     div { class: "modal-text",
-                        "The query will be sent to DuckDuckGo, and up to five public HTTPS pages from the results may be fetched. This does not send your kubeconfig or cluster credentials."
+                        {chat::SEARCH_NOTE}
                     }
                     div { class: "external-search-query", "{request.query}" }
                     div { class: "modal-buttons",
@@ -949,7 +567,7 @@ pub fn AiChatDrawer(
             div { class: "chat-input",
                 if !connected {
                     div { class: "chat-notice",
-                        "Cluster disconnected — the AI's tools need a connection."
+                        {chat::DISCONNECTED_NOTE}
                     }
                 }
                 if let Some(c) = chip_value.as_ref() {
@@ -1012,10 +630,11 @@ pub fn AiChatDrawer(
                                                 onclick: {
                                                     move |_| {
                                                         change_ai_settings(sett, |s| {
-                                                            s.prompt_shortcuts.retain(|shortcut| {
-                                                                shortcut.label != remove_label
-                                                                    || shortcut.prompt != remove_prompt
-                                                            });
+                                                            chat::remove_prompt_shortcut(
+                                                                &mut s.prompt_shortcuts,
+                                                                &remove_label,
+                                                                &remove_prompt,
+                                                            );
                                                         });
                                                     }
                                                 },
@@ -1047,7 +666,7 @@ pub fn AiChatDrawer(
                     button {
                         class: "chat-send",
                         title: "{pinging_label}",
-                        disabled: (!connected || input_value.trim().is_empty()) && !busy_value,
+                        disabled: !chat::send_enabled(connected, &input_value, busy_value),
                         onclick: {
                             move |_| {
                                 if busy_value {
@@ -1066,7 +685,7 @@ pub fn AiChatDrawer(
                     }
                 }
                 div { class: "chat-disclaimer",
-                    "AI answers can be wrong. Check them before changing anything."
+                    {chat::DISCLAIMER}
                 }
             }
         }
@@ -1092,7 +711,7 @@ pub fn AiChatDrawer(
                     button { class: "btn", onclick: cancel_save_prompt, "Cancel" }
                     button {
                         class: "btn primary",
-                        disabled: prompt_label().trim().is_empty() || input_value.trim().is_empty(),
+                        disabled: !chat::can_save_prompt(&prompt_label(), &input_value),
                         onclick: save_prompt,
                         "Save shortcut"
                     }
@@ -1239,13 +858,13 @@ pub fn BackgroundPromptModal(
                 }
                 button {
                     class: "btn",
-                    disabled: label_value.trim().is_empty() || prompt_value.trim().is_empty(),
+                    disabled: !chat::can_save_prompt(&label_value, &prompt_value),
                     onclick: move |_| save(false),
                     "Save command"
                 }
                 button {
                     class: "btn",
-                    disabled: label_value.trim().is_empty() || prompt_value.trim().is_empty(),
+                    disabled: !chat::can_save_prompt(&label_value, &prompt_value),
                     onclick: move |_| save(true),
                     "Save & Pin"
                 }
@@ -1280,7 +899,7 @@ impl SendArgs {
         mut instruction: Signal<Option<String>>,
         chip: Signal<Option<AskResource>>,
         sett: Signal<AiSettings>,
-        conv: Signal<(Vec<Msg>, Vec<WireMessage>)>,
+        conv: Signal<Conversation>,
         stream_text: Signal<String>,
         cancel: Signal<Option<Arc<AtomicBool>>>,
         external_confirmation: Signal<Option<ExternalSearchConfirmation>>,
@@ -1324,15 +943,6 @@ impl SendArgs {
     }
 }
 
-/// The welcome line, or what to do first when no model is set up.
-fn welcome_text(configured: bool) -> &'static str {
-    if configured {
-        "Ask about anything in this cluster: a failing pod, a noisy log, or where the money goes."
-    } else {
-        "No model is connected yet. Add a provider in the AI settings, then ask questions about the cluster you have open. Answers can be wrong, so check them before acting."
-    }
-}
-
 /// One conversation entry, as rendered.
 fn render_msg(m: &Msg) -> Element {
     match m {
@@ -1352,7 +962,7 @@ fn render_msg(m: &Msg) -> Element {
         Msg::ToolCall { name, args } => rsx! {
             details { class: "chat-tool",
                 summary { "⚙ {name}" }
-                if !args.trim().is_empty() && args.trim() != "{}" {
+                if chat::has_arguments(args) {
                     pre { class: "chat-tool-body", "{args}" }
                 }
             }
@@ -1363,7 +973,7 @@ fn render_msg(m: &Msg) -> Element {
             } else {
                 "chat-tool chat-tool-err"
             };
-            let mark = if *ok { "✓" } else { "✗" };
+            let mark = chat::result_mark(*ok);
             rsx! {
                 details { class: "{cls}",
                     summary { "{mark} {name}" }
@@ -1481,10 +1091,8 @@ fn SettingsModal(
     };
     let launch_cli = move |_| {
         let executable = draft.read().ai_cli_executable.clone();
-        match crate::ai_cli::launch_in_terminal(&executable) {
-            Ok(()) => cli_status.set(Some((true, "Windows Terminal opened.".to_string()))),
-            Err(error) => cli_status.set(Some((false, format!("{error:#}")))),
-        }
+        let result = crate::ai_cli::launch_in_terminal(&executable);
+        cli_status.set(Some(chat::cli_launch_message(result)));
         cli_confirm.set(false);
     };
 
@@ -1497,32 +1105,20 @@ fn SettingsModal(
             ping.set(None);
             let s = draft.read().clone();
             spawn(async move {
-                let result = ai::test_connection(&ai::http_client(), &s).await;
+                let result = chat::check_connection(&s).await;
                 pinging.set(false);
-                match result {
-                    Ok(()) => ping.set(Some((true, "Connection successful".to_string()))),
-                    Err(e) => ping.set(Some((false, format!("{e:#}")))),
-                }
+                ping.set(Some(result));
             });
         }
     };
 
     let on_save_click = {
         move |_| {
-            // Only what this dialog edits.
-            let saved = settings::load_ai();
-            let s = AiSettings {
-                chat_mode: saved.chat_mode,
-                prompt_shortcuts: saved.prompt_shortcuts,
-                background_prompts: saved.background_prompts,
-                ..draft.read().clone()
-            };
-            settings::save_ai(&s);
-            if let Err(e) = settings::save_ai_keys(&before, &s) {
-                ping.set(Some((false, format!("The API key was not saved. {e}"))));
-                return;
+            let draft = draft.read().clone();
+            match chat::save_draft(&before, draft) {
+                Ok(saved) => on_save.call(saved),
+                Err(e) => ping.set(Some((false, e))),
             }
-            on_save.call(s);
         }
     };
 
@@ -1542,7 +1138,7 @@ fn SettingsModal(
         div { class: "modal ai-modal",
             div { class: "modal-title", "AI settings" }
             div { class: "modal-text",
-                "Bring your own key: conversations go directly to the provider below. Keys are stored in Windows Credential Manager and sent nowhere else."
+                {chat::KEYS_NOTE}
             }
             div { class: "ai-field",
                 label { "Provider" }
@@ -1559,12 +1155,12 @@ fn SettingsModal(
                     option {
                         value: "openai",
                         selected: provider == ProviderKind::OpenAiCompatible,
-                        "OpenAI-compatible (OpenAI, Ollama, LM Studio, vLLM…)"
+                        {chat::provider_label(ProviderKind::OpenAiCompatible)}
                     }
                     option {
                         value: "anthropic",
                         selected: provider == ProviderKind::Anthropic,
-                        "Anthropic"
+                        {chat::provider_label(ProviderKind::Anthropic)}
                     }
                 }
             }
@@ -1615,37 +1211,37 @@ fn SettingsModal(
                     summary { "Advanced" }
                     AiField {
                         label: "Temperature".to_string(),
-                        value: d.openai.temperature.map(|t| t.to_string()).unwrap_or_default(),
+                        value: chat::number_text(d.openai.temperature),
                         placeholder: "provider default".to_string(),
                         secret: false,
                         on_change: {
                             let mut draft = draft;
                             move |v: String| {
-                                draft.write().openai.temperature = v.trim().parse::<f64>().ok();
+                                draft.write().openai.temperature = chat::parse_number(&v);
                             }
                         },
                     }
                     AiField {
                         label: "Max output tokens".to_string(),
-                        value: d.openai.max_output_tokens.map(|t| t.to_string()).unwrap_or_default(),
+                        value: chat::number_text(d.openai.max_output_tokens),
                         placeholder: "provider default".to_string(),
                         secret: false,
                         on_change: {
                             let mut draft = draft;
                             move |v: String| {
-                                draft.write().openai.max_output_tokens = v.trim().parse::<u32>().ok();
+                                draft.write().openai.max_output_tokens = chat::parse_number(&v);
                             }
                         },
                     }
                     AiField {
                         label: "Context window (tokens)".to_string(),
-                        value: d.openai.context_window.map(|t| t.to_string()).unwrap_or_default(),
+                        value: chat::number_text(d.openai.context_window),
                         placeholder: "provider default".to_string(),
                         secret: false,
                         on_change: {
                             let mut draft = draft;
                             move |v: String| {
-                                draft.write().openai.context_window = v.trim().parse::<u32>().ok();
+                                draft.write().openai.context_window = chat::parse_number(&v);
                             }
                         },
                     }
@@ -1695,25 +1291,25 @@ fn SettingsModal(
                     summary { "Advanced" }
                     AiField {
                         label: "Temperature".to_string(),
-                        value: d.anthropic.temperature.map(|t| t.to_string()).unwrap_or_default(),
+                        value: chat::number_text(d.anthropic.temperature),
                         placeholder: "leave empty; current models reject it".to_string(),
                         secret: false,
                         on_change: {
                             let mut draft = draft;
                             move |v: String| {
-                                draft.write().anthropic.temperature = v.trim().parse::<f64>().ok();
+                                draft.write().anthropic.temperature = chat::parse_number(&v);
                             }
                         },
                     }
                     AiField {
                         label: "Max output tokens".to_string(),
-                        value: d.anthropic.max_output_tokens.map(|t| t.to_string()).unwrap_or_default(),
+                        value: chat::number_text(d.anthropic.max_output_tokens),
                         placeholder: "provider default".to_string(),
                         secret: false,
                         on_change: {
                             let mut draft = draft;
                             move |v: String| {
-                                draft.write().anthropic.max_output_tokens = v.trim().parse::<u32>().ok();
+                                draft.write().anthropic.max_output_tokens = chat::parse_number(&v);
                             }
                         },
                     }
@@ -1733,7 +1329,7 @@ fn SettingsModal(
             details { class: "ai-advanced ai-cli-setup",
                 summary { "Launch an AI CLI in Windows Terminal" }
                 div { class: "modal-text",
-                    "This starts the configured executable in a new terminal window only after you confirm. The value is treated as an executable path/name—not a shell command—and additional arguments are not accepted. Save settings to keep this choice."
+                    {chat::CLI_NOTE}
                 }
                 AiField {
                     label: "AI CLI executable".to_string(),
@@ -1779,7 +1375,7 @@ fn SettingsModal(
             div { class: "ai-mcp-setup",
                 div { class: "ai-mcp-title", "MCP server — read-only" }
                 div { class: "modal-text",
-                    "Add this stdio entry to an MCP client and restart it. Podscope uses the kubeconfig available to the client process and exposes read-only cluster tools; it does not provide cluster mutations or UI-driving commands."
+                    {chat::MCP_NOTE}
                 }
                 pre { class: "ai-mcp-config", "{mcp_config}" }
                 div { class: "ai-mcp-copy", CopyButton { text: mcp_config.clone() } }
@@ -1798,68 +1394,5 @@ fn SettingsModal(
                 button { class: "btn primary", onclick: on_save_click, "Save" }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod conversation_compatibility_tests {
-    use super::{answer_open_calls, msgs_from_wire, wire_from_json, wire_to_json, Msg};
-    use super::{Role, ToolCall, WireMessage};
-    use serde_json::json;
-
-    #[test]
-    fn legacy_conversation_wire_round_trips_tool_calls_and_results() {
-        let saved = json!({"wire": [
-            {"role":"system", "content":"instructions", "tool_calls":[], "tool_call_id":null},
-            {"role":"user", "content":"Inspect pods", "tool_calls":[], "tool_call_id":null},
-            {"role":"assistant", "content":"Checking", "tool_calls":[
-                {"id":"call-1", "name":"list_resources", "arguments":"{\"kind\":\"pods\"}"}
-            ], "tool_call_id":null},
-            {"role":"tool", "content":"Error: denied", "tool_calls":[], "tool_call_id":"call-1"}
-        ]});
-        let wire: Vec<_> = saved["wire"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| wire_from_json(entry).unwrap())
-            .collect();
-        let encoded: Vec<_> = wire.iter().map(wire_to_json).collect();
-        assert_eq!(json!(encoded), saved["wire"]);
-        let messages = msgs_from_wire(&wire);
-        assert_eq!(messages.len(), 4, "system messages remain hidden");
-        assert!(
-            matches!(&messages[3], Msg::ToolResult { name, ok: false, detail }
-            if name == "list_resources" && detail == "Error: denied")
-        );
-    }
-
-    #[test]
-    fn malformed_conversation_entries_are_ignored() {
-        assert!(wire_from_json(&json!({"role":"unexpected", "content":"x"})).is_none());
-        assert!(wire_from_json(&json!({"role":"user"})).is_none());
-        let old = wire_from_json(&json!({"role":"user", "content":"hello"})).unwrap();
-        assert!(old.tool_calls.is_empty());
-        assert_eq!(old.tool_call_id, None);
-    }
-
-    #[test]
-    fn stopped_tool_calls_get_an_answer_in_their_place() {
-        let call = |id: &str| ToolCall {
-            id: id.into(),
-            name: "list_resources".into(),
-            arguments: "{}".into(),
-        };
-        let mut wire = vec![
-            WireMessage::user("why?"),
-            WireMessage::assistant_tools(String::new(), vec![call("a"), call("b")]),
-            WireMessage::tool("a", "done".to_string()),
-            WireMessage::user("and now?"),
-        ];
-        answer_open_calls(&mut wire);
-        assert_eq!(wire.len(), 5);
-        assert_eq!(wire[3].tool_call_id.as_deref(), Some("b"));
-        assert_eq!(wire[4].role, Role::User);
-        answer_open_calls(&mut wire);
-        assert_eq!(wire.len(), 5, "answered calls are left alone");
     }
 }
