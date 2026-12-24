@@ -56,14 +56,26 @@
       ]
     },
     {
-      "description": "Dioxus draws the whole window, and keyboard-types has to be the version it uses, so an update waits for approval on the dashboard",
+      "description": "Dioxus draws the web view, and keyboard-types has to be the version it uses, so an update waits for approval on the dashboard",
       "matchManagers": ["cargo"],
       "matchPackageNames": ["dioxus", "keyboard-types"],
       "matchUpdateTypes": ["major", "minor"],
       "groupName": "Dioxus",
       "dependencyDashboardApproval": true,
       "prBodyNotes": [
-        "Tests do not see the window. Before merging, run Podscope and check tabs, a second window, context menus, the YAML editor, a pod's terminal and both themes."
+        "Tests do not see the window. Before merging, run Podscope with `--interface web` and check tabs, a second window, context menus, the YAML editor, a pod's terminal and both themes."
+      ]
+    },
+    {
+      "description": "gpui-kit draws the native interface and brings GPUI, so an update waits for approval on the dashboard",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["gpui-kit"],
+      "matchUpdateTypes": ["major", "minor", "patch"],
+      "groupName": "GPUI",
+      "dependencyDashboardApproval": true,
+      "prBodyNotes": [
+        "Tests do not see the window. Before merging, run Podscope with `--interface native` and check the buttons in the title bar with a real mouse, tabs, a second window, context menus, the YAML editor, a pod's terminal and both themes.",
+        "The license of the Lucide icons in `about.hbs` is a copy of `LICENSE-LUCIDE` in `gpui-kit-assets`. Check that it is still the same."
       ]
     },
     {

@@ -32,6 +32,8 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+      - name: Check that it builds with the web view alone
+        run: cargo +stable check -p podscope --no-default-features --locked
 
   test:
     name: Test

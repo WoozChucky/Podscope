@@ -95,9 +95,9 @@ fn only_the_front_ends_depend_on_a_ui_toolkit() {
     assert!(native.contains("gpui"));
     let web_only = |package: &&String| is_ui_toolkit(package) && !package.starts_with("gpui");
     assert_eq!(native.iter().find(web_only), None);
-    // The feature `gpui` is off by default.
+    // Releases are built with the default features.
     let app = all_dependencies("podscope");
-    assert!(!app.iter().any(|package| package.starts_with("gpui")));
+    assert!(app.contains("podscope-ui-dioxus") && app.contains("podscope-ui-gpui"));
 }
 
 #[test]
