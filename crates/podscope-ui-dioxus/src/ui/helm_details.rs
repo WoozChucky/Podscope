@@ -7,7 +7,7 @@ use dioxus::prelude::*;
 use podscope_core::helm_view::{self, HelmTab, ReleaseCommand, ReleaseText};
 use podscope_core::k8s::ClusterConn;
 
-use crate::helm::{self, Release, ReleaseResource, ResourceHealth};
+use crate::helm::{self, Release, ReleaseResource};
 use crate::helm_cli::{self, HistoryEntry};
 use crate::ui::context_menu::{use_menu_ctx, MenuItem};
 use crate::ui::icons::IconName;
@@ -273,11 +273,12 @@ fn Resources(
                         tbody {
                             for resource in resources {
                                 {
+                                    let can_open = helm_view::can_open(&resource);
                                     let elsewhere = helm_view::is_elsewhere(&resource, &namespace);
                                     let group = helm_view::resource_group(&resource).to_string();
                                     let ReleaseResource { api_version, kind, namespace: own, name, health: state } = resource;
                                     let jump = Jump::to_object(&group, &kind, &own, &name, &conn.discovery)
-                                        .filter(|_| state != ResourceHealth::Missing);
+                                        .filter(|_| can_open);
                                     let (tone, text, _) = helm_view::health(&state);
                                     rsx! {
                                         tr { key: "{api_version}/{kind}/{own}/{name}",

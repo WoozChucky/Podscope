@@ -810,7 +810,7 @@ pub fn HelmUpgradeDialog(
     };
 
     let can_upgrade = helm_view::can_upgrade(busy_v, values_known(), &sel_chart_v, &sel_version_v);
-    let can_preview = !busy_v && (preview_v.is_some() || can_upgrade);
+    let can_preview = helm_view::can_preview_upgrade(busy_v, preview_v.is_some(), can_upgrade);
     let preview_btn_label = helm_view::preview_label(preview_v.is_some());
 
     rsx! {
@@ -823,7 +823,7 @@ pub fn HelmUpgradeDialog(
             },
         }
         div { class: "modal modal-wide helm-op",
-            div { class: "modal-title", "Helm Upgrade: {release.name}" }
+            div { class: "modal-title", "{helm_view::upgrade_title(&release.name)}" }
             div { class: "kv",
                 span { class: "k", "Cluster" }
                 span { class: "v", "{cluster}" }
@@ -1081,7 +1081,7 @@ pub fn HelmRollbackDialog(
             },
         }
         div { class: "modal helm-op",
-            div { class: "modal-title", "Helm Rollback: {release.name}" }
+            div { class: "modal-title", "{helm_view::rollback_title(&release.name)}" }
             div { class: "kv",
                 span { class: "k", "Cluster" }
                 span { class: "v", "{cluster}" }

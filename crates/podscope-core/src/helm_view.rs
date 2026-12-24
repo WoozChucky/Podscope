@@ -315,6 +315,11 @@ pub fn is_elsewhere(resource: &ReleaseResource, release_namespace: &str) -> bool
     !resource.namespace.is_empty() && resource.namespace != release_namespace
 }
 
+/// Whether the details of a resource can be opened. A missing one has none.
+pub fn can_open(resource: &ReleaseResource) -> bool {
+    resource.health != ResourceHealth::Missing
+}
+
 /// Clean `helm get values` output for the values editor:
 /// - `{}` / `null` / empty → an empty editor (no user-supplied values).
 /// - the `USER-SUPPLIED VALUES:` header helm prints above the payload is
@@ -488,6 +493,11 @@ pub fn install_title(repo: &str, chart: &str) -> String {
     }
 }
 
+/// The title of the upgrade form.
+pub fn upgrade_title(release: &str) -> String {
+    format!("Helm Upgrade: {release}")
+}
+
 /// The label of the button that shows and hides the dry run.
 pub fn preview_label(shown: bool) -> &'static str {
     if shown {
@@ -506,6 +516,12 @@ pub fn can_install(busy: bool, release: &str, chart: &str) -> bool {
 /// of the release, so it has to wait until they are known.
 pub fn can_upgrade(busy: bool, values_known: bool, chart: &str, version: &str) -> bool {
     !busy && values_known && !chart.is_empty() && !version.is_empty()
+}
+
+/// Whether the button with [`preview_label`] works in the upgrade form. Hiding
+/// the preview needs no complete form. `ready` is what [`can_upgrade`] says.
+pub fn can_preview_upgrade(busy: bool, shown: bool, ready: bool) -> bool {
+    !busy && (shown || ready)
 }
 
 /// What to say when an upgrade cannot start from the current values.
@@ -589,6 +605,11 @@ pub fn upgraded_text(release: &str) -> String {
 // ---------------------------------------------------------------------------
 // Rollback and uninstall
 // ---------------------------------------------------------------------------
+
+/// The title of the rollback form.
+pub fn rollback_title(release: &str) -> String {
+    format!("Helm Rollback: {release}")
+}
 
 /// Shown while no revision is selected.
 pub const NO_PREVIOUS_REVISION: &str = "No earlier working revision. Choose one…";
@@ -753,6 +774,17 @@ mod tests {
         use ReleaseCommand::*;
         use ReleaseMenuEntry::{Command, OpenDetails, Separator};
         assert_eq!(release_tools(false), [Some(Copy)]);
+        assert_eq!(
+            release_tools(true),
+            [
+                Some(Upgrade),
+                Some(RollBack),
+                None,
+                Some(Copy),
+                None,
+                Some(Uninstall),
+            ]
+        );
         assert_eq!(release_menu(false), [OpenDetails, Separator, Command(Copy)]);
         assert_eq!(
             release_menu(true),
@@ -829,6 +861,13 @@ mod tests {
         this.namespace = String::new();
         assert_eq!(resource_group(&this), "apps");
         assert!(!is_elsewhere(&this, "a"));
+    }
+
+    #[test]
+    fn a_missing_resource_cannot_be_opened() {
+        use ResourceHealth::*;
+        let open = [Missing, Failing, Unknown, Healthy].map(|h| can_open(&resource(h)));
+        assert_eq!(open, [false, true, true, true]);
     }
 
     #[test]
@@ -930,6 +969,14 @@ mod tests {
         assert!(!can_upgrade(false, true, "web", ""));
         assert!(can_install(false, "shop", "web"));
         assert!(!can_install(false, " ", "web"));
+    }
+
+    #[test]
+    fn a_preview_can_be_hidden_while_the_form_is_incomplete() {
+        assert!(can_preview_upgrade(false, true, false));
+        assert!(can_preview_upgrade(false, false, true));
+        assert!(!can_preview_upgrade(false, false, false));
+        assert!(!can_preview_upgrade(true, true, true));
     }
 
     #[test]
