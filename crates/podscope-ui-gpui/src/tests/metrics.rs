@@ -17,6 +17,7 @@ use podscope_observability::metrics::{self, NodeSample, PodMetric, Usage};
 use super::*;
 use crate::metrics_page::MetricsPage;
 use crate::object_details::ObjectDetails;
+use crate::object_menu::Owner;
 use crate::overview::OverviewPage;
 
 const USAGE: Usage = Usage {
@@ -295,7 +296,7 @@ fn open_metrics_tab(
     });
     let mut details = None;
     let window = cx.open_window(size(px(1200.0), px(800.0)), |window, cx| {
-        let panel = cx.new(|cx| ObjectDetails::new(conn(), table, window, cx));
+        let panel = cx.new(|cx| ObjectDetails::new(conn(), Owner::Resources(table), window, cx));
         details = Some(panel.clone());
         Root::new(panel, window, cx)
     });

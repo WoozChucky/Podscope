@@ -6,9 +6,7 @@ use std::time::Duration;
 use dioxus::prelude::*;
 use podscope_kube::summary::{Card, Condition, Content, Field, State, Tone};
 
-use podscope_core::object_details::{
-    fetch_events_for, tab_for, tabs, yaml_of, EventRow, SummaryPage,
-};
+use podscope_core::object_details::{self, tab_for, tabs, yaml_of, SummaryPage};
 use podscope_core::object_menu::{DetailTab, Entry};
 use podscope_core::object_metrics::{PodUsage, PodUsageView, UsageTrend};
 use podscope_core::object_panel::{PanelMessage, Status};
@@ -433,47 +431,19 @@ pub fn ObjectEvents(
     namespace: String,
     uid: String,
 ) -> Element {
-    let mut events = use_signal(Vec::<EventRow>::new);
-    let mut error = use_signal(|| None::<String>);
-    let mut loaded = use_signal(|| false);
-
-    // Hold the client in a signal so the polling closure captures only a
-    // Copy handle (the use_future closure must be FnMut).
-    let client = use_signal(|| conn.client.clone());
-    // The loop re-fetches on every tick, so a failed poll retries itself.
-    use_future(move || {
-        let client = client.read().clone();
-        let kind = kind.clone();
-        let name = name.clone();
-        let namespace = namespace.clone();
-        let uid = uid.clone();
-        async move {
-            loop {
-                match fetch_events_for(&client, &kind, &name, &namespace, &uid).await {
-                    Ok(rows) => {
-                        events.set(rows);
-                        error.set(None);
-                        loaded.set(true);
-                    }
-                    Err(e) => error.set(Some(format!("{e:#}"))),
-                }
-                tokio::time::sleep(Duration::from_secs(15)).await;
-            }
-        }
-    });
-
-    let events_value = events.read().clone();
-    let error_value = error.read().clone();
-    let loaded_value = loaded();
-
+    let events = use_part(
+        || object_details::ObjectEvents::named(conn.client, kind, name, namespace, uid),
+        |_, ()| {},
+    );
+    let events = events.read();
     rsx! {
         div { class: "drawer-events",
-            if let Some(err) = error_value {
+            if let Some(err) = &events.error {
                 div { class: "drawer-tab-error", "{err}" }
-            } else if !loaded_value {
-                LoadingIndicator { message: "Loading events…".to_string() }
-            } else if events_value.is_empty() {
-                div { class: "drawer-tab-empty", "No recent events for this object" }
+            } else if let Some(message) = events.loading_text() {
+                LoadingIndicator { message }
+            } else if let Some(text) = events.empty_text() {
+                div { class: "drawer-tab-empty", "{text}" }
             } else {
                 table { class: "ev-table",
                     thead {
@@ -485,7 +455,7 @@ pub fn ObjectEvents(
                         }
                     }
                     tbody {
-                        for (i, ev) in events_value.iter().enumerate() {
+                        for (i, ev) in events.rows().iter().enumerate() {
                             tr { key: "{i}",
                                 td { class: "ev-dot-col",
                                     span {

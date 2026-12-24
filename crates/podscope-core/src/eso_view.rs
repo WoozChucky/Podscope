@@ -1,14 +1,21 @@
 //! What the External Secrets pages show.
 
+use std::time::Duration;
+
 use kube::Client;
 use podscope_integrations::eso::{
     self,
-    dashboard::{Dashboard, Figure, ManagedSecret},
+    dashboard::{self, Activity, Dashboard, Figure, ManagedSecret, Snapshot},
     ListProblem, ListTarget,
 };
 use podscope_integrations::VersionCache;
 
+use crate::k8s::ClusterConn;
+use crate::model::{Context, Model};
 use crate::rows::RowView;
+
+/// Stands for External Secrets on pages without anything to list.
+pub const ICON: &str = "☁";
 
 /// Shown instead of a page when the cluster has no External Secrets CRDs.
 pub const NOT_INSTALLED: &str = "External Secrets Operator is not installed on this cluster";
@@ -33,6 +40,7 @@ pub const NOTHING_CREATED_HINT: &str =
 /// The guide of the operator.
 pub const GETTING_STARTED: &str =
     "https://external-secrets.io/latest/introduction/getting-started/";
+pub const OPEN_GUIDE: &str = "Open the getting started guide";
 
 /// Open a URL in the system browser (no extra dependency: `start` on the
 /// empty-title trick). `cmd` interprets the text, so only constants are
@@ -148,8 +156,114 @@ pub fn visible_rows(rows: &[RowView], namespaces: &[String], filter: &str) -> Ve
 
 // ------------------------------------------------------------- dashboard ---
 
+pub const LOADING: &str = "Loading External Secrets status…";
+pub const NOT_LOADED: &str = "The status of External Secrets could not be loaded";
+
+pub const ATTENTION_COLUMNS: [&str; 5] = ["Status", "Kind", "Namespace", "Name", "Message"];
+pub const STORE_COLUMNS: [&str; 6] = [
+    "Status",
+    "Kind",
+    "Namespace",
+    "Name",
+    "Provider",
+    "External secrets",
+];
+pub const EVENT_COLUMNS: [&str; 6] = [
+    "Reason",
+    "Object",
+    "Namespace",
+    "Count",
+    "Last seen",
+    "Message",
+];
+pub const SECRET_COLUMNS: [&str; 4] = [
+    "Referenced by a pod",
+    "Namespace",
+    "Secret",
+    "External secret",
+];
+
+/// How the operator does: figures by health, what needs attention, the stores
+/// and their use, recent operator events and the managed Secrets.
+pub struct EsoDashboard {
+    conn: ClusterConn,
+    snapshot: Option<Snapshot>,
+    /// Why the last attempt failed.
+    pub error: Option<String>,
+}
+
+/// What the dashboard has to show.
+pub enum EsoStatus<'a> {
+    Loading,
+    /// Nothing could be read yet. [`EsoDashboard::error`] says why.
+    Failed,
+    NotInstalled,
+    NotAllowed,
+    /// The operator is there, but has nothing to do.
+    Unused,
+    Known(&'a Dashboard),
+}
+
+impl EsoDashboard {
+    pub fn new(conn: ClusterConn) -> Self {
+        Self {
+            conn,
+            snapshot: None,
+            error: None,
+        }
+    }
+
+    pub fn status(&self) -> EsoStatus<'_> {
+        match &self.snapshot {
+            Some(Snapshot::NotInstalled) => EsoStatus::NotInstalled,
+            Some(Snapshot::NotAllowed) => EsoStatus::NotAllowed,
+            Some(Snapshot::Empty) => EsoStatus::Unused,
+            Some(Snapshot::Figures(dashboard)) => EsoStatus::Known(dashboard),
+            None | Some(Snapshot::Unreachable(_)) if self.error.is_some() => EsoStatus::Failed,
+            None | Some(Snapshot::Unreachable(_)) => EsoStatus::Loading,
+        }
+    }
+
+    /// Says so when the status is not that of right now.
+    pub fn stale_text(&self) -> Option<&'static str> {
+        let is_stale = self.error.is_some() && self.snapshot.is_some();
+        is_stale.then_some("Refresh failed · Showing earlier status")
+    }
+}
+
+impl Model for EsoDashboard {
+    type Message = Snapshot;
+    type Request = ();
+
+    /// Looks now and every ten seconds from then on.
+    fn start(&mut self, cx: &mut Context<Self>) {
+        let client = self.conn.client.clone();
+        let versions = self.conn.integration_versions.clone();
+        cx.start("status", move |out| async move {
+            while out.send(dashboard::snapshot(&client, &versions).await) {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+    }
+
+    fn update(&mut self, message: Snapshot, _: &mut Context<Self>) {
+        match message {
+            // Older figures say more than none.
+            Snapshot::Unreachable(error) => self.error = Some(error),
+            current => {
+                self.snapshot = Some(current);
+                self.error = None;
+            }
+        }
+    }
+}
+
 /// Operator events shown, newest first. Busy clusters have one per secret.
-pub const SHOWN_EVENTS: usize = 30;
+const SHOWN_EVENTS: usize = 30;
+
+pub fn shown_events(events: &[Activity]) -> &[Activity] {
+    &events[..events.len().min(SHOWN_EVENTS)]
+}
 
 /// What to say about the events beyond [`SHOWN_EVENTS`], if there are any.
 pub fn hidden_events_text(total: usize) -> Option<String> {
@@ -356,9 +470,8 @@ mod tests {
         assert!(!unknown.not_installed && !unknown.any_listed);
     }
 
-    #[test]
-    fn empty_parts_of_the_dashboard_say_why() {
-        let mut dashboard = Dashboard {
+    fn no_figures() -> Dashboard {
+        Dashboard {
             figures: vec![],
             incomplete: None,
             attention: vec![],
@@ -366,7 +479,34 @@ mod tests {
             managed_secrets: Ok(vec![]),
             pods_problem: None,
             activity: Ok(vec![]),
+        }
+    }
+
+    #[test]
+    fn earlier_figures_stay_when_the_cluster_cannot_be_reached() {
+        let mut page = EsoDashboard::new(crate::test_support::conn());
+        let send = |page: &mut EsoDashboard, message| {
+            page.update(message, &mut Context::default());
         };
+        assert!(matches!(page.status(), EsoStatus::Loading));
+        send(&mut page, Snapshot::Unreachable("timeout".into()));
+        assert!(matches!(page.status(), EsoStatus::Failed));
+        assert_eq!(page.stale_text(), None);
+
+        send(&mut page, Snapshot::Figures(no_figures()));
+        assert_eq!(page.error, None);
+        send(&mut page, Snapshot::Unreachable("timeout".into()));
+        assert!(matches!(page.status(), EsoStatus::Known(_)));
+        assert!(page.stale_text().is_some());
+
+        send(&mut page, Snapshot::Empty);
+        assert!(matches!(page.status(), EsoStatus::Unused));
+        assert_eq!(page.stale_text(), None);
+    }
+
+    #[test]
+    fn empty_parts_of_the_dashboard_say_why() {
+        let mut dashboard = no_figures();
         let notes = |d: &Dashboard| {
             [
                 attention_note(d).unwrap(),

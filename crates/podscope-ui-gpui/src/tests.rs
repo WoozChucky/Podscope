@@ -20,7 +20,7 @@ use crate::part::Part;
 use crate::resource_list::ResourceList;
 
 /// Gets GPUI ready, without the settings and clusters of whoever runs this.
-fn init(cx: &mut TestAppContext) {
+pub fn init(cx: &mut TestAppContext) {
     let nothing = std::env::temp_dir().join("podscope-ui-gpui-tests");
     std::env::set_var("KUBECONFIG", nothing.join("no-kubeconfig"));
     std::env::set_var("APPDATA", nothing);
@@ -31,7 +31,7 @@ fn init(cx: &mut TestAppContext) {
 }
 
 /// The whole window, connected to a cluster with the Pods open.
-fn open_all(cx: &mut TestAppContext) -> (WindowHandle<Root>, Main) {
+pub fn open_all(cx: &mut TestAppContext) -> (WindowHandle<Root>, Main) {
     init(cx);
     let mut tab = Tab::new("test".into());
     tab.conn = ConnState::Connected { conn: conn() };
@@ -48,7 +48,7 @@ fn open_all(cx: &mut TestAppContext) -> (WindowHandle<Root>, Main) {
     (window, main.unwrap())
 }
 
-fn titles(main: &Main, cx: &App) -> Vec<String> {
+pub fn titles(main: &Main, cx: &App) -> Vec<String> {
     let tab = main.read(cx).model().tab().unwrap();
     tab.view_tabs.iter().map(Page::title).collect()
 }

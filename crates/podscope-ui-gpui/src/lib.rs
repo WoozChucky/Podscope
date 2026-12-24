@@ -1,16 +1,23 @@
 //! Podscope's native front end, drawn with GPUI.
 
 mod charts;
+mod dashboards;
 mod dialogs;
 mod frame;
+mod integration_list;
 mod metrics_page;
+mod node_details;
 mod object_details;
 mod object_menu;
 mod object_metrics;
 mod overview;
+#[cfg(test)]
+mod page_tests;
 mod part;
+mod port_forwards;
 mod resource_list;
 mod sidebar;
+mod table;
 #[cfg(test)]
 mod tests;
 mod theme;

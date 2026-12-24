@@ -1,7 +1,8 @@
 //! What tests of several modules need.
 
+use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use kube::{Client, Config};
 use serde_json::json;
@@ -9,11 +10,18 @@ use serde_json::json;
 use crate::k8s::{ClusterConn, ContextInfo};
 use crate::rows::RowView;
 
-/// A connection to a cluster that is not there.
+/// A connection to a cluster that never answers, so that no result comes
+/// between the steps of a test.
 pub fn conn() -> ClusterConn {
+    static SILENT: OnceLock<TcpListener> = OnceLock::new();
+    let silent = SILENT.get_or_init(|| TcpListener::bind("127.0.0.1:0").unwrap());
+    conn_to(&format!("http://{}", silent.local_addr().unwrap()))
+}
+
+/// A connection to a server that a test brings along.
+pub fn conn_to(server: &str) -> ClusterConn {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let server = "http://127.0.0.1:9";
     let _runtime = crate::model::handle().enter();
     ClusterConn {
         client: Client::try_from(Config::new(server.parse().unwrap())).unwrap(),

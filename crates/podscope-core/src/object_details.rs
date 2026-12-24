@@ -181,13 +181,25 @@ pub struct ObjectEvents {
 
 impl ObjectEvents {
     pub fn new(client: Client, kind: &str, row: &RowView) -> Self {
-        let uid = row.object["metadata"]["uid"].as_str();
+        let uid = row.object["metadata"]["uid"].as_str().unwrap_or_default();
+        let (name, namespace) = (row.name.clone(), row.namespace.clone());
+        Self::named(client, kind.to_string(), name, namespace, uid.to_string())
+    }
+
+    /// For an object of which only the names are known, `uid` is empty.
+    pub fn named(
+        client: Client,
+        kind: String,
+        name: String,
+        namespace: String,
+        uid: String,
+    ) -> Self {
         Self {
             client,
-            kind: kind.to_string(),
-            name: row.name.clone(),
-            namespace: row.namespace.clone(),
-            uid: uid.unwrap_or_default().to_string(),
+            kind,
+            name,
+            namespace,
+            uid,
             rows: None,
             error: None,
         }

@@ -6,9 +6,10 @@ use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::*;
+use podscope_core::integration_table::{IntegrationMessage, IntegrationTable};
 use podscope_core::object_menu::{tool_buttons, Command, Entry, ToolAction, ToolButton, ToolIcon};
-use podscope_core::object_panel::PanelMessage;
-use podscope_core::resource_table::{ResourceTable, TableMessage as M};
+use podscope_core::object_panel::{ObjectPanel, PanelMessage};
+use podscope_core::resource_table::{ResourceTable, TableMessage};
 use podscope_core::rows::RowView;
 
 use crate::part::Part;
@@ -17,30 +18,106 @@ use crate::widgets::{icon, row};
 
 pub type Table = Entity<Part<ResourceTable>>;
 
+/// The table that an object is in, whatever kind of table it is.
+#[derive(Clone)]
+pub enum Owner {
+    Resources(Table),
+    Integration(Entity<Part<IntegrationTable>>),
+}
+
+impl Owner {
+    pub fn panel<'a>(&self, cx: &'a App) -> &'a ObjectPanel {
+        match self {
+            Self::Resources(table) => &table.read(cx).model().panel,
+            Self::Integration(table) => &table.read(cx).model().panel,
+        }
+    }
+
+    /// Group and kind of an object.
+    pub fn kind(&self, row: &RowView, cx: &App) -> (String, String) {
+        match self {
+            Self::Resources(table) => {
+                let model = table.read(cx).model();
+                (model.group().to_string(), model.kind().to_string())
+            }
+            Self::Integration(table) => {
+                let model = table.read(cx).model();
+                (model.source().group().to_string(), model.kind(row))
+            }
+        }
+    }
+
+    pub fn facts(&self, row: &RowView, cx: &App) -> Vec<(String, String)> {
+        match self {
+            Self::Resources(table) => table.read(cx).model().facts(row),
+            Self::Integration(table) => table.read(cx).model().facts(row),
+        }
+    }
+
+    fn has_menu(&self, cx: &App) -> bool {
+        match self {
+            Self::Resources(table) => table.read(cx).model().has_menu(),
+            Self::Integration(_) => true,
+        }
+    }
+
+    pub fn send(&self, message: PanelMessage, cx: &mut App) {
+        match self {
+            Self::Resources(table) => {
+                table.update(cx, |table, cx| table.send(TableMessage::Panel(message), cx));
+            }
+            Self::Integration(table) => {
+                table.update(cx, |table, cx| {
+                    table.send(IntegrationMessage::Panel(message), cx);
+                });
+            }
+        }
+    }
+
+    /// Calls `changed` whenever the table does.
+    pub fn observe<V: 'static>(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<V>,
+        mut changed: impl FnMut(&mut V, &mut Window, &mut Context<V>) + 'static,
+    ) -> Subscription {
+        match self {
+            Self::Resources(table) => cx.observe_in(table, window, move |this, _, window, cx| {
+                changed(this, window, cx);
+            }),
+            Self::Integration(table) => cx.observe_in(table, window, move |this, _, window, cx| {
+                changed(this, window, cx);
+            }),
+        }
+    }
+}
+
 /// The object that the commands are for, and the table that runs them.
 #[derive(Clone)]
 pub struct Target {
-    table: Table,
+    owner: Owner,
     group: String,
     kind: String,
     row: Rc<RowView>,
 }
 
 impl Target {
-    pub fn new(table: &Table, row: RowView, cx: &App) -> Self {
-        let model = table.read(cx).model();
+    pub fn new(owner: &Owner, row: RowView, cx: &App) -> Self {
+        let (group, kind) = owner.kind(&row, cx);
         Self {
-            table: table.clone(),
-            group: model.group().to_string(),
-            kind: model.kind().to_string(),
+            owner: owner.clone(),
+            group,
+            kind,
             row: Rc::new(row),
         }
     }
 
     pub fn entries(&self, cx: &App) -> Vec<Entry> {
-        let model = self.table.read(cx).model();
-        match model.has_menu() {
-            true => model.panel.menu(&self.group, &self.kind, &self.row),
+        match self.owner.has_menu(cx) {
+            true => {
+                let panel = self.owner.panel(cx);
+                panel.menu(&self.group, &self.kind, &self.row)
+            }
             false => Vec::new(),
         }
     }
@@ -52,8 +129,7 @@ impl Target {
             row: (*self.row).clone(),
             command,
         };
-        self.table
-            .update(cx, |table, cx| table.send(M::Panel(message), cx));
+        self.owner.send(message, cx);
     }
 
     fn items(&self, menu: PopupMenu, items: &[(String, Command)]) -> PopupMenu {

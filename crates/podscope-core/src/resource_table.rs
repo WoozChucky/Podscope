@@ -134,6 +134,16 @@ pub struct TableCell<'a> {
     pub is_cpu: bool,
 }
 
+impl TableCell<'_> {
+    /// What the bar in the cell stands for.
+    pub fn used_text(&self) -> Option<String> {
+        let (text, percent) = (&self.cell.text, self.used?);
+        Some(format!(
+            "{text} · {percent:.1}% of node capacity (metrics-server)"
+        ))
+    }
+}
+
 /// An entry of the list of columns to choose from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ColumnChoice {

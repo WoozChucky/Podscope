@@ -500,7 +500,6 @@ fn used_cell(cell: TableCell) -> Element {
     };
     let text = &cell.cell.text;
     let width = percent.clamp(0.0, 100.0);
-    let label = format!("{text} · {percent:.1}% of node capacity (metrics-server)");
     let color = if cell.is_cpu {
         "node-usage-cpu"
     } else {
@@ -508,7 +507,7 @@ fn used_cell(cell: TableCell) -> Element {
     };
     rsx! {
         td {
-            title: "{label}",
+            title: cell.used_text(),
             div { class: "node-usage-cell",
                 span { class: "node-usage-track",
                     span { class: "node-usage-fill {color}", style: "width: {width}%;" }

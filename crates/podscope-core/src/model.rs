@@ -130,7 +130,8 @@ impl<T: Model + ?Sized> Context<T> {
         })));
     }
 
-    /// Writes to the settings, in the order of the calls.
+    /// Writes to the settings, or does something else that is over at once, in
+    /// the order of the calls.
     pub fn save(&mut self, write: impl FnOnce() + 'static) {
         self.effects.push(Effect::Save(Box::new(write)));
     }

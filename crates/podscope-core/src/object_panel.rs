@@ -2,7 +2,7 @@
 //! the commands of the menu, and the dialogs they open.
 
 use anyhow::Result;
-use podscope_kube::portforward::{self, ForwardRequest};
+use podscope_kube::portforward::ForwardRequest;
 use podscope_kube::{manifest, related};
 
 use crate::actions::Action;
@@ -13,6 +13,7 @@ use crate::object_menu::{
     self, fetch_values, first_port, kind_of, local_port, service_forward, Command, DetailTab,
     Entry, Jump, JumpTo, ObjectRequest, ValueEntry, What,
 };
+use crate::port_forward_view;
 use crate::rows::RowView;
 use crate::workspace::AskSeed;
 
@@ -121,7 +122,8 @@ pub enum PanelRequest {
     Refresh,
 }
 
-fn describe(result: &Result<String>) -> (bool, String) {
+/// The outcome of a change, for a [`Status`].
+pub(crate) fn describe(result: &Result<String>) -> (bool, String) {
     match result {
         Ok(text) => (true, text.clone()),
         Err(e) => (false, format!("{e:#}")),
@@ -341,21 +343,7 @@ impl ObjectPanel {
         self.forwarding = None;
         let client = self.conn.client.clone();
         let cluster = self.conn.context.name.clone();
-        let started = async move {
-            let ForwardRequest {
-                namespace,
-                pod,
-                local_port,
-                pod_port,
-            } = forward;
-            let info =
-                portforward::start(&client, &cluster, &namespace, &pod, local_port, pod_port)
-                    .await?;
-            Ok(format!(
-                "Forwarding 127.0.0.1:{} → {}/{}:{}",
-                info.local_port, info.namespace, info.pod, info.pod_port
-            ))
-        };
+        let started = async move { port_forward_view::start(&client, &cluster, &forward).await };
         cx.finish(&self.conn.context.name, started, describe, |result| {
             PanelMessage::Status(Some(describe(&result)))
         });

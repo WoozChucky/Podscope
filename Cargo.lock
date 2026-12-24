@@ -8120,6 +8120,7 @@ dependencies = [
  "gpui-kit",
  "jiff 0.2.46",
  "podscope-core",
+ "podscope-integrations",
  "podscope-kube",
  "podscope-observability",
  "podscope-settings",

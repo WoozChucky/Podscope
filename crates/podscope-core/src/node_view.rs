@@ -1,6 +1,7 @@
 //! What the details of a node show.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use anyhow::Result;
 use k8s_openapi::api::core::v1::Pod;
@@ -10,6 +11,7 @@ use podscope_kube::summary::Tone;
 use podscope_observability::metrics::{self, Usage};
 use serde_json::Value;
 
+use crate::model::{Context, Model};
 use crate::rows::{self, RowView};
 
 /// Stands for a value the node does not report.
@@ -230,7 +232,7 @@ fn pod_rows_for_node(items: &[Pod], name: &str) -> Vec<RowView> {
 }
 
 /// The pods on a node, in all namespaces.
-pub async fn pods_on_node(client: &Client, name: &str) -> kube::Result<Vec<RowView>> {
+async fn pods_on_node(client: &Client, name: &str) -> kube::Result<Vec<RowView>> {
     let api: Api<Pod> = Api::all(client.clone());
     let params = ListParams::default().fields(&format!("spec.nodeName={name}"));
     let list = api.list(&params).await?;
@@ -238,10 +240,10 @@ pub async fn pods_on_node(client: &Client, name: &str) -> kube::Result<Vec<RowVi
 }
 
 /// What pods use, by namespace and name.
-pub type PodUsage = HashMap<(String, String), Usage>;
+type PodUsage = HashMap<(String, String), Usage>;
 
 /// What all pods of the cluster use now.
-pub async fn pod_usage(client: &Client) -> Result<PodUsage> {
+async fn pod_usage(client: &Client) -> Result<PodUsage> {
     let values = metrics::fetch_pods(client).await?;
     Ok(values
         .into_iter()
@@ -261,7 +263,7 @@ pub struct NodePod {
 }
 
 /// What to show of a pod from [`pods_on_node`].
-pub fn node_pod(row: &RowView, usage: &PodUsage) -> NodePod {
+fn node_pod(row: &RowView, usage: &PodUsage) -> NodePod {
     let metric = usage.get(&(row.namespace.clone(), row.name.clone()));
     NodePod {
         name: row.name.clone(),
@@ -285,9 +287,109 @@ pub fn node_pod(row: &RowView, usage: &PodUsage) -> NodePod {
     }
 }
 
+pub const POD_COLUMNS: [&str; 6] = ["Name", "Namespace", "Ready", "CPU", "Memory", "Status"];
+pub const PODS_HINT: &str = "Pods scheduled on this node, across all namespaces.";
+
+/// The pods on a node, read again and again while they are shown.
+pub struct NodePods {
+    client: Client,
+    node: String,
+    /// `None` until they were read once.
+    pods: Option<Vec<RowView>>,
+    error: Option<String>,
+    usage: PodUsage,
+    usage_error: Option<String>,
+}
+
+pub enum NodePodsMessage {
+    Pods(kube::Result<Vec<RowView>>),
+    Usage(Result<PodUsage>),
+}
+
+impl NodePods {
+    pub fn new(client: Client, node: String) -> Self {
+        Self {
+            client,
+            node,
+            pods: None,
+            error: None,
+            usage: PodUsage::new(),
+            usage_error: None,
+        }
+    }
+
+    pub fn pods(&self) -> Vec<NodePod> {
+        let pods = self.pods.iter().flatten();
+        pods.map(|row| node_pod(row, &self.usage)).collect()
+    }
+
+    pub fn error_text(&self) -> Option<String> {
+        let error = self.error.as_ref()?;
+        let earlier = match self.pods {
+            Some(_) => "Showing last successful pod list. ",
+            None => "",
+        };
+        Some(format!("{earlier}Could not load pods: {error}"))
+    }
+
+    pub fn loading_text(&self) -> Option<&'static str> {
+        let loading = self.pods.is_none() && self.error.is_none();
+        loading.then_some("Loading node pods…")
+    }
+
+    pub fn usage_text(&self) -> Option<String> {
+        let error = self.usage_error.as_ref()?;
+        Some(format!("Pod metrics unavailable: {error}"))
+    }
+
+    pub fn empty_text(&self) -> Option<&'static str> {
+        let empty = self.pods.as_ref().is_some_and(Vec::is_empty);
+        empty.then_some("No pods scheduled on this node")
+    }
+}
+
+impl Model for NodePods {
+    type Message = NodePodsMessage;
+    type Request = ();
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        const PAUSE: Duration = Duration::from_secs(15);
+        let (client, node) = (self.client.clone(), self.node.clone());
+        cx.start("pods", move |out| async move {
+            while out.send(NodePodsMessage::Pods(pods_on_node(&client, &node).await)) {
+                tokio::time::sleep(PAUSE).await;
+            }
+        });
+        let client = self.client.clone();
+        cx.start("usage", move |out| async move {
+            while out.send(NodePodsMessage::Usage(pod_usage(&client).await)) {
+                tokio::time::sleep(PAUSE).await;
+            }
+        });
+    }
+
+    fn update(&mut self, message: NodePodsMessage, _: &mut Context<Self>) {
+        match message {
+            NodePodsMessage::Pods(Ok(pods)) => {
+                self.pods = Some(pods);
+                self.error = None;
+            }
+            NodePodsMessage::Pods(Err(e)) => self.error = Some(format!("{e:#}")),
+            // Old samples are not kept: they would look like current ones.
+            NodePodsMessage::Usage(result) => {
+                (self.usage, self.usage_error) = match result {
+                    Ok(usage) => (usage, None),
+                    Err(e) => (PodUsage::new(), Some(format!("{e:#}"))),
+                };
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{conn, row};
 
     #[test]
     fn resources_preserve_unknown_values_and_missing_fields() {
@@ -374,6 +476,57 @@ mod tests {
             vec!["a", "z"]
         );
         assert!(pod_rows_for_node(&pods, "missing").is_empty());
+    }
+
+    #[test]
+    fn earlier_pods_stay_when_a_list_fails() {
+        let mut node = NodePods::new(conn().client, "node-1".into());
+        let send = |node: &mut NodePods, message| node.update(message, &mut Context::default());
+        let failed = || NodePodsMessage::Pods(Err(kube::Error::LinesCodecMaxLineLengthExceeded));
+        assert!(node.loading_text().is_some() && node.empty_text().is_none());
+        send(&mut node, failed());
+        assert_eq!(node.loading_text(), None);
+        let text = node.error_text().unwrap();
+        assert!(text.starts_with("Could not load pods: "), "{text}");
+
+        send(
+            &mut node,
+            NodePodsMessage::Pods(Ok(vec![row("shop", "web")])),
+        );
+        assert_eq!((node.error_text(), node.empty_text()), (None, None));
+        send(&mut node, failed());
+        assert_eq!(node.pods().len(), 1);
+        let text = node.error_text().unwrap();
+        assert!(text.starts_with("Showing last successful pod list. Could"));
+
+        send(&mut node, NodePodsMessage::Pods(Ok(Vec::new())));
+        assert!(node.empty_text().is_some());
+    }
+
+    #[test]
+    fn old_usage_is_not_kept() {
+        let mut node = NodePods::new(conn().client, "node-1".into());
+        let send = |node: &mut NodePods, message| node.update(message, &mut Context::default());
+        send(
+            &mut node,
+            NodePodsMessage::Pods(Ok(vec![row("shop", "web")])),
+        );
+        let usage = Usage {
+            cpu_cores: 0.5,
+            mem_bytes: 1024.0 * 1024.0,
+        };
+        let usage = PodUsage::from([(("shop".into(), "web".into()), usage)]);
+        send(&mut node, NodePodsMessage::Usage(Ok(usage)));
+        assert_ne!(node.pods()[0].cpu, "N/A");
+        send(
+            &mut node,
+            NodePodsMessage::Usage(Err(anyhow::anyhow!("gone"))),
+        );
+        assert_eq!(node.pods()[0].cpu, "N/A");
+        assert_eq!(
+            node.usage_text().as_deref(),
+            Some("Pod metrics unavailable: gone")
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@ use podscope_core::rows::RowView;
 
 use crate::charts::{history_chart, metric_label, wide_spark};
 use crate::object_details::{caption, dimmed};
-use crate::object_menu::Table;
+use crate::object_menu::Owner;
 use crate::part::Part;
 use crate::theme::colors;
 use crate::widgets::{column, loading, row, selectable};
@@ -28,7 +28,7 @@ enum Usage {
 /// Reads the numbers while it exists, which is while its tab is open.
 pub struct ObjectMetrics {
     /// Its open object is the one to show.
-    table: Table,
+    owner: Owner,
     usage: Usage,
     history: Entity<Part<ObjectHistory>>,
     _subscriptions: [Subscription; 2],
@@ -37,7 +37,7 @@ pub struct ObjectMetrics {
 impl ObjectMetrics {
     pub fn new(
         conn: &ClusterConn,
-        table: Table,
+        owner: Owner,
         kind: &str,
         object: &RowView,
         cx: &mut Context<Self>,
@@ -62,7 +62,7 @@ impl ObjectMetrics {
         };
         Self {
             _subscriptions: [seen, cx.observe(&history, |_, _, cx| cx.notify())],
-            table,
+            owner,
             usage,
             history,
         }
@@ -242,7 +242,7 @@ fn trend(trend: UsageTrend, color: LineColor, cx: &App) -> impl IntoElement {
 
 impl Render for ObjectMetrics {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = self.table.read(cx).model().panel.selected.as_ref();
+        let selected = self.owner.panel(cx).selected.as_ref();
         let Some(object) = selected else {
             return div();
         };

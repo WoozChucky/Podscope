@@ -10,15 +10,16 @@ use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use podscope_core::k8s::ClusterConn;
+use podscope_core::node_view::NodePods;
 use podscope_core::object_details::{tab_for, tabs, yaml_of, EventRow, ObjectEvents, SummaryPage};
 use podscope_core::object_menu::{DetailTab, Jump};
 use podscope_core::object_panel::PanelMessage;
-use podscope_core::resource_table::TableMessage as M;
 use podscope_core::rows::RowView;
 use podscope_kube::summary::{Card, Condition, Content, Field, State, Tone};
 use podscope_settings::{load_panel_width, save_panel_width, PanelKind};
 
-use crate::object_menu::{Table, Target};
+use crate::node_details;
+use crate::object_menu::{Owner, Target};
 use crate::object_metrics::ObjectMetrics;
 use crate::part::Part;
 use crate::theme::colors;
@@ -27,31 +28,33 @@ use crate::yaml;
 
 pub struct ObjectDetails {
     conn: ClusterConn,
-    table: Table,
+    owner: Owner,
     yaml: Entity<EditorState>,
-    /// The events, once their tab was opened.
+    /// The events, while their tab is open.
     events: Option<Entity<Part<ObjectEvents>>>,
     /// Only while their tab is open.
     metrics: Option<Entity<ObjectMetrics>>,
+    /// The pods of a node, while its summary is open.
+    node_pods: Option<Entity<Part<NodePods>>>,
     show_annotations: bool,
     width: u16,
     /// Where the mouse and the edge were when it was taken.
     drag: Option<(Pixels, Pixels)>,
-    _table: Subscription,
+    _owner: Subscription,
     _ages: Task<()>,
 }
 
 impl ObjectDetails {
     pub fn new(
         conn: ClusterConn,
-        table: Table,
+        owner: Owner,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let selected = table.read(cx).model().panel.selected.as_ref();
+        let selected = owner.panel(cx).selected.as_ref();
         let text = selected.map(|row| yaml_of(&row.object));
-        let _table = cx.observe_in(&table, window, |this, table, window, cx| {
-            let selected = table.read(cx).model().panel.selected.as_ref();
+        let _owner = owner.observe(window, cx, |this: &mut Self, window, cx| {
+            let selected = this.owner.panel(cx).selected.as_ref();
             let text = selected.map(|row| yaml_of(&row.object));
             this.yaml.update(cx, |yaml, cx| {
                 if let Some(text) = text.filter(|text| *text != yaml.value()) {
@@ -62,14 +65,15 @@ impl ObjectDetails {
         });
         Self {
             conn,
-            table,
+            owner,
             yaml: yaml::editor(text.unwrap_or_default(), true, window, cx),
             events: None,
             metrics: None,
+            node_pods: None,
             show_annotations: false,
             width: load_panel_width(PanelKind::Details),
             drag: None,
-            _table,
+            _owner,
             // Ages go on while nothing else changes.
             _ages: cx.spawn(async move |this, cx| loop {
                 cx.background_executor()
@@ -83,8 +87,7 @@ impl ObjectDetails {
     }
 
     fn send(&self, message: PanelMessage, cx: &mut Context<Self>) {
-        self.table
-            .update(cx, |table, cx| table.send(M::Panel(message), cx));
+        self.owner.send(message, cx);
     }
 
     fn resize(&mut self, width: f32, cx: &mut Context<Self>) {
@@ -181,7 +184,13 @@ impl ObjectDetails {
             .children(tabs)
     }
 
-    fn summary(&self, summary: SummaryPage, cx: &Context<Self>) -> Vec<AnyElement> {
+    /// `more` is what only this kind of object has.
+    fn summary(
+        &self,
+        summary: SummaryPage,
+        more: Vec<AnyElement>,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
         let p = colors(cx);
         let SummaryPage {
             state,
@@ -236,6 +245,7 @@ impl ObjectDetails {
             let title = part.title.to_string();
             parts.push(section(&title, cx).child(content).into_any_element());
         }
+        parts.extend(more);
         if !labels.is_empty() {
             let labels = self.tags("labels", labels, cx);
             parts.push(section("Labels", cx).child(labels).into_any_element());
@@ -452,6 +462,22 @@ impl ObjectDetails {
             })
     }
 
+    /// What the Node object says, and the pods on the node.
+    fn node(&mut self, row: &RowView, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let pods = self.node_pods.get_or_insert_with(|| {
+            let pods = NodePods::new(self.conn.client.clone(), row.name.clone());
+            let pods = cx.new(|cx| Part::new(pods, |_, (), _| {}, cx));
+            cx.observe(&pods, |_, _, cx| cx.notify()).detach();
+            pods
+        });
+        let pods = pods.clone();
+        let fields = |id, fields| self.fields(id, fields, cx).into_any_element();
+        let mut sections = node_details::sections(&row.object, fields, cx);
+        let pods = pods.read(cx).model();
+        sections.push(node_details::pods(pods, &self.conn, &self.owner, cx));
+        sections
+    }
+
     fn events(&mut self, row: &RowView, kind: &str, cx: &mut Context<Self>) -> AnyElement {
         let events = self.events.get_or_insert_with(|| {
             let events = ObjectEvents::new(self.conn.client.clone(), kind, row);
@@ -462,16 +488,7 @@ impl ObjectDetails {
         let events = events.read(cx).model();
         let p = colors(cx);
         if let Some(text) = &events.error {
-            return div()
-                .px(px(12.0))
-                .py(px(10.0))
-                .border_1()
-                .border_color(rgba(p.error))
-                .rounded(cx.theme().radius)
-                .text_size(px(12.0))
-                .text_color(rgba(p.error))
-                .child(selectable("events-error", text.clone()))
-                .into_any_element();
+            return problem("events-error", text.clone(), cx).into_any_element();
         }
         if let Some(text) = events.loading_text() {
             return loading(text, cx).into_any_element();
@@ -496,9 +513,9 @@ impl ObjectDetails {
     }
 
     fn metrics(&mut self, row: &RowView, kind: &str, cx: &mut Context<Self>) -> AnyElement {
-        let (conn, table) = (&self.conn, &self.table);
+        let (conn, owner) = (&self.conn, &self.owner);
         let metrics = self.metrics.get_or_insert_with(|| {
-            cx.new(|cx| ObjectMetrics::new(conn, table.clone(), kind, row, cx))
+            cx.new(|cx| ObjectMetrics::new(conn, owner.clone(), kind, row, cx))
         });
         metrics.clone().into_any_element()
     }
@@ -582,7 +599,7 @@ pub fn caption(text: &str, cx: &App) -> Div {
         .child(text.to_uppercase())
 }
 
-fn section(title: &str, cx: &App) -> Div {
+pub fn section(title: &str, cx: &App) -> Div {
     let title = caption(title, cx).mb(px(8.0));
     column().flex_none().mb(px(18.0)).child(title)
 }
@@ -597,7 +614,21 @@ pub fn dimmed(text: impl Into<SharedString>, cx: &App) -> Div {
         .child(text)
 }
 
-fn tone_class(tone: Tone) -> &'static str {
+/// Why something in the panel is missing.
+pub fn problem(id: &'static str, text: String, cx: &App) -> Div {
+    let p = colors(cx);
+    div()
+        .px(px(12.0))
+        .py(px(10.0))
+        .border_1()
+        .border_color(rgba(p.error))
+        .rounded(cx.theme().radius)
+        .text_size(px(12.0))
+        .text_color(rgba(p.error))
+        .child(selectable(id, text))
+}
+
+pub fn tone_class(tone: Tone) -> &'static str {
     match tone {
         Tone::Ok => "ok",
         Tone::Warning => "warning",
@@ -721,14 +752,14 @@ fn event_row(place: usize, event: &EventRow, cx: &App) -> impl IntoElement {
 impl Render for ObjectDetails {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = colors(cx);
-        let model = self.table.read(cx).model();
+        let panel = self.owner.panel(cx);
         // The table closes the panel by itself when the object is gone.
-        let Some(row) = model.panel.selected.clone() else {
+        let Some(row) = panel.selected.clone() else {
             return div();
         };
-        let (group, kind) = (model.group().to_string(), model.kind().to_string());
-        let tab = tab_for(&group, &kind, model.panel.tab);
-        let status = model.panel.status.clone().map(|(ok, text)| {
+        let (group, kind) = self.owner.kind(&row, cx);
+        let tab = tab_for(&group, &kind, panel.tab);
+        let status = panel.status.clone().map(|(ok, text)| {
             let (color, tint) = match ok {
                 true => (p.ok, p.bg_ok_tint),
                 false => (p.error_text, p.bg_err_tint),
@@ -744,16 +775,27 @@ impl Render for ObjectDetails {
                 .border_color(rgba(p.border))
                 .child(selectable("details-status", text))
         });
-        let summary = (tab == DetailTab::Summary)
-            .then(|| SummaryPage::new(&group, &kind, &row.object, model.facts(&row)));
-        let target = Target::new(&self.table, row.clone(), cx);
+        let target = Target::new(&self.owner, row.clone(), cx);
+        // What a tab reads is read again when it is opened again.
+        if tab != DetailTab::Events {
+            self.events = None;
+        }
+        if tab != DetailTab::Summary {
+            self.node_pods = None;
+        }
         if tab != DetailTab::Metrics {
             self.metrics = None;
         }
         let body = match tab {
             DetailTab::Summary => {
-                let parts = summary.map(|summary| self.summary(summary, cx));
-                let parts = parts.into_iter().flatten();
+                let facts = self.owner.facts(&row, cx);
+                let summary = SummaryPage::new(&group, &kind, &row.object, facts);
+                let is_node = (group.as_str(), kind.as_str()) == ("", "Node");
+                let more = match is_node {
+                    true => self.node(&row, cx),
+                    false => Vec::new(),
+                };
+                let parts = self.summary(summary, more, cx);
                 column().children(parts).into_any_element()
             }
             DetailTab::Yaml => Editor::new(&self.yaml)
