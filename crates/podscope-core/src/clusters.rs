@@ -1,6 +1,9 @@
 //! The cluster manager: how clusters are shown, and removing them.
 
-use crate::settings::ClusterPref;
+use std::path::{Path, PathBuf};
+
+use crate::k8s::{self, ContextInfo};
+use crate::settings::{self, ClusterPref};
 
 /// The icon color to start from when none is set.
 pub const DEFAULT_COLOR: &str = "#7aa2f7";
@@ -49,6 +52,94 @@ impl RemoveTarget {
     }
 }
 
+/// What the remove dialog shows for `context`. Reads its kubeconfig.
+pub fn remove_target(context: &ContextInfo, all: &[ContextInfo]) -> RemoveTarget {
+    let is_own = |dir: PathBuf| context.file.starts_with(dir);
+    let current = k8s::file_current_context(&context.file);
+    let others = all.iter().filter(|other| other.name != context.name);
+    let others = others.filter(|other| other.file == context.file);
+    RemoveTarget {
+        context: context.name.clone(),
+        source_label: context.file.to_string_lossy().to_string(),
+        internal: settings::kubeconfigs_dir().is_some_and(is_own),
+        is_current: current.as_deref() == Some(context.name.as_str()),
+        other_contexts: others.map(|other| other.name.clone()).collect(),
+    }
+}
+
+/// Takes a context out of its kubeconfig. Returns the added file it came from
+/// if that has no contexts any more, so that it need not be read again.
+pub fn remove_context(
+    context: &ContextInfo,
+    new_current: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    k8s::remove_context_from_kubeconfig(&context.file, &context.name, new_current)
+        .map_err(|e| format!("{e:#}"))?;
+    let is_empty = |file: &PathBuf| {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        let config = kube::config::Kubeconfig::from_yaml(&text);
+        config.map_or(true, |config| config.contexts.is_empty())
+    };
+    Ok(context.source.clone().filter(is_empty))
+}
+
+/// Says what is wrong with a pasted kubeconfig, if anything.
+pub fn check_pasted(text: &str, known: &[ContextInfo]) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("Paste a kubeconfig YAML first.".into());
+    }
+    let config = kube::config::Kubeconfig::from_yaml(text)
+        .map_err(|e| format!("Invalid kubeconfig: {e}"))?;
+    if config.contexts.is_empty() {
+        return Err("The pasted kubeconfig contains no contexts.".into());
+    }
+    let is_known = |name: &str| known.iter().any(|context| context.name == name);
+    match config.contexts.iter().find(|new| is_known(&new.name)) {
+        Some(taken) => Err(format!(
+            "There already is a context named \"{}\". Rename it in the text and add it again.",
+            taken.name
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Writes a pasted kubeconfig to the folder of the app, so that the user's own
+/// file is left alone.
+pub fn store_pasted(text: &str) -> Result<PathBuf, String> {
+    let dir = settings::kubeconfigs_dir().ok_or("Cannot determine the kubeconfigs folder.")?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let nanos = now.map(|now| now.as_nanos()).unwrap_or(0);
+    let process = std::process::id();
+    let path = dir.join(format!("{process}-{nanos}-pasted-kubeconfig.yaml"));
+    std::fs::write(&path, text.trim())
+        .map_err(|e| format!("Failed to write the kubeconfig file: {e}"))?;
+    Ok(path)
+}
+
+/// Adds kubeconfig files to those that are read.
+pub fn register_files(files: &[PathBuf]) {
+    let mut paths = settings::load_additional_kubeconfigs();
+    let known = paths.len();
+    for file in files {
+        let file = file.to_string_lossy().to_string();
+        if !paths.contains(&file) {
+            paths.push(file);
+        }
+    }
+    if paths.len() != known {
+        settings::save_additional_kubeconfigs(&paths);
+    }
+}
+
+/// Stops reading an added kubeconfig. The file is not touched.
+pub fn forget_file(file: &Path) {
+    let mut paths = settings::load_additional_kubeconfigs();
+    paths.retain(|path| Path::new(path) != file);
+    settings::save_additional_kubeconfigs(&paths);
+}
+
 /// True when the string is a `#rrggbb` hex color (what color pickers
 /// produce and the settings keep).
 fn is_hex_color(s: &str) -> bool {
@@ -71,6 +162,24 @@ mod tests {
         assert!(!is_hex_color("#7aa2f77"));
         assert!(!is_hex_color("#ggaaff"));
         assert!(!is_hex_color(""));
+    }
+
+    #[test]
+    fn a_pasted_kubeconfig_needs_new_contexts() {
+        let text = "contexts:\n- name: dev\n  context: {cluster: a, user: b}\n";
+        let known = ContextInfo {
+            name: "dev".into(),
+            namespace: None,
+            server: None,
+            source: None,
+            file: PathBuf::new(),
+        };
+        assert_eq!(check_pasted(text, &[]), Ok(()));
+        let problem = |text: &str| check_pasted(text, std::slice::from_ref(&known)).unwrap_err();
+        assert!(problem(text).contains("already is a context named \"dev\""));
+        assert!(problem("  ").starts_with("Paste"));
+        assert!(problem("contexts: []").contains("no contexts"));
+        assert!(problem("contexts: [").starts_with("Invalid"));
     }
 
     #[test]

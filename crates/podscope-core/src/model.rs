@@ -47,8 +47,8 @@ type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
 type Work<M> = Box<dyn FnOnce(Out<M>) -> Job + Send>;
 
 enum Effect<M> {
-    Start(&'static str, Work<M>),
-    Stop(&'static str),
+    Start(&'static str, u64, Work<M>),
+    Stop(&'static str, u64),
     Finish(Work<M>),
     Save(Box<dyn FnOnce()>),
 }
@@ -78,13 +78,30 @@ impl<T: Model + ?Sized> Context<T> {
     ) where
         F: Future<Output = ()> + Send + 'static,
     {
+        self.start_for(name, 0, work);
+    }
+
+    /// Like [`Context::start`], for one of several things that each have their
+    /// own work of this name.
+    pub fn start_for<F>(
+        &mut self,
+        name: &'static str,
+        id: u64,
+        work: impl FnOnce(Out<T::Message>) -> F + Send + 'static,
+    ) where
+        F: Future<Output = ()> + Send + 'static,
+    {
         let work: Work<_> = Box::new(move |out| Box::pin(work(out)));
-        self.effects.push(Effect::Start(name, work));
+        self.effects.push(Effect::Start(name, id, work));
     }
 
     /// Cancels the work of this name, if it still runs.
     pub fn stop(&mut self, name: &'static str) {
-        self.effects.push(Effect::Stop(name));
+        self.stop_for(name, 0);
+    }
+
+    pub fn stop_for(&mut self, name: &'static str, id: u64) {
+        self.effects.push(Effect::Stop(name, id));
     }
 
     /// Runs a change to `cluster` to its end, whatever becomes of the part.
@@ -135,8 +152,8 @@ impl<T: Model + ?Sized> Context<T> {
         };
         self.effects
             .extend(inner.effects.into_iter().map(|effect| match effect {
-                Effect::Start(name, work) => Effect::Start(name, outer(work)),
-                Effect::Stop(name) => Effect::Stop(name),
+                Effect::Start(name, id, work) => Effect::Start(name, id, outer(work)),
+                Effect::Stop(name, id) => Effect::Stop(name, id),
                 Effect::Finish(work) => Effect::Finish(outer(work)),
                 Effect::Save(write) => Effect::Save(write),
             }));
@@ -151,7 +168,7 @@ impl<T: Model + ?Sized> Context<T> {
     /// The names of the work that was started, for tests.
     pub fn started(&self) -> Vec<&'static str> {
         let names = self.effects.iter().filter_map(|effect| match effect {
-            Effect::Start(name, _) => Some(*name),
+            Effect::Start(name, ..) => Some(*name),
             _ => None,
         });
         names.collect()
@@ -208,7 +225,7 @@ impl<M> Inbox<M> {
 /// Runs the work of one part.
 pub struct Runner<M> {
     out: Out<M>,
-    tasks: HashMap<&'static str, AbortHandle>,
+    tasks: HashMap<(&'static str, u64), AbortHandle>,
 }
 
 impl<M: Send + 'static> Runner<M> {
@@ -249,14 +266,14 @@ impl<M: Send + 'static> Runner<M> {
     fn run<T: Model<Message = M>>(&mut self, mut cx: Context<T>) -> Vec<T::Request> {
         for effect in cx.effects.drain(..) {
             match effect {
-                Effect::Start(name, work) => {
+                Effect::Start(name, id, work) => {
                     let task = handle().spawn(work(self.out.clone())).abort_handle();
-                    if let Some(old) = self.tasks.insert(name, task) {
+                    if let Some(old) = self.tasks.insert((name, id), task) {
                         old.abort();
                     }
                 }
-                Effect::Stop(name) => {
-                    if let Some(task) = self.tasks.remove(name) {
+                Effect::Stop(name, id) => {
+                    if let Some(task) = self.tasks.remove(&(name, id)) {
                         task.abort();
                     }
                 }

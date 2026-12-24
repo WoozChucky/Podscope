@@ -21,6 +21,7 @@ pub mod integration_table;
 pub mod k8s;
 pub mod links;
 pub mod logs;
+pub mod main_window;
 pub mod markdown;
 pub mod model;
 pub mod navigation;

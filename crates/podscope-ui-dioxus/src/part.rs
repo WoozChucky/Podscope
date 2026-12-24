@@ -20,6 +20,12 @@ impl<T: Model> Clone for Part<T> {
 
 impl<T: Model> Copy for Part<T> {}
 
+impl<T: Model> PartialEq for Part<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.model == other.model
+    }
+}
+
 impl<T: Model> Part<T> {
     /// The model, to draw it. The component draws again when it changes.
     pub fn read(&self) -> ReadableRef<'_, Signal<T>> {

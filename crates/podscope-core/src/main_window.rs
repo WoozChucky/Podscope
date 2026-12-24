@@ -1,0 +1,1343 @@
+//! The main window around the pages: open clusters and their tabs, the hotbar,
+//! the dock, the palette and the dialogs about clusters.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use keyboard_types::{Code, Key, Modifiers};
+use podscope_ai as ai;
+
+use crate::clusters::{self, RemoveTarget};
+use crate::discovery::{self, NavEntry};
+use crate::dock::{Dock, DockMenuAction, DockRequest};
+use crate::k8s::{self, ClusterConn, ContextInfo, Contexts, Problem};
+use crate::links;
+use crate::model::{Context, Model};
+use crate::navigation::{HotbarCommand, TabView};
+use crate::page::Page;
+use crate::palette::{self, BuiltInShortcut, Item, ItemKind};
+use crate::rows;
+use crate::settings::{self, AiSettings, BackgroundPrompt, ClusterPref, PromptShortcut, Theme};
+use crate::workspace::{
+    restore_views, returned_windows, AskAiRequest, AskSeed, ConnState, DetachedViewState,
+    SeparateWindow, Tab, ViewCloseAction,
+};
+
+/// How many places one page of the hotbar has.
+pub const HOTBAR_BANK: usize = 8;
+
+/// A dialog of the window. At most one is open.
+#[derive(Clone, PartialEq)]
+pub enum Dialog {
+    PasteKubeconfig {
+        error: Option<String>,
+        is_busy: bool,
+    },
+    RemoveCluster {
+        target: RemoveTarget,
+        error: Option<String>,
+        is_busy: bool,
+    },
+    /// Name and color of the cluster with this context.
+    ClusterSettings(String),
+    IconColor(String),
+    BackgroundPrompts {
+        shortcuts: Vec<PromptShortcut>,
+        has_provider: bool,
+    },
+}
+
+/// The Ask AI drawer, as the window sees it.
+#[derive(Clone, Default, PartialEq)]
+pub struct Ask {
+    pub is_open: bool,
+    /// The drawer stays once it was opened, so that a reply goes on while it is
+    /// closed.
+    pub was_opened: bool,
+    /// The latest question from elsewhere in the window.
+    pub seed: Option<AskAiRequest>,
+    /// The latest question to answer without opening the drawer.
+    pub background: Option<AskAiRequest>,
+    /// Goes up each time the saved prompts are to be shown.
+    pub show_prompts: u64,
+    last_id: u64,
+}
+
+impl Ask {
+    fn open(&mut self) {
+        self.is_open = true;
+        self.was_opened = true;
+    }
+
+    fn next(&mut self, seed: AskSeed) -> Option<AskAiRequest> {
+        self.last_id += 1;
+        Some(AskAiRequest {
+            id: self.last_id,
+            message: seed.message,
+            instruction: seed.instruction,
+            resource: seed.resource,
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct MainWindow {
+    pub contexts: Vec<ContextInfo>,
+    pub problems: Vec<Problem>,
+    pub tabs: Vec<Tab>,
+    /// The place of the tab in front.
+    pub active: usize,
+    pub prefs: HashMap<String, ClusterPref>,
+    pub theme: Theme,
+    pub dock: Dock,
+    pub hotbar: Vec<Option<String>>,
+    pub shortcuts: HashMap<String, String>,
+    pub prompts: Vec<BackgroundPrompt>,
+    pub is_palette_open: bool,
+    pub dialog: Option<Dialog>,
+    pub ask: Ask,
+    hotbar_bank: usize,
+    ai_runs: usize,
+    /// The cluster to open again at the next start.
+    saved_cluster: Option<String>,
+    has_read_contexts: bool,
+}
+
+pub enum WindowMessage {
+    // Clusters
+    Contexts(Contexts),
+    OpenCluster(String),
+    SelectCluster(u64),
+    CloseCluster(u64),
+    /// Closes several tabs around the one with this id.
+    CloseClusters(u64, ViewCloseAction),
+    Connection(u64, ConnState),
+    Namespaces(u64, Vec<String>),
+    /// The kinds the cluster offers, or `None` if it did not tell.
+    Discovered(u64, ClusterConn, Option<Vec<NavEntry>>),
+    PickNamespaces(Vec<String>),
+
+    // Kubeconfigs and how clusters look
+    AskForKubeconfig,
+    PasteKubeconfig(String),
+    Pasted(Result<PathBuf, String>),
+    AddFiles(Vec<PathBuf>),
+    ForgetFile(PathBuf),
+    AskToRemove(String),
+    CanRemove(RemoveTarget),
+    /// Removes the cluster of the dialog. Another context can take over as the
+    /// current one of its file.
+    Remove(Option<String>),
+    /// The added file that has no contexts any more, if any.
+    Removed(String, Result<Option<PathBuf>, String>),
+    EditCluster(String),
+    PickColor(String),
+    Rename(String, String),
+    Color(String, Option<String>),
+    CloseDialog,
+
+    // Pages of the cluster in front. `true` is the right side, which is the
+    // only one without a split.
+    ShowPage(Page),
+    ShowViewTab(bool, Page),
+    CloseViewTab(bool, Page),
+    CloseViewTabs(bool, Page, ViewCloseAction),
+    MoveViewTab {
+        from_right: bool,
+        to_right: bool,
+        page: Page,
+    },
+    ToggleSplit,
+    FocusSide(bool),
+    /// The share of the left side, for the cluster tab with this id.
+    SplitRatio(u64, f64),
+    OpenSeparateWindow,
+    /// The window for the pages of this tab is there.
+    Separated(u64, DetachedViewState),
+    Returned(Vec<SeparateWindow>),
+
+    // Hotbar, palette and theme
+    TogglePin(String),
+    PlaceInHotbar(usize, Page),
+    ShowHotbarBank(usize),
+    SetShortcut(String, Option<String>),
+    /// Opens or closes the palette.
+    Palette(bool),
+    Run(ItemKind),
+    ToggleTheme,
+
+    // Dock
+    OpenDock(DockRequest),
+    SelectDockTab(u64),
+    CloseDockTab(u64),
+    DockMenu(DockMenuAction),
+    MinimizeDock(bool),
+    DockHeight(f64),
+
+    // Ask AI
+    OpenAsk,
+    CloseAsk,
+    ShowPrompts,
+    AskAbout(AskSeed),
+    AiRuns(usize),
+    BackgroundPrompts(Box<AiSettings>),
+    RunPrompt(String),
+    /// Runs the prompt with this id.
+    RunSavedPrompt(String),
+    /// Whether an AI provider is set up for the prompt.
+    CanRunPrompt(String, bool),
+    SavePrompt {
+        /// The prompt to change instead of adding one.
+        id: Option<String>,
+        label: String,
+        prompt: String,
+        pin: bool,
+    },
+    DeletePrompt(String),
+}
+
+pub enum WindowRequest {
+    OpenUrl(&'static str),
+    OpenWindow(Box<SeparateWindow>),
+}
+
+type Cx = Context<MainWindow>;
+use WindowMessage as M;
+
+impl MainWindow {
+    /// The window as it was left the last time.
+    pub fn from_settings() -> Self {
+        Self {
+            prefs: settings::load_cluster_prefs(),
+            theme: settings::load_theme(),
+            hotbar: settings::load_hotbar_slots(),
+            hotbar_bank: settings::load_hotbar_bank(),
+            shortcuts: settings::load_keyboard_shortcuts(),
+            prompts: settings::load_ai().background_prompts,
+            saved_cluster: settings::load_active_cluster(),
+            ..Self::default()
+        }
+    }
+
+    // ------------------------------------------------------- to draw it ---
+
+    /// The cluster in front.
+    pub fn tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+
+    /// The page to see in the active side, if any is open.
+    pub fn page(&self) -> Option<&Page> {
+        self.tab().and_then(Tab::open_page)
+    }
+
+    pub fn connection(&self) -> Option<&ClusterConn> {
+        self.tab().and_then(Tab::connection)
+    }
+
+    /// The name a cluster is shown with.
+    pub fn cluster_name(&self, context: &str) -> String {
+        clusters::display_name(context, self.prefs.get(context))
+    }
+
+    pub fn tab_views(&self) -> Vec<TabView> {
+        let views = self.tabs.iter().enumerate().map(|(place, tab)| TabView {
+            id: tab.id,
+            context: tab.context.clone(),
+            display: self.cluster_name(&tab.context),
+            color: self.prefs.get(&tab.context).and_then(|p| p.color.clone()),
+            active: place == self.active,
+        });
+        views.collect()
+    }
+
+    /// The state of each context for its dot in the sidebar.
+    pub fn cluster_states(&self) -> Vec<(String, &'static str)> {
+        let state = |context: &ContextInfo| {
+            let tab = self.tabs.iter().find(|tab| tab.context == context.name);
+            let state = match tab.map(|tab| &tab.conn) {
+                None => "unknown",
+                Some(ConnState::Connected { .. }) => "ok",
+                Some(ConnState::Failed(_)) => "error",
+                Some(_) => "notice",
+            };
+            (context.name.clone(), state)
+        };
+        self.contexts.iter().map(state).collect()
+    }
+
+    /// Whether the kinds of the cluster in front are still being looked up.
+    pub fn is_discovering(&self) -> bool {
+        self.tab().is_some_and(|tab| {
+            let is_off = matches!(tab.conn, ConnState::Disconnected | ConnState::Failed(_));
+            !tab.discovery_done && !is_off
+        })
+    }
+
+    pub fn discovery(&self) -> &[NavEntry] {
+        self.tab().map_or(&[], |tab| &tab.discovery)
+    }
+
+    pub fn commands(&self) -> Vec<Item> {
+        let contexts = self.contexts.iter().map(|context| context.name.clone());
+        let contexts: Vec<String> = contexts.collect();
+        palette::all_items(&contexts, self.discovery(), self.theme)
+    }
+
+    pub fn pinned(&self) -> Vec<String> {
+        self.hotbar.iter().flatten().cloned().collect()
+    }
+
+    pub fn is_page_pinned(&self) -> bool {
+        let key = self.page().map(palette::page_key);
+        key.is_some() && self.hotbar.contains(&key)
+    }
+
+    pub fn hotbar_banks(&self) -> usize {
+        self.hotbar.len().max(1).div_ceil(HOTBAR_BANK)
+    }
+
+    /// The part of the hotbar to see.
+    pub fn hotbar_bank(&self) -> usize {
+        self.hotbar_bank.min(self.hotbar_banks() - 1)
+    }
+
+    /// The places of the hotbar to see. What this cluster does not have keeps
+    /// its place, and can be removed.
+    pub fn hotbar_commands(&self) -> Vec<Option<HotbarCommand>> {
+        let items = self.commands();
+        let first = self.hotbar_bank() * HOTBAR_BANK;
+        let command = |place: usize| {
+            let key = self.hotbar.get(first + place)?.as_ref()?;
+            Some(self.hotbar_command(key, &items))
+        };
+        (0..HOTBAR_BANK).map(command).collect()
+    }
+
+    fn hotbar_command(&self, key: &str, items: &[Item]) -> HotbarCommand {
+        let mut command = HotbarCommand {
+            key: key.to_string(),
+            label: palette::missing_label(key),
+            icon: "?",
+            page: None,
+            prompt_id: None,
+        };
+        if let Some(id) = key.strip_prefix(PROMPT_KEY) {
+            if let Some(prompt) = self.prompts.iter().find(|prompt| prompt.id == id) {
+                command.label = prompt.label.clone();
+                command.icon = "✦";
+                command.prompt_id = Some(prompt.id.clone());
+            }
+            return command;
+        }
+        for item in items {
+            let ItemKind::Page(page) = &item.kind else {
+                continue;
+            };
+            if palette::page_key(page) == key {
+                let label = &item.label;
+                command.label = label.strip_prefix("Go to ").unwrap_or(label).to_string();
+                command.icon = item.icon;
+                command.page = Some(page.clone());
+                break;
+            }
+        }
+        command
+    }
+
+    /// Why a prompt cannot run in the background now.
+    pub fn prompt_problem(&self, has_provider: bool) -> Option<&'static str> {
+        if self.connection().is_none() {
+            Some("Connect to a cluster before starting a background AI run.")
+        } else if !has_provider {
+            Some("Configure an AI provider before starting a background run.")
+        } else if self.ai_runs > 0 {
+            Some("An AI run is already active. Stop it before starting another.")
+        } else {
+            None
+        }
+    }
+
+    /// What a key does wherever the focus is.
+    pub fn shortcut(&self, code: Code, key: Key, modifiers: Modifiers) -> Option<WindowMessage> {
+        match palette::built_in_shortcut(code, modifiers) {
+            Some(BuiltInShortcut::Palette) => return Some(M::Palette(!self.is_palette_open)),
+            Some(BuiltInShortcut::Prompts) => return Some(M::ShowPrompts),
+            None => {}
+        }
+        let chord = palette::shortcut_from_key(key, modifiers)?;
+        let (command, _) = self.shortcuts.iter().find(|(_, value)| **value == chord)?;
+        let mut items = self.commands().into_iter();
+        let item = items.find(|item| palette::item_key(&item.kind) == *command)?;
+        Some(M::Run(item.kind))
+    }
+
+    // ------------------------------------------------------- to change it ---
+
+    fn tab_mut(&mut self) -> Option<&mut Tab> {
+        self.tabs.get_mut(self.active)
+    }
+
+    fn tab_by_id(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|tab| tab.id == id)
+    }
+
+    fn read_contexts(&self, cx: &mut Cx) {
+        cx.start("contexts", |out| async move {
+            if let Some(contexts) = blocking(k8s::load_contexts).await {
+                out.send(M::Contexts(contexts));
+            }
+        });
+    }
+
+    fn set_contexts(&mut self, found: Contexts, cx: &mut Cx) {
+        self.problems = found.problems;
+        self.contexts = found.list;
+        if !self.has_read_contexts {
+            self.has_read_contexts = true;
+            let saved = self.saved_cluster.clone();
+            let first = first_cluster(saved, found.current, &self.contexts);
+            if let Some(name) = first.filter(|_| self.tabs.is_empty()) {
+                self.open_cluster(name, cx);
+            }
+            return;
+        }
+        let front = self.tab().map(|tab| tab.id);
+        let contexts = &self.contexts;
+        self.tabs.retain(|tab| {
+            let is_there = contexts.iter().any(|context| is_same(context, tab));
+            if !is_there {
+                cx.stop_for(CONNECT, tab.id);
+            }
+            is_there
+        });
+        let place = self.tabs.iter().position(|tab| Some(tab.id) == front);
+        let last = self.tabs.len().saturating_sub(1);
+        self.active = place.unwrap_or(self.active.min(last));
+    }
+
+    fn open_cluster(&mut self, name: String, cx: &mut Cx) {
+        if let Some(place) = self.tabs.iter().position(|tab| tab.context == name) {
+            self.active = place;
+            if matches!(self.tabs[place].conn, ConnState::Failed(_)) {
+                self.connect(place, cx);
+            }
+            return;
+        }
+        self.tabs.push(Tab::new(name));
+        self.active = self.tabs.len() - 1;
+        self.connect(self.active, cx);
+    }
+
+    fn connect(&mut self, place: usize, cx: &mut Cx) {
+        let tab = &mut self.tabs[place];
+        let mut contexts = self.contexts.iter();
+        let Some(context) = contexts.find(|c| c.name == tab.context).cloned() else {
+            let missing = "The context is no longer in the kubeconfig".to_string();
+            tab.conn = ConnState::Failed(missing);
+            return;
+        };
+        tab.conn = ConnState::Connecting;
+        let id = tab.id;
+        cx.start_for(CONNECT, id, move |out| async move {
+            let conn = match k8s::connect(&context).await {
+                Ok(conn) => conn,
+                Err(e) => {
+                    out.send(M::Connection(id, ConnState::Failed(format!("{e:#}"))));
+                    return;
+                }
+            };
+            out.send(M::Connection(
+                id,
+                ConnState::Connected { conn: conn.clone() },
+            ));
+            let namespaces = async {
+                if let Ok(list) = rows::list_namespaces(&conn.client).await {
+                    out.send(M::Namespaces(id, list));
+                }
+            };
+            // Without the kinds the fixed part of the sidebar still works.
+            let kinds = async {
+                let found = discovery::fetch_for_connection(&conn.client, &conn.discovery).await;
+                out.send(M::Discovered(id, conn.clone(), found.ok()));
+            };
+            tokio::join!(namespaces, kinds);
+        });
+    }
+
+    fn close_clusters(&mut self, id: u64, action: Option<ViewCloseAction>, cx: &mut Cx) {
+        let Some(place) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        let front = self.tab().map(|tab| tab.id);
+        let mut index = 0;
+        self.tabs.retain(|tab| {
+            let closes = match action {
+                None => index == place,
+                Some(ViewCloseAction::All) => true,
+                Some(ViewCloseAction::Others) => index != place,
+                Some(ViewCloseAction::Left) => index < place,
+                Some(ViewCloseAction::Right) => index > place,
+            };
+            index += 1;
+            if closes {
+                cx.stop_for(CONNECT, tab.id);
+            }
+            !closes
+        });
+        // The tab of a menu comes to the front. A closed one makes room for
+        // its neighbor.
+        let front = if action.is_some() { Some(id) } else { front };
+        let kept = self.tabs.iter().position(|tab| Some(tab.id) == front);
+        self.active = kept.unwrap_or(place.min(self.tabs.len().saturating_sub(1)));
+    }
+
+    fn change_pref(&mut self, name: String, cx: &mut Cx, change: impl FnOnce(&mut ClusterPref)) {
+        let mut pref = self.prefs.remove(&name).unwrap_or_default();
+        change(&mut pref);
+        if pref == ClusterPref::default() {
+            cx.save(move || settings::remove_cluster_pref(&name));
+        } else {
+            self.prefs.insert(name.clone(), pref.clone());
+            cx.save(move || settings::save_cluster_pref(&name, pref));
+        }
+    }
+
+    fn paste(&mut self, text: String, cx: &mut Cx) {
+        let Some(Dialog::PasteKubeconfig { error, is_busy }) = &mut self.dialog else {
+            return;
+        };
+        if *is_busy {
+            return;
+        }
+        *error = clusters::check_pasted(&text, &self.contexts).err();
+        if error.is_some() {
+            return;
+        }
+        *is_busy = true;
+        cx.start("paste", |out| async move {
+            let stored = blocking(move || clusters::store_pasted(&text)).await;
+            out.send(M::Pasted(stored.unwrap_or_else(|| Err(FAILED.into()))));
+        });
+    }
+
+    fn add_files(&mut self, files: Vec<PathBuf>, cx: &mut Cx) {
+        cx.save(move || clusters::register_files(&files));
+        self.read_contexts(cx);
+    }
+
+    fn ask_to_remove(&mut self, name: String, cx: &mut Cx) {
+        let contexts = self.contexts.clone();
+        cx.start("remove dialog", move |out| async move {
+            let target = blocking(move || {
+                let context = contexts.iter().find(|context| context.name == name)?;
+                Some(clusters::remove_target(context, &contexts))
+            });
+            if let Some(target) = target.await.flatten() {
+                out.send(M::CanRemove(target));
+            }
+        });
+    }
+
+    fn remove(&mut self, new_current: Option<String>, cx: &mut Cx) {
+        let Some(Dialog::RemoveCluster {
+            target,
+            error,
+            is_busy,
+        }) = &mut self.dialog
+        else {
+            return;
+        };
+        if *is_busy {
+            return;
+        }
+        let name = target.context.clone();
+        let Some(context) = self.contexts.iter().find(|c| c.name == name).cloned() else {
+            *error = Some("Context not found — reload and try again.".into());
+            return;
+        };
+        (*error, *is_busy) = (None, true);
+        cx.start("remove", move |out| async move {
+            let work = move || clusters::remove_context(&context, new_current.as_deref());
+            let result = blocking(work).await;
+            out.send(M::Removed(
+                name,
+                result.unwrap_or_else(|| Err(FAILED.into())),
+            ));
+        });
+    }
+
+    fn removed(&mut self, name: String, result: Result<Option<PathBuf>, String>, cx: &mut Cx) {
+        let is_shown = matches!(&self.dialog,
+            Some(Dialog::RemoveCluster { target, .. }) if target.context == name);
+        let empty_file = match result {
+            Ok(empty_file) => empty_file,
+            Err(e) => {
+                if let Some(Dialog::RemoveCluster { error, is_busy, .. }) =
+                    self.dialog.as_mut().filter(|_| is_shown)
+                {
+                    (*error, *is_busy) = (Some(e), false);
+                }
+                return;
+            }
+        };
+        if is_shown {
+            self.dialog = None;
+        }
+        if let Some(file) = empty_file {
+            cx.save(move || clusters::forget_file(&file));
+        }
+        self.change_pref(name, cx, |pref| *pref = ClusterPref::default());
+        self.read_contexts(cx);
+    }
+
+    fn save_hotbar(&mut self, cx: &mut Cx) {
+        while self.hotbar.last().is_some_and(Option::is_none) {
+            self.hotbar.pop();
+        }
+        let slots = self.hotbar.clone();
+        cx.save(move || settings::save_hotbar_slots(&slots));
+    }
+
+    fn toggle_pin(&mut self, key: String, cx: &mut Cx) {
+        let pinned = self.hotbar.iter_mut();
+        match pinned.into_iter().find(|slot| slot.as_ref() == Some(&key)) {
+            Some(slot) => *slot = None,
+            None => {
+                settings::pin_hotbar_command(&mut self.hotbar, key);
+            }
+        }
+        self.save_hotbar(cx);
+    }
+
+    fn save_prompts(&self, cx: &mut Cx) {
+        let prompts = self.prompts.clone();
+        cx.save(move || {
+            let mut ai = settings::load_ai();
+            ai.background_prompts = prompts;
+            settings::save_ai(&ai);
+        });
+    }
+
+    fn save_prompt(
+        &mut self,
+        id: Option<String>,
+        label: String,
+        prompt: String,
+        pin: bool,
+        cx: &mut Cx,
+    ) {
+        let (label, prompt) = (label.trim().to_string(), prompt.trim().to_string());
+        if label.is_empty() || prompt.is_empty() {
+            return;
+        }
+        let by_id = self.prompts.iter().position(|p| Some(&p.id) == id.as_ref());
+        let existing = by_id.or_else(|| self.prompts.iter().position(|p| p.label == label));
+        let place = existing.unwrap_or_else(|| {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let stamp = now.map(|now| now.as_nanos()).unwrap_or_default();
+            self.prompts.push(BackgroundPrompt {
+                id: format!("cmd-{stamp:x}"),
+                label: String::new(),
+                prompt: String::new(),
+            });
+            self.prompts.len() - 1
+        });
+        let saved = &mut self.prompts[place];
+        (saved.label, saved.prompt) = (label, prompt);
+        let key = format!("{PROMPT_KEY}{}", saved.id);
+        self.save_prompts(cx);
+        if pin && settings::pin_hotbar_command(&mut self.hotbar, key) {
+            self.save_hotbar(cx);
+        }
+    }
+
+    fn delete_prompt(&mut self, id: String, cx: &mut Cx) {
+        self.prompts.retain(|prompt| prompt.id != id);
+        self.save_prompts(cx);
+        let key = Some(format!("{PROMPT_KEY}{id}"));
+        for slot in self.hotbar.iter_mut().filter(|slot| **slot == key) {
+            *slot = None;
+        }
+        self.save_hotbar(cx);
+    }
+
+    fn run_command(&mut self, command: ItemKind, cx: &mut Cx) {
+        self.is_palette_open = false;
+        match command {
+            ItemKind::Page(page) => self.update(M::ShowPage(page), cx),
+            ItemKind::Cluster(name) => self.open_cluster(name, cx),
+            ItemKind::ToggleTheme => self.update(M::ToggleTheme, cx),
+            ItemKind::ToggleSplit => self.update(M::ToggleSplit, cx),
+            ItemKind::AskAi => self.ask.open(),
+            ItemKind::RunPromptInBackground => cx.start("prompts", |out| async move {
+                if let Some(ai) = blocking(settings::load_ai).await {
+                    out.send(M::BackgroundPrompts(Box::new(ai)));
+                }
+            }),
+            ItemKind::ReportProblem => cx.request(WindowRequest::OpenUrl(links::REPORT_PROBLEM)),
+            ItemKind::SuggestFeature => cx.request(WindowRequest::OpenUrl(links::SUGGEST_FEATURE)),
+        }
+    }
+
+    /// Remembers the cluster in front for the next start.
+    fn remember_cluster(&mut self, cx: &mut Cx) {
+        let front = self.tab().map(|tab| tab.context.clone());
+        if front.is_some() && front != self.saved_cluster {
+            self.saved_cluster = front.clone();
+            cx.save(move || settings::save_active_cluster(&front.unwrap_or_default()));
+        }
+    }
+}
+
+impl Model for MainWindow {
+    type Message = WindowMessage;
+    type Request = WindowRequest;
+
+    fn start(&mut self, cx: &mut Cx) {
+        self.read_contexts(cx);
+        cx.start("returned windows", |out| async move {
+            while out.send(M::Returned(returned_windows().await)) {}
+        });
+        cx.start("ai runs", |out| async move {
+            let mut last = 0;
+            loop {
+                let runs = ai::list_runs().len();
+                if runs != last && !out.send(M::AiRuns(runs)) {
+                    return;
+                }
+                last = runs;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
+    }
+
+    fn update(&mut self, message: WindowMessage, cx: &mut Cx) {
+        match message {
+            M::Contexts(found) => self.set_contexts(found, cx),
+            M::OpenCluster(name) => self.open_cluster(name, cx),
+            M::SelectCluster(id) => {
+                let place = self.tabs.iter().position(|tab| tab.id == id);
+                self.active = place.unwrap_or(self.active);
+            }
+            M::CloseCluster(id) => self.close_clusters(id, None, cx),
+            M::CloseClusters(id, action) => self.close_clusters(id, Some(action), cx),
+            M::Connection(id, conn) => {
+                if let Some(tab) = self.tab_by_id(id) {
+                    tab.conn = conn;
+                }
+            }
+            M::Namespaces(id, namespaces) => {
+                if let Some(tab) = self.tab_by_id(id) {
+                    tab.namespaces = namespaces;
+                }
+            }
+            M::Discovered(id, conn, kinds) => {
+                let tab = self.tab_by_id(id);
+                if let Some(tab) = tab.filter(|tab| tab.connection() == Some(&conn)) {
+                    tab.discovery = kinds.unwrap_or_else(|| std::mem::take(&mut tab.discovery));
+                    tab.discovery_done = true;
+                }
+            }
+            M::PickNamespaces(namespaces) => {
+                if let Some(tab) = self.tab_mut() {
+                    tab.ns_filter = namespaces;
+                }
+            }
+
+            M::AskForKubeconfig => {
+                self.dialog = Some(Dialog::PasteKubeconfig {
+                    error: None,
+                    is_busy: false,
+                });
+            }
+            M::PasteKubeconfig(text) => self.paste(text, cx),
+            M::Pasted(Ok(file)) => {
+                if matches!(self.dialog, Some(Dialog::PasteKubeconfig { .. })) {
+                    self.dialog = None;
+                }
+                self.add_files(vec![file], cx);
+            }
+            M::Pasted(Err(e)) => {
+                if let Some(Dialog::PasteKubeconfig { error, is_busy }) = &mut self.dialog {
+                    (*error, *is_busy) = (Some(e), false);
+                }
+            }
+            M::AddFiles(files) => self.add_files(files, cx),
+            M::ForgetFile(file) => {
+                cx.save(move || clusters::forget_file(&file));
+                self.read_contexts(cx);
+            }
+            M::AskToRemove(name) => self.ask_to_remove(name, cx),
+            M::CanRemove(target) => {
+                self.dialog = Some(Dialog::RemoveCluster {
+                    target,
+                    error: None,
+                    is_busy: false,
+                });
+            }
+            M::Remove(new_current) => self.remove(new_current, cx),
+            M::Removed(name, result) => self.removed(name, result, cx),
+            M::EditCluster(name) => self.dialog = Some(Dialog::ClusterSettings(name)),
+            M::PickColor(name) => self.dialog = Some(Dialog::IconColor(name)),
+            M::Rename(name, display) => self.change_pref(name, cx, |pref| {
+                pref.display_name = Some(display).filter(|display| !display.is_empty());
+            }),
+            M::Color(name, color) => self.change_pref(name, cx, |pref| pref.color = color),
+            M::CloseDialog => self.dialog = None,
+
+            M::ShowPage(page) => {
+                if let Some(tab) = self.tab_mut() {
+                    tab.visit(page);
+                }
+            }
+            M::ShowViewTab(right, page) => {
+                if let Some(tab) = self.tab_mut() {
+                    tab.activate_view_page(right, page);
+                }
+            }
+            M::CloseViewTab(right, page) => {
+                if let Some(tab) = self.tab_mut() {
+                    tab.close_view_page(right, &page);
+                }
+            }
+            M::CloseViewTabs(right, page, action) => {
+                if let Some(tab) = self.tab_mut() {
+                    tab.close_view_pages(right, &page, action);
+                }
+            }
+            M::MoveViewTab {
+                from_right,
+                to_right,
+                page,
+            } => {
+                if let Some(tab) = self.tab_mut() {
+                    tab.move_view_page(&page, from_right, to_right);
+                }
+            }
+            M::ToggleSplit => {
+                if let Some(tab) = self.tab_mut() {
+                    tab.toggle_split();
+                }
+            }
+            M::FocusSide(right) => {
+                if let Some(tab) = self.tab_mut().filter(|tab| tab.split_page.is_some()) {
+                    tab.split_active_right = right;
+                }
+            }
+            M::SplitRatio(id, ratio) => {
+                if let Some(tab) = self.tab_by_id(id) {
+                    tab.set_split_ratio(ratio);
+                }
+            }
+            M::OpenSeparateWindow => {
+                if let Some(window) = self.tab().and_then(Tab::separate_window) {
+                    cx.request(WindowRequest::OpenWindow(Box::new(window)));
+                }
+            }
+            M::Separated(id, views) => {
+                let tab = self.tab_by_id(id);
+                if let Some(tab) = tab.filter(|tab| tab.detached_views() == views) {
+                    tab.detach_view_groups();
+                }
+            }
+            M::Returned(windows) => {
+                for window in windows {
+                    self.active = restore_views(&mut self.tabs, window);
+                }
+            }
+
+            M::TogglePin(key) => self.toggle_pin(key, cx),
+            M::PlaceInHotbar(place, page) => {
+                let place = self.hotbar_bank() * HOTBAR_BANK + place;
+                let key = palette::page_key(&page);
+                if settings::place_hotbar_page(&mut self.hotbar, place, key) {
+                    self.save_hotbar(cx);
+                }
+            }
+            M::ShowHotbarBank(bank) => {
+                self.hotbar_bank = bank;
+                cx.save(move || settings::save_hotbar_bank(bank));
+            }
+            M::SetShortcut(command, shortcut) => {
+                self.shortcuts.remove(&command);
+                if let Some(shortcut) = shortcut {
+                    self.shortcuts.retain(|_, value| *value != shortcut);
+                    self.shortcuts.insert(command, shortcut);
+                }
+                let shortcuts = self.shortcuts.clone();
+                cx.save(move || settings::save_keyboard_shortcuts(&shortcuts));
+            }
+            M::Palette(is_open) => self.is_palette_open = is_open,
+            M::Run(command) => self.run_command(command, cx),
+            M::ToggleTheme => {
+                let theme = match self.theme {
+                    Theme::Dark => Theme::Light,
+                    Theme::Light => Theme::Dark,
+                };
+                self.theme = theme;
+                cx.save(move || settings::save_theme(theme));
+            }
+
+            M::OpenDock(request) => {
+                if let Some(tab) = self.tabs.get(self.active) {
+                    self.dock.open(&tab.context, request);
+                }
+            }
+            M::SelectDockTab(id) => self.dock.select(id),
+            M::CloseDockTab(id) => self.dock.close(id),
+            M::DockMenu(action) => {
+                if let Some(tab) = self.tabs.get(self.active) {
+                    self.dock.act(&tab.context, action);
+                }
+            }
+            M::MinimizeDock(is_minimized) => self.dock.is_minimized = is_minimized,
+            M::DockHeight(height) => self.dock.height = height,
+
+            M::OpenAsk => self.ask.open(),
+            M::CloseAsk => self.ask.is_open = false,
+            M::ShowPrompts => {
+                self.ask.open();
+                self.ask.show_prompts += 1;
+            }
+            M::AskAbout(seed) => {
+                self.ask.seed = self.ask.next(seed);
+                self.ask.open();
+            }
+            M::AiRuns(runs) => self.ai_runs = runs,
+            M::BackgroundPrompts(ai) => {
+                self.dialog = Some(Dialog::BackgroundPrompts {
+                    has_provider: ai::is_configured(&ai),
+                    shortcuts: ai.prompt_shortcuts,
+                });
+            }
+            M::RunSavedPrompt(id) => {
+                let prompt = self.prompts.iter().find(|prompt| prompt.id == id);
+                if let Some(prompt) = prompt.map(|prompt| prompt.prompt.clone()) {
+                    self.update(M::RunPrompt(prompt), cx);
+                }
+            }
+            M::RunPrompt(prompt) => cx.start("prompt", |out| async move {
+                if let Some(ai) = blocking(settings::load_ai).await {
+                    out.send(M::CanRunPrompt(prompt, ai::is_configured(&ai)));
+                }
+            }),
+            M::CanRunPrompt(prompt, has_provider) => {
+                let message = prompt.trim().to_string();
+                if message.is_empty() || self.prompt_problem(has_provider).is_some() {
+                    return;
+                }
+                self.ask.background = self.ask.next(AskSeed {
+                    message,
+                    instruction: None,
+                    resource: None,
+                });
+                self.ask.was_opened = true;
+                if matches!(self.dialog, Some(Dialog::BackgroundPrompts { .. })) {
+                    self.dialog = None;
+                }
+            }
+            M::SavePrompt {
+                id,
+                label,
+                prompt,
+                pin,
+            } => self.save_prompt(id, label, prompt, pin, cx),
+            M::DeletePrompt(id) => self.delete_prompt(id, cx),
+        }
+        self.remember_cluster(cx);
+    }
+}
+
+const CONNECT: &str = "connect";
+/// How the hotbar names a saved prompt, before its id.
+const PROMPT_KEY: &str = "background-prompt:";
+const FAILED: &str = "Something went wrong. Please try again.";
+
+/// Runs work that waits for files or the system. `None` if it crashed.
+async fn blocking<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+    tokio::task::spawn_blocking(work).await.ok()
+}
+
+/// The cluster to open at the start: the last one, or else the current context
+/// of the kubeconfig, or else the first.
+fn first_cluster(
+    saved: Option<String>,
+    current: Option<String>,
+    contexts: &[ContextInfo],
+) -> Option<String> {
+    let is_there = |name: &String| contexts.iter().any(|context| context.name == *name);
+    let last = saved.filter(is_there).or_else(|| current.filter(is_there));
+    last.or_else(|| contexts.first().map(|context| context.name.clone()))
+}
+
+/// Whether `context` is the one `tab` was opened for. One of the same name can
+/// be another cluster by now.
+fn is_same(context: &ContextInfo, tab: &Tab) -> bool {
+    let has_same_origin = |conn: &ClusterConn| {
+        conn.context.source == context.source && conn.context.server == context.server
+    };
+    context.name == tab.context && tab.connection().is_none_or(has_same_origin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::conn;
+
+    fn context(name: &str) -> ContextInfo {
+        ContextInfo {
+            name: name.into(),
+            namespace: None,
+            server: None,
+            source: None,
+            file: "config".into(),
+        }
+    }
+
+    fn contexts(names: &[&str]) -> WindowMessage {
+        M::Contexts(Contexts {
+            list: names.iter().copied().map(context).collect(),
+            ..Contexts::default()
+        })
+    }
+
+    /// A window with an open tab for each of these clusters.
+    fn window(names: &[&str]) -> MainWindow {
+        let mut window = MainWindow::default();
+        send(&mut window, contexts(names));
+        for name in names {
+            send(&mut window, M::OpenCluster(name.to_string()));
+        }
+        window
+    }
+
+    fn send(window: &mut MainWindow, message: WindowMessage) -> Cx {
+        let mut cx = Cx::default();
+        window.update(message, &mut cx);
+        cx
+    }
+
+    fn names(window: &MainWindow) -> Vec<&str> {
+        window.tabs.iter().map(|tab| tab.context.as_str()).collect()
+    }
+
+    fn front(window: &MainWindow) -> Option<&str> {
+        window.tab().map(|tab| tab.context.as_str())
+    }
+
+    fn connected(names: &[&str]) -> MainWindow {
+        let mut window = window(names);
+        for id in window.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>() {
+            let conn = ConnState::Connected { conn: conn() };
+            send(&mut window, M::Connection(id, conn));
+        }
+        window
+    }
+
+    #[test]
+    fn the_last_cluster_opens_first_then_the_current_context() {
+        let all = [context("dev"), context("home")];
+        let first = |saved: Option<&str>, current: Option<&str>| {
+            first_cluster(saved.map(Into::into), current.map(Into::into), &all)
+        };
+        assert_eq!(first(Some("home"), Some("dev")).as_deref(), Some("home"));
+        assert_eq!(first(Some("gone"), Some("home")).as_deref(), Some("home"));
+        assert_eq!(first(None, None).as_deref(), Some("dev"));
+        assert_eq!(first_cluster(None, None, &[]), None);
+
+        let mut window = MainWindow {
+            saved_cluster: Some("home".into()),
+            ..MainWindow::default()
+        };
+        let cx = send(&mut window, contexts(&["dev", "home"]));
+        assert_eq!(
+            (names(&window), cx.started()),
+            (vec!["home"], vec!["connect"])
+        );
+        assert!(window.is_discovering());
+    }
+
+    #[test]
+    fn a_cluster_opens_once_and_a_click_retries_a_failed_one() {
+        let mut window = window(&["a", "b"]);
+        assert!(send(&mut window, M::OpenCluster("a".into()))
+            .started()
+            .is_empty());
+        assert_eq!((window.tabs.len(), front(&window)), (2, Some("a")));
+        let id = window.tabs[0].id;
+        send(
+            &mut window,
+            M::Connection(id, ConnState::Failed("no".into())),
+        );
+        assert_eq!(window.cluster_states()[0].1, "error");
+        let cx = send(&mut window, M::OpenCluster("a".into()));
+        assert_eq!(cx.started(), ["connect"]);
+        assert!(matches!(window.tabs[0].conn, ConnState::Connecting));
+        send(&mut window, M::OpenCluster("gone".into()));
+        assert!(
+            matches!(&window.tab().unwrap().conn, ConnState::Failed(e) if e.contains("no longer"))
+        );
+    }
+
+    #[test]
+    fn closing_clusters_keeps_the_right_one_in_front() {
+        let after = |in_front: usize, closed: usize, action: Option<ViewCloseAction>| {
+            let mut window = window(&["a", "b", "c", "d"]);
+            let (front_id, id) = (window.tabs[in_front].id, window.tabs[closed].id);
+            send(&mut window, M::SelectCluster(front_id));
+            send(
+                &mut window,
+                match action {
+                    None => M::CloseCluster(id),
+                    Some(action) => M::CloseClusters(id, action),
+                },
+            );
+            (names(&window).concat(), front(&window).map(String::from))
+        };
+        let result = |left: &str, front: &str| (left.to_string(), Some(front.to_string()));
+        assert_eq!(after(2, 0, None), result("bcd", "c"));
+        assert_eq!(after(1, 1, None), result("acd", "c"));
+        assert_eq!(after(3, 3, None), result("abc", "c"));
+        assert_eq!(after(0, 2, Some(ViewCloseAction::Others)), result("c", "c"));
+        assert_eq!(after(0, 2, Some(ViewCloseAction::Left)), result("cd", "c"));
+        assert_eq!(after(3, 1, Some(ViewCloseAction::Right)), result("ab", "b"));
+        assert_eq!(
+            after(0, 1, Some(ViewCloseAction::All)),
+            (String::new(), None)
+        );
+    }
+
+    #[test]
+    fn tabs_follow_the_kubeconfig() {
+        let mut window = connected(&["dev", "b", "c"]);
+        let id = window.tabs[2].id;
+        send(&mut window, M::SelectCluster(id));
+        send(&mut window, contexts(&["c", "dev"]));
+        assert_eq!(
+            (names(&window), front(&window)),
+            (vec!["dev", "c"], Some("c"))
+        );
+        // Another cluster under a known name.
+        let mut other = context("dev");
+        other.server = Some("https://elsewhere".into());
+        let list = vec![other, context("c")];
+        let found = Contexts {
+            list,
+            ..Contexts::default()
+        };
+        send(&mut window, M::Contexts(found));
+        assert_eq!((names(&window), front(&window)), (vec!["c"], Some("c")));
+        send(&mut window, contexts(&["new"]));
+        assert_eq!((names(&window).len(), front(&window)), (0, None));
+    }
+
+    #[test]
+    fn what_a_cluster_offers_is_for_its_connection_only() {
+        let mut window = window(&["a"]);
+        let (id, old, new) = (window.tabs[0].id, conn(), conn());
+        let state = ConnState::Connected { conn: new.clone() };
+        send(&mut window, M::Connection(id, state));
+        send(&mut window, M::Discovered(id, old, Some(Vec::new())));
+        assert!(window.is_discovering());
+        send(&mut window, M::Discovered(id, new, None));
+        assert!(!window.is_discovering());
+    }
+
+    #[test]
+    fn a_pasted_kubeconfig_is_checked_stored_once_and_read() {
+        let mut window = window(&["a"]);
+        let text = "contexts:\n- name: b\n  context: {cluster: a, user: b}\n";
+        assert!(send(&mut window, M::PasteKubeconfig(text.into()))
+            .started()
+            .is_empty());
+        send(&mut window, M::AskForKubeconfig);
+        send(&mut window, M::PasteKubeconfig("nope: [".into()));
+        let error = |window: &MainWindow| match &window.dialog {
+            Some(Dialog::PasteKubeconfig { error, .. }) => error.clone(),
+            _ => panic!("the dialog is closed"),
+        };
+        assert!(error(&window).unwrap().starts_with("Invalid"));
+        let paste = |window: &mut MainWindow| {
+            send(window, M::PasteKubeconfig(text.into()))
+                .started()
+                .len()
+        };
+        assert_eq!((paste(&mut window), paste(&mut window)), (1, 0));
+        send(&mut window, M::Pasted(Err("full".into())));
+        assert_eq!(error(&window).as_deref(), Some("full"));
+        assert_eq!(paste(&mut window), 1);
+        let cx = send(&mut window, M::Pasted(Ok("b.yaml".into())));
+        assert!(window.dialog.is_none());
+        assert_eq!(cx.started(), ["contexts"]);
+    }
+
+    #[test]
+    fn a_removed_cluster_takes_its_looks_with_it() {
+        let mut window = window(&["a", "b"]);
+        send(&mut window, M::Rename("a".into(), "Alpha".into()));
+        send(&mut window, M::Color("b".into(), Some("#112233".into())));
+        assert_eq!(window.tab_views()[0].display, "Alpha");
+        let target = RemoveTarget {
+            context: "a".into(),
+            source_label: "config".into(),
+            internal: false,
+            is_current: false,
+            other_contexts: Vec::new(),
+        };
+        send(&mut window, M::CanRemove(target));
+        assert_eq!(send(&mut window, M::Remove(None)).started(), ["remove"]);
+        assert!(send(&mut window, M::Remove(None)).started().is_empty());
+        send(&mut window, M::Removed("a".into(), Err("locked".into())));
+        assert!(matches!(&window.dialog,
+            Some(Dialog::RemoveCluster { error: Some(e), is_busy: false, .. }) if e == "locked"));
+        let cx = send(&mut window, M::Removed("a".into(), Ok(None)));
+        assert_eq!(cx.started(), ["contexts"]);
+        assert!(window.dialog.is_none() && !window.prefs.contains_key("a"));
+        send(&mut window, M::Color("b".into(), None));
+        assert!(window.prefs.is_empty());
+    }
+
+    #[test]
+    fn the_hotbar_pins_swaps_and_keeps_what_is_missing() {
+        let mut window = window(&["a"]);
+        assert!(!window.is_page_pinned());
+        send(&mut window, M::TogglePin("page:overview".into()));
+        send(
+            &mut window,
+            M::TogglePin("generic:example.io/v1/Widget".into()),
+        );
+        send(&mut window, M::PlaceInHotbar(3, Page::Pods));
+        assert!(window.is_page_pinned());
+        let commands = window.hotbar_commands();
+        assert_eq!(commands[0].as_ref().unwrap().label, "Overview");
+        assert!(commands[1].as_ref().unwrap().is_missing());
+        assert_eq!(commands[3].as_ref().unwrap().page, Some(Page::Pods));
+        assert_eq!((commands.len(), window.hotbar_banks()), (HOTBAR_BANK, 1));
+        send(&mut window, M::TogglePin("page:pods".into()));
+        assert_eq!(window.hotbar.len(), 2);
+        send(&mut window, M::ShowHotbarBank(5));
+        assert_eq!(window.hotbar_bank(), 0);
+    }
+
+    #[test]
+    fn a_shortcut_belongs_to_one_command() {
+        let mut window = window(&["a"]);
+        let set = |command: &str| M::SetShortcut(command.into(), Some("Ctrl+K".into()));
+        let theme = palette::item_key(&ItemKind::ToggleTheme);
+        send(&mut window, set("other"));
+        send(&mut window, set(&theme));
+        assert_eq!(window.shortcuts.len(), 1);
+        let press = |window: &MainWindow, code, key: &str, modifiers| {
+            window.shortcut(code, Key::Character(key.into()), modifiers)
+        };
+        let ctrl = Modifiers::CONTROL;
+        assert!(matches!(
+            press(&window, Code::KeyK, "k", ctrl),
+            Some(M::Run(ItemKind::ToggleTheme))
+        ));
+        assert!(press(&window, Code::KeyK, "k", Modifiers::empty()).is_none());
+        assert!(matches!(
+            press(&window, Code::Backquote, "`", ctrl),
+            Some(M::Palette(true))
+        ));
+        send(&mut window, M::SetShortcut(theme, None));
+        assert!(press(&window, Code::KeyK, "k", ctrl).is_none());
+    }
+
+    #[test]
+    fn commands_close_the_palette_and_reach_the_window() {
+        let mut window = window(&["a"]);
+        send(&mut window, M::Palette(true));
+        send(&mut window, M::Run(ItemKind::Page(Page::Pods)));
+        assert_eq!(
+            (window.is_palette_open, window.page()),
+            (false, Some(&Page::Pods))
+        );
+        assert_eq!(window.tab().unwrap().nav_history, ["Overview", "Pods"]);
+        let mut cx = send(&mut window, M::Run(ItemKind::ReportProblem));
+        let requests = cx.take_requests();
+        assert!(
+            matches!(requests[..], [WindowRequest::OpenUrl(url)] if url == links::REPORT_PROBLEM)
+        );
+        send(&mut window, M::Run(ItemKind::AskAi));
+        send(&mut window, M::CloseAsk);
+        assert!(!window.ask.is_open && window.ask.was_opened);
+    }
+
+    #[test]
+    fn prompts_run_only_with_a_cluster_a_provider_and_no_other_run() {
+        let mut window = window(&["a"]);
+        let run = |window: &mut MainWindow, has_provider| {
+            let before = window.ask.background.clone();
+            send(window, M::CanRunPrompt(" check ".into(), has_provider));
+            window.ask.background != before
+        };
+        assert!(!run(&mut window, true));
+        let id = window.tabs[0].id;
+        send(
+            &mut window,
+            M::Connection(id, ConnState::Connected { conn: conn() }),
+        );
+        assert!(!run(&mut window, false));
+        send(&mut window, M::AiRuns(1));
+        assert!(!run(&mut window, true));
+        send(&mut window, M::AiRuns(0));
+        assert!(run(&mut window, true) && run(&mut window, true));
+        assert_eq!(window.ask.background.as_ref().unwrap().message, "check");
+        assert!(!window.ask.is_open);
+    }
+
+    #[test]
+    fn a_saved_prompt_is_changed_not_doubled_and_leaves_the_hotbar_when_deleted() {
+        let mut window = MainWindow::default();
+        let save = |id: Option<String>, label: &str, prompt: &str| M::SavePrompt {
+            id,
+            label: label.into(),
+            prompt: prompt.into(),
+            pin: true,
+        };
+        send(&mut window, save(None, "Health", " "));
+        assert!(window.prompts.is_empty());
+        send(&mut window, save(None, "Health", "one"));
+        send(&mut window, save(None, "Health", "two"));
+        let id = window.prompts[0].id.clone();
+        send(&mut window, save(Some(id.clone()), "Check", "two"));
+        assert_eq!(window.prompts.len(), 1);
+        assert_eq!(window.prompts[0].label, "Check");
+        assert_eq!(window.hotbar_commands()[0].as_ref().unwrap().label, "Check");
+        send(&mut window, M::DeletePrompt(id));
+        assert!(window.prompts.is_empty() && window.hotbar.is_empty());
+    }
+
+    #[test]
+    fn pages_move_to_a_window_of_their_own_and_back() {
+        let mut window = window(&["a"]);
+        send(&mut window, M::ShowPage(Page::Pods));
+        let mut cx = send(&mut window, M::OpenSeparateWindow);
+        assert!(cx.take_requests().is_empty(), "not connected yet");
+        let id = window.tabs[0].id;
+        send(
+            &mut window,
+            M::Connection(id, ConnState::Connected { conn: conn() }),
+        );
+        let mut cx = send(&mut window, M::OpenSeparateWindow);
+        let Some(WindowRequest::OpenWindow(mut apart)) = cx.take_requests().pop() else {
+            panic!("no window was asked for");
+        };
+        send(&mut window, M::Separated(id, apart.views.clone()));
+        assert_eq!(window.tabs[0].view_tabs, [Page::Overview]);
+        apart.views.show(true, Page::Nodes);
+        assert!(apart.views.close(true, &Page::Overview, None));
+        send(&mut window, M::Returned(vec![*apart.clone()]));
+        assert_eq!(window.tabs[0].view_tabs, [Page::Pods, Page::Nodes]);
+        send(&mut window, M::CloseCluster(id));
+        send(&mut window, M::Returned(vec![*apart]));
+        assert_eq!(
+            (front(&window), window.page()),
+            (Some("a"), Some(&Page::Nodes))
+        );
+        assert!(window.connection().is_some());
+    }
+}

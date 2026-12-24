@@ -89,3 +89,181 @@ pub enum DockMenuAction {
     CloseLeft,
     CloseRight,
 }
+
+/// All dock tabs and which one is in front. Only those of the context in front
+/// are to be seen.
+pub struct Dock {
+    pub tabs: Vec<DockTab>,
+    active_id: Option<u64>,
+    last_id: u64,
+    pub height: f64,
+    /// The tabs stay while the dock is minimized.
+    pub is_minimized: bool,
+}
+
+impl Default for Dock {
+    fn default() -> Self {
+        Self {
+            tabs: Vec::new(),
+            active_id: None,
+            last_id: 0,
+            height: 280.0,
+            is_minimized: false,
+        }
+    }
+}
+
+impl Dock {
+    pub fn visible(&self, context: &str) -> Vec<DockTab> {
+        let tabs = self.tabs.iter().filter(|tab| tab.context == context);
+        tabs.cloned().collect()
+    }
+
+    /// The tab in front, or else the first one.
+    pub fn active(&self, context: &str) -> Option<&DockTab> {
+        let mut visible = self.tabs.iter().filter(|tab| tab.context == context);
+        let active = visible.clone().find(|tab| Some(tab.id) == self.active_id);
+        active.or_else(|| visible.next())
+    }
+
+    /// Opens a tab, or shows the one that has the same content already.
+    pub fn open(&mut self, context: &str, request: DockRequest) {
+        let mut tab = DockTab::new(context, request);
+        let same = self.tabs.iter().find(|open| {
+            tab.id = open.id;
+            **open == tab
+        });
+        let id = match same {
+            Some(open) => open.id,
+            None => {
+                self.last_id += 1;
+                tab.id = self.last_id;
+                self.tabs.push(tab);
+                self.last_id
+            }
+        };
+        self.active_id = Some(id);
+        self.is_minimized = false;
+    }
+
+    pub fn select(&mut self, id: u64) {
+        self.active_id = Some(id);
+    }
+
+    pub fn close(&mut self, id: u64) {
+        self.tabs.retain(|tab| tab.id != id);
+        if self.active_id == Some(id) {
+            self.active_id = None;
+        }
+    }
+
+    pub fn act(&mut self, context: &str, action: DockMenuAction) {
+        let Some(active) = self.active(context).map(|tab| tab.id) else {
+            return;
+        };
+        self.active_id = Some(active);
+        let visible = self.visible(context).into_iter().map(|tab| tab.id);
+        let visible: Vec<u64> = visible.collect();
+        let place = visible.iter().position(|id| *id == active).unwrap_or(0);
+        for (index, id) in visible.into_iter().enumerate() {
+            let closes = match action {
+                DockMenuAction::Close => index == place,
+                DockMenuAction::CloseAll => true,
+                DockMenuAction::CloseAllOthers => index != place,
+                DockMenuAction::CloseLeft => index < place,
+                DockMenuAction::CloseRight => index > place,
+            };
+            if closes {
+                self.close(id);
+            }
+        }
+    }
+}
+
+impl DockTab {
+    fn new(context: &str, request: DockRequest) -> Self {
+        let (kind, namespace, target, kind_label, container) = match request {
+            DockRequest::Logs {
+                namespace,
+                pod,
+                container,
+            } => (DockTabKind::Logs, namespace, pod, String::new(), container),
+            DockRequest::Terminal {
+                namespace,
+                pod,
+                container,
+            } => {
+                let kind = DockTabKind::Terminal;
+                (kind, namespace, pod, String::new(), container)
+            }
+            DockRequest::Events {
+                namespace,
+                kind,
+                name,
+            } => (DockTabKind::Events, namespace, name, kind, None),
+        };
+        Self {
+            id: 0,
+            context: context.to_string(),
+            kind,
+            namespace,
+            target,
+            kind_label,
+            container,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn logs(pod: &str) -> DockRequest {
+        DockRequest::Logs {
+            namespace: "default".into(),
+            pod: pod.into(),
+            container: None,
+        }
+    }
+
+    fn ids(dock: &Dock) -> Vec<u64> {
+        dock.tabs.iter().map(|tab| tab.id).collect()
+    }
+
+    #[test]
+    fn the_same_content_opens_once_and_shows_the_dock() {
+        let mut dock = Dock::default();
+        dock.open("home", logs("a"));
+        dock.open("home", logs("b"));
+        dock.is_minimized = true;
+        dock.open("home", logs("a"));
+        assert_eq!(ids(&dock), [1, 2]);
+        assert_eq!(dock.active("home").unwrap().target, "a");
+        assert!(!dock.is_minimized);
+        dock.open("work", logs("a"));
+        assert_eq!(ids(&dock), [1, 2, 3]);
+        assert_eq!(dock.active("home").unwrap().id, 1);
+        dock.close(3);
+        assert!(dock.active("work").is_none());
+    }
+
+    #[test]
+    fn the_menu_acts_on_the_tabs_of_its_context() {
+        let left_after = |action| {
+            let mut dock = Dock::default();
+            dock.open("work", logs("other"));
+            for pod in ["a", "b", "c", "d"] {
+                dock.open("home", logs(pod));
+            }
+            dock.select(3);
+            dock.act("home", action);
+            (ids(&dock), dock.active("home").map(|tab| tab.id))
+        };
+        use DockMenuAction::*;
+        assert_eq!(left_after(Close), (vec![1, 2, 4, 5], Some(2)));
+        assert_eq!(left_after(CloseAll), (vec![1], None));
+        assert_eq!(left_after(CloseAllOthers), (vec![1, 3], Some(3)));
+        assert_eq!(left_after(CloseLeft), (vec![1, 3, 4, 5], Some(3)));
+        assert_eq!(left_after(CloseRight), (vec![1, 2, 3], Some(3)));
+    }
+}

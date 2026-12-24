@@ -1,6 +1,6 @@
 //! Podscope on the web, opened in the browser.
 
-pub use podscope_core::links::{ABOUT, REPORT_PROBLEM, SUGGEST_FEATURE};
+pub use podscope_core::links::ABOUT;
 
 use super::notice;
 

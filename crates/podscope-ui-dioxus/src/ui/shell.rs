@@ -12,7 +12,7 @@ use podscope_core::navigation::{
 pub use podscope_core::navigation::{HotbarCommand, TabView};
 use podscope_core::palette::toggle_theme_label;
 
-use crate::app::{ConnState, Page};
+use crate::app::{ConnState, Page, ViewCloseAction};
 // Alias: the navigator has its own `NavEntry` for the Flux nav tree.
 use crate::discovery::NavEntry as DiscoveryEntry;
 use crate::k8s::{ContextInfo, Problem};
@@ -40,10 +40,8 @@ pub fn TopBar(
     theme: Theme,
     on_select_tab: EventHandler<u64>,
     on_close_tab: EventHandler<u64>,
-    on_close_other_tab: EventHandler<u64>,
-    on_close_tabs_left: EventHandler<u64>,
-    on_close_tabs_right: EventHandler<u64>,
-    on_close_all_tabs: EventHandler<()>,
+    /// Close several tabs around the one with this id.
+    on_close_tabs: EventHandler<(u64, ViewCloseAction)>,
     on_open_palette: EventHandler<()>,
     on_hotbar_page: EventHandler<Page>,
     on_hotbar_prompt: EventHandler<String>,
@@ -240,10 +238,6 @@ pub fn TopBar(
                             }
                         };
                         let oncontextmenu = {
-                            let on_close_other = on_close_other_tab;
-                            let on_close_left = on_close_tabs_left;
-                            let on_close_right = on_close_tabs_right;
-                            let on_close_all = on_close_all_tabs;
                             let on_close = on_close_tab;
                             let on_settings = on_cluster_settings;
                             let on_remove = on_remove_cluster;
@@ -260,6 +254,10 @@ pub fn TopBar(
                                 let n2 = menu_name.clone();
                                 let n3 = menu_name.clone();
                                 let n4 = menu_name.clone();
+                                let close = |label, action| {
+                                    let run = move |()| on_close_tabs.call((id, action));
+                                    MenuItem::action(label, Callback::new(run))
+                                };
                                 let items = vec![
                                     MenuItem::action(
                                         "Cluster settings…",
@@ -288,22 +286,10 @@ pub fn TopBar(
                                         "Close tab",
                                         Callback::new(move |()| on_close.call(id)),
                                     ),
-                                    MenuItem::action(
-                                        "Close other tabs",
-                                        Callback::new(move |()| on_close_other.call(id)),
-                                    ),
-                                    MenuItem::action(
-                                        "Close tabs to the left",
-                                        Callback::new(move |()| on_close_left.call(id)),
-                                    ),
-                                    MenuItem::action(
-                                        "Close tabs to the right",
-                                        Callback::new(move |()| on_close_right.call(id)),
-                                    ),
-                                    MenuItem::action(
-                                        "Close all tabs",
-                                        Callback::new(move |()| on_close_all.call(())),
-                                    ),
+                                    close("Close other tabs", ViewCloseAction::Others),
+                                    close("Close tabs to the left", ViewCloseAction::Left),
+                                    close("Close tabs to the right", ViewCloseAction::Right),
+                                    close("Close all tabs", ViewCloseAction::All),
                                 ];
                                 ctx_menu_event(ev, menu, items);
                             }

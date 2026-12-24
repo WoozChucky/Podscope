@@ -507,6 +507,30 @@ pub fn connection_label(conn: &ConnState) -> &'static str {
     }
 }
 
+/// What a page shows instead of its content while there is no connection.
+pub fn connection_hint(conn: &ConnState) -> String {
+    match conn {
+        ConnState::Connecting => "Connecting to cluster…".to_string(),
+        ConnState::Failed(e) => format!("{e}. Select the cluster in the sidebar to try again."),
+        ConnState::Disconnected => {
+            "No cluster connected — select one in the navigator.".to_string()
+        }
+        ConnState::Connected { .. } => String::new(),
+    }
+}
+
+/// Title and text where a page would be if one was open.
+pub const NO_PAGE: (&str, &str) = (
+    "No page open",
+    "Choose one in the sidebar, or press Ctrl+` to search.",
+);
+
+/// Title and text of a window without an open cluster.
+pub const NO_CLUSTER: (&str, &str) = (
+    "No cluster open",
+    "Select a cluster in the navigator to open a tab.",
+);
+
 /// One row of the Background Processes panel.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProcessRow {
