@@ -39,11 +39,14 @@ pub fn PortForwardModal(
     let on_remote_input = move |ev: FormEvent| remote.set(ev.value());
 
     // Signals are Copy, so this closure reads the latest values at click time.
-    let on_apply_click =
-        move |_| match forward_request(&ns.read(), &pod.read(), &local.read(), &remote.read()) {
+    let on_apply_click = move |_| {
+        // Checked first, so that no field is borrowed while the caller runs.
+        let request = forward_request(&ns.read(), &pod.read(), &local.read(), &remote.read());
+        match request {
             Ok(request) => on_apply.call(request),
             Err(problem) => error.set(Some(problem.to_string())),
-        };
+        }
+    };
 
     let ns_value = ns.read().clone();
     let pod_value = pod.read().clone();
