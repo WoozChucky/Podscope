@@ -502,8 +502,9 @@ pub fn AssistantIcon(size: u32) -> Element {
             stroke_width: "1.8",
             stroke_linecap: "round",
             stroke_linejoin: "round",
-            path { d: "M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-7l-5 4v-4H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z" }
-            path { d: "M6.5 10.5h3l1.5-3 2 6 1.5-3h3" }
+            for d in podscope_core::object_menu::ToolIcon::Assistant.strokes() {
+                path { d: *d }
+            }
         }
     }
 }

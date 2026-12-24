@@ -4459,6 +4459,7 @@ name = "podscope-core"
 version = "0.1.2"
 dependencies = [
  "anyhow",
+ "arboard",
  "base64 0.23.1",
  "cargo-packager-updater",
  "futures",
