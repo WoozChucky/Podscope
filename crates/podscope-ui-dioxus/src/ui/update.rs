@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dioxus::prelude::*;
+use podscope_core::update_view::{self, State, BUSY};
 
 use super::links;
 use super::markdown::Markdown;
@@ -12,34 +13,16 @@ use super::notice;
 use crate::settings;
 use crate::updates::{self, Available, Progress};
 
-#[derive(Clone, Default)]
-enum State {
-    #[default]
-    Unknown,
-    Checking,
-    UpToDate,
-    Available(Available),
-    Downloading(Available, Option<u64>),
-    /// What went wrong, and the update to try again with.
-    Failed(String, Option<Available>),
-}
-
 static STATE: GlobalSignal<State> = Signal::global(State::default);
 /// Whether the card in the corner is there.
 static CARD: GlobalSignal<bool> = Signal::global(|| false);
 
-const BUSY: &str = "A change to a cluster is still running. Try again when it is done.";
-
 async fn check() {
-    if matches!(*STATE.peek(), State::Checking | State::Downloading(..)) {
+    if STATE.peek().is_busy() {
         return;
     }
     *STATE.write() = State::Checking;
-    let state = match updates::check().await {
-        Ok(Some(update)) => State::Available(update),
-        Ok(None) => State::UpToDate,
-        Err(e) => State::Failed(format!("{e:#}"), None),
-    };
+    let state = update_view::check().await;
     *STATE.write() = state;
 }
 
@@ -80,25 +63,19 @@ async fn install(update: Available) {
 #[component]
 pub fn UpdateCard() -> Element {
     use_future(|| async {
-        if updates::unsupported().is_some() || !settings::load_updates().check_on_start {
+        if !update_view::is_checked_on_start() {
             return;
         }
         check().await;
-        if let State::Available(update) = &*STATE.peek() {
-            let settings = settings::load_updates();
-            if updates::is_wanted(&update.version, &settings, &updates::today()) {
-                *CARD.write() = true;
-            }
+        if STATE.peek().is_wanted() {
+            *CARD.write() = true;
         }
     });
     if !CARD() {
         return rsx! {};
     }
-    let title = match &*STATE.read() {
-        State::Available(update)
-        | State::Downloading(update, _)
-        | State::Failed(_, Some(update)) => format!("Podscope {} is available", update.version),
-        _ => return rsx! {},
+    let Some(title) = STATE.read().card_title() else {
+        return rsx! {};
     };
     rsx! {
         div { class: "update-card", role: "status",
@@ -125,11 +102,7 @@ fn UpdateActions() -> Element {
         State::Available(update) => (update, None),
         State::Failed(error, Some(update)) => (update, Some(error)),
         State::Downloading(_, percent) => {
-            let text = match percent {
-                Some(100) => "Starting the installer…".to_string(),
-                Some(percent) => format!("Downloading… {percent}%"),
-                None => "Downloading…".to_string(),
-            };
+            let text = update_view::download_text(percent);
             return rsx! { div { class: "update-text", "{text}" } };
         }
         _ => return rsx! {},
@@ -137,7 +110,7 @@ fn UpdateActions() -> Element {
     let version = update.version.clone();
     rsx! {
         div { class: "update-text",
-            "You have {updates::VERSION}. Podscope closes to install the update and starts again. Terminals and port forwards end."
+            {update_view::install_text()}
         }
         if let Some(notes) = update.notes.clone() {
             details { class: "update-notes",
@@ -183,12 +156,7 @@ fn UpdateActions() -> Element {
 #[component]
 pub fn VersionButton() -> Element {
     let mut open = use_signal(|| false);
-    let label = match &*STATE.read() {
-        State::Available(update) if CARD() => format!("Update to {}", update.version),
-        State::Downloading(_, Some(percent)) => format!("Updating… {percent}%"),
-        State::Downloading(..) => "Updating…".to_string(),
-        _ => format!("Podscope {}", updates::VERSION),
-    };
+    let label = STATE.read().status_label(CARD());
     rsx! {
         button {
             class: "status-process-button",
@@ -216,18 +184,8 @@ fn AboutDialog(on_close: EventHandler<()>) -> Element {
     let unsupported = updates::unsupported();
     let state = STATE.read().clone();
     let checking = matches!(state, State::Checking);
-    let (text, found) = match &state {
-        State::Unknown => (None, false),
-        State::Checking => (Some("Looking for updates…".to_string()), false),
-        State::UpToDate => (Some("This is the newest version.".to_string()), false),
-        State::Failed(error, None) => (Some(error.clone()), false),
-        State::Available(update)
-        | State::Downloading(update, _)
-        | State::Failed(_, Some(update)) => (
-            Some(format!("Podscope {} is available.", update.version)),
-            true,
-        ),
-    };
+    let text = state.about_text();
+    let found = state.found().is_some();
     rsx! {
         div { class: "modal-backdrop", onclick: move |_| on_close.call(()) }
         // Focus that leaves the dialog comes back, so Escape always works.
@@ -268,16 +226,11 @@ fn AboutDialog(on_close: EventHandler<()>) -> Element {
                             settings::save_check_for_updates(ev.checked());
                         },
                     }
-                    span { class: "checkbox-label", "Look for updates on GitHub when Podscope starts" }
+                    span { class: "checkbox-label", {update_view::CHECK_ON_START} }
                 }
             }
             div { class: "about-links",
-                for (label, url) in [
-                    ("Report a problem", links::REPORT_PROBLEM),
-                    ("Suggest a feature", links::SUGGEST_FEATURE),
-                    ("Website", links::WEBSITE),
-                    ("Source code", links::SOURCE),
-                ] {
+                for (label, url) in links::ABOUT {
                     button {
                         class: "btn-link",
                         title: "{url}",
