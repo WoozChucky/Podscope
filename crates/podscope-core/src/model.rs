@@ -374,12 +374,12 @@ mod tests {
         Counter::default().update(Message::Change, &mut cx);
         assert_eq!(cx.changes(), 1);
         runner.run(cx);
-        let notices = notice::subscribe();
+        let mut notices = notice::subscribe();
         drop((runner, inbox));
         is_gone
             .recv_timeout(Duration::from_secs(5))
             .expect("the work is cancelled");
-        let notice = notices.recv_timeout(Duration::from_secs(5)).unwrap();
+        let notice = futures::executor::block_on(notices.next()).unwrap();
         assert_eq!(
             (notice.ok, notice.text.as_str()),
             (true, "dev: changed by a part that is gone")

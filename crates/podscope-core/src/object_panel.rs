@@ -11,7 +11,7 @@ use crate::k8s::ClusterConn;
 use crate::model::{Context, Model};
 use crate::object_menu::{
     self, fetch_values, first_port, kind_of, local_port, service_forward, Command, DetailTab,
-    Entry, Jump, ObjectRequest, ValueEntry, What,
+    Entry, Jump, JumpTo, ObjectRequest, ValueEntry, What,
 };
 use crate::rows::RowView;
 use crate::workspace::AskSeed;
@@ -47,6 +47,14 @@ pub struct Values {
     pub entries: Option<Result<Vec<ValueEntry>, String>>,
 }
 
+/// An object that was asked for before the rows were there.
+struct Wanted {
+    kind: String,
+    namespace: String,
+    name: String,
+    tab: DetailTab,
+}
+
 pub struct ObjectPanel {
     conn: ClusterConn,
     /// The dock and Ask AI are only in the main window.
@@ -59,6 +67,7 @@ pub struct ObjectPanel {
     pub editing: Option<Editing>,
     pub forwarding: Option<ForwardRequest>,
     pub values: Option<Values>,
+    wanted: Option<Wanted>,
     /// Counts the times the editor was asked for or cancelled, to tell the
     /// outcome for the text in it from that for an earlier one.
     edit_session: u32,
@@ -80,6 +89,9 @@ pub enum PanelMessage {
         command: Command,
     },
     Status(Status),
+    Jump(Jump),
+    /// Copy a label or annotation, and say so.
+    CopyTag(String),
     PodFound(Result<(String, String)>),
     Confirm(Action),
     CancelConfirm,
@@ -128,6 +140,7 @@ impl ObjectPanel {
             editing: None,
             forwarding: None,
             values: None,
+            wanted: None,
             edit_session: 0,
             values_session: 0,
         }
@@ -143,6 +156,67 @@ impl ObjectPanel {
             row,
             self.main_window,
         )
+    }
+
+    /// Keeps in mind which object the user came for.
+    pub(crate) fn want(&mut self, jump: JumpTo) {
+        if let JumpTo::Object {
+            kind,
+            namespace,
+            name,
+            tab,
+        } = jump
+        {
+            self.wanted = Some(Wanted {
+                kind,
+                namespace,
+                name,
+                tab,
+            });
+        }
+    }
+
+    /// Opens the details that a jump was for, once its object is in the list.
+    /// `current` tells whether `rows` are what the cluster has now, not what was
+    /// kept from an earlier visit.
+    pub(crate) fn arrive(&mut self, rows: &[RowView], current: bool) {
+        let Some(wanted) = &self.wanted else {
+            return;
+        };
+        let found = rows.iter().find(|row| {
+            // A reference does not say whether its kind is cluster-scoped.
+            let here = row.namespace.is_empty() || row.namespace == wanted.namespace;
+            here && row.name == wanted.name && kind_of(row) == wanted.kind
+        });
+        if let Some(row) = found {
+            self.tab = wanted.tab;
+            self.selected = Some(row.clone());
+        } else if current {
+            let place = match wanted.namespace.as_str() {
+                "" => String::new(),
+                namespace => format!(" of namespace {namespace}"),
+            };
+            let (kind, name) = (&wanted.kind, &wanted.name);
+            let text = format!("{kind} {name}{place} is not in this list.");
+            self.status = Some((false, text));
+        } else {
+            return;
+        }
+        self.wanted = None;
+    }
+
+    /// Shows the open object as it is in `rows`, and closes it when it is gone.
+    /// Some lists have several kinds, whose objects can share a name.
+    pub(crate) fn follow(&mut self, rows: &[RowView]) {
+        let Some(open) = &self.selected else {
+            return;
+        };
+        let same = rows.iter().find(|row| {
+            row.name == open.name
+                && row.namespace == open.namespace
+                && kind_of(row) == kind_of(open)
+        });
+        self.selected = same.cloned();
     }
 
     fn open(&mut self, row: RowView) {
@@ -307,6 +381,16 @@ impl ObjectPanel {
     }
 }
 
+impl Context<ObjectPanel> {
+    /// Takes the wish to read the table again, which is not for the window.
+    pub(crate) fn take_refresh(&mut self) -> bool {
+        let requests = self.requests_mut();
+        let before = requests.len();
+        requests.retain(|request| !matches!(request, PanelRequest::Refresh));
+        requests.len() < before
+    }
+}
+
 impl Model for ObjectPanel {
     type Message = PanelMessage;
     type Request = PanelRequest;
@@ -325,6 +409,11 @@ impl Model for ObjectPanel {
                 command,
             } => self.command(group, kind, row, command, cx),
             PanelMessage::Status(status) => self.status = status,
+            PanelMessage::Jump(jump) => cx.request(PanelRequest::Jump(jump)),
+            PanelMessage::CopyTag(tag) => {
+                self.status = Some((true, format!("Copied {tag}")));
+                cx.request(PanelRequest::Copy(tag));
+            }
             PanelMessage::PodFound(Ok((namespace, pod))) => {
                 cx.request(PanelRequest::OpenDock(DockRequest::Logs {
                     namespace,

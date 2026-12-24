@@ -5,10 +5,12 @@
 //! went.
 
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use dioxus::prelude::*;
+use futures::StreamExt;
+pub use podscope_core::notice::is_running;
+use podscope_core::notice::{subscribe, Running};
 
 #[derive(Clone, PartialEq)]
 struct Notice {
@@ -19,30 +21,6 @@ struct Notice {
 
 /// Results whose page is gone, oldest first.
 static NOTICES: GlobalSignal<Vec<Notice>> = Signal::global(Vec::new);
-
-/// How many changes have not finished yet.
-static RUNNING: AtomicUsize = AtomicUsize::new(0);
-
-/// Whether a change to a cluster would be cut off if Podscope ended now.
-pub fn is_running() -> bool {
-    RUNNING.load(Ordering::Relaxed) > 0
-}
-
-/// Counts a change as running for as long as it exists.
-struct Running;
-
-impl Running {
-    fn new() -> Self {
-        RUNNING.fetch_add(1, Ordering::Relaxed);
-        Self
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        RUNNING.fetch_sub(1, Ordering::Relaxed);
-    }
-}
 
 /// How long good news stays. Bad news stays until it is closed.
 const SHOWN: Duration = Duration::from_secs(10);
@@ -82,11 +60,7 @@ pub fn run_to_end<T: Send + 'static, A: 'static>(
         let Some((ok, text)) = text(&result) else {
             return;
         };
-        let id = show(ok, format!("{cluster}: {text}"));
-        if ok {
-            tokio::time::sleep(SHOWN).await;
-            NOTICES.write().retain(|notice| notice.id != id);
-        }
+        show_for_a_while(ok, format!("{cluster}: {text}")).await;
     });
 }
 
@@ -97,6 +71,14 @@ fn show(ok: bool, text: String) -> u64 {
     id
 }
 
+async fn show_for_a_while(ok: bool, text: String) {
+    let id = show(ok, text);
+    if ok {
+        tokio::time::sleep(SHOWN).await;
+        NOTICES.write().retain(|notice| notice.id != id);
+    }
+}
+
 /// Tells about something that went wrong and has no page of its own.
 pub fn problem(text: String) {
     show(false, text);
@@ -105,6 +87,12 @@ pub fn problem(text: String) {
 /// Shows the notices of this window.
 #[component]
 pub fn Notices() -> Element {
+    use_future(|| async {
+        let mut from_core = subscribe();
+        while let Some(notice) = from_core.next().await {
+            spawn(show_for_a_while(notice.ok, notice.text));
+        }
+    });
     let notices = NOTICES.read().clone();
     if notices.is_empty() {
         return rsx! {};
@@ -126,21 +114,5 @@ pub fn Notices() -> Element {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_change_runs_until_it_is_dropped() {
-        assert!(!is_running());
-        let first = Running::new();
-        let second = Running::new();
-        drop(first);
-        assert!(is_running());
-        drop(second);
-        assert!(!is_running());
     }
 }

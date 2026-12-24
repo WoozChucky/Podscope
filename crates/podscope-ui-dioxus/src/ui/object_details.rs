@@ -4,24 +4,23 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use anyhow::Result;
 use dioxus::prelude::*;
-use k8s_openapi::api::core::v1::Event;
-use kube::api::{Api, ListParams};
-use kube::Client;
-use podscope_kube::summary::{self, Card, Condition, Content, Field, State, Tone};
-use serde_json::Value;
+use podscope_kube::summary::{Card, Condition, Content, Field, State, Tone};
+
+use podscope_core::object_details::{
+    fetch_events_for, sum_container_quantity, tab_for, tabs, yaml_of, EventRow, SummaryPage,
+};
+use podscope_core::object_menu::{DetailTab, Entry};
+use podscope_core::object_panel::{PanelMessage, Status};
 
 use crate::k8s::ClusterConn;
 use crate::metrics;
-use crate::rows::{self, RowView};
+use crate::rows::RowView;
 use crate::settings;
 use crate::ui::context_menu::{ctx_menu_event, use_menu_ctx, MenuState};
 use crate::ui::icons::Icon;
 use crate::ui::loading::LoadingIndicator;
-use crate::ui::object_menu::{
-    copy, toolbar, DetailTab, Jump, MenuTargets, Tool, ToolIcon, ToolRun,
-};
+use crate::ui::object_menu::{toolbar, Jump, Tool, ToolIcon, ToolRun};
 use crate::ui::shell::AssistantIcon;
 use crate::ui::yaml::YamlView;
 
@@ -34,35 +33,26 @@ pub fn ObjectDetails(
     /// What the table shows of the object, for kinds without a summary of
     /// their own.
     facts: Vec<(String, String)>,
-    targets: MenuTargets,
+    /// The menu of the object, for the buttons.
+    entries: Vec<Entry>,
+    /// The tab that was asked for.
+    tab: DetailTab,
+    status: Status,
+    send: Callback<PanelMessage>,
 ) -> Element {
     let menu = use_menu_ctx();
-    let mut targets = targets;
-    let is_pod = (group.as_str(), kind.as_str()) == ("", "Pod");
     let is_node = (group.as_str(), kind.as_str()) == ("", "Node");
-    // Events have no events of their own.
-    let has_events = kind != "Event";
-    let tab = match (targets.tab)() {
-        DetailTab::Metrics if !is_pod && !is_node => DetailTab::Summary,
-        DetailTab::Events if !has_events => DetailTab::Summary,
-        tab => tab,
-    };
-    let mut tabs = vec![(DetailTab::Summary, "Summary"), (DetailTab::Yaml, "YAML")];
-    if is_pod || is_node {
-        tabs.push((DetailTab::Metrics, "Metrics"));
-    }
-    if has_events {
-        tabs.push((DetailTab::Events, "Events"));
-    }
+    let tab = tab_for(&group, &kind, tab);
+    let tabs = tabs(&group, &kind);
     let uid = row.object["metadata"]["uid"]
         .as_str()
         .unwrap_or_default()
         .to_string();
-    let tools = toolbar(&conn, &group, &kind, &row, targets);
-    let status = (targets.status)();
+    let tools = toolbar(entries, &group, &kind, &row, send);
+    let close = move |_| send.call(PanelMessage::CloseDetails);
 
     rsx! {
-        div { class: "drawer-backdrop", onclick: move |_| targets.selected.set(None) }
+        div { class: "drawer-backdrop", onclick: close }
         crate::ui::resizable_panel::ResizablePanel { kind: settings::PanelKind::Details, class: "drawer".to_string(),
             div { class: "drawer-header",
                 div { class: "drawer-title",
@@ -75,7 +65,7 @@ pub fn ObjectDetails(
                 button {
                     class: "drawer-close",
                     title: "Close",
-                    onclick: move |_| targets.selected.set(None),
+                    onclick: close,
                     "✕"
                 }
                 {tool_buttons(tools, menu)}
@@ -88,7 +78,7 @@ pub fn ObjectDetails(
                     button {
                         key: "{label}",
                         class: if this == tab { "drawer-tab active" } else { "drawer-tab" },
-                        onclick: move |_| targets.tab.set(this),
+                        onclick: move |_| send.call(PanelMessage::SelectTab(this)),
                         "{label}"
                     }
                 }
@@ -96,7 +86,7 @@ pub fn ObjectDetails(
             div { class: "drawer-body",
                 match tab {
                     DetailTab::Summary => rsx! {
-                        SummaryView { conn: conn.clone(), group, kind, row: row.clone(), facts, targets }
+                        SummaryView { conn: conn.clone(), group, kind, row: row.clone(), facts, send }
                     },
                     DetailTab::Yaml => rsx! {
                         div { class: "drawer-section",
@@ -181,22 +171,6 @@ pub fn tool_buttons(tools: Vec<Option<Tool>>, menu: MenuState) -> Element {
     }
 }
 
-/// The cells of a row with the names of their columns.
-pub fn detail_facts<C: AsRef<str>>(columns: &[C], row: &RowView) -> Vec<(String, String)> {
-    let cells = columns.iter().zip(&row.cells);
-    cells
-        .map(|(column, cell)| (column.as_ref().to_string(), cell.text.clone()))
-        .filter(|(column, _)| column != "Age")
-        .collect()
-}
-
-fn yaml_of(object: &Value) -> String {
-    if object.is_null() {
-        return "(object unavailable)".to_string();
-    }
-    serde_yaml_ng::to_string(object).unwrap_or_else(|e| format!("# {e}"))
-}
-
 // ------------------------------------------------------------- summary ---
 
 fn tone_class(tone: Tone) -> &'static str {
@@ -208,17 +182,6 @@ fn tone_class(tone: Tone) -> &'static str {
     }
 }
 
-/// Labels or annotations. The copy of the manifest that `kubectl apply` keeps
-/// for itself is left out.
-fn pairs(object: &Value, field: &str) -> Vec<(String, String)> {
-    let map = object["metadata"][field].as_object();
-    map.into_iter()
-        .flatten()
-        .filter(|(key, _)| *key != "kubectl.kubernetes.io/last-applied-configuration")
-        .map(|(key, value)| (key.clone(), value.as_str().unwrap_or_default().to_string()))
-        .collect()
-}
-
 #[component]
 fn SummaryView(
     conn: ClusterConn,
@@ -226,7 +189,7 @@ fn SummaryView(
     kind: String,
     row: RowView,
     facts: Vec<(String, String)>,
-    targets: MenuTargets,
+    send: Callback<PanelMessage>,
 ) -> Element {
     // Ages go on while nothing else changes.
     let mut tick = use_signal(|| 0u32);
@@ -239,41 +202,18 @@ fn SummaryView(
     tick.read();
 
     let object = &row.object;
-    let summary = summary::of(&group, &kind, object);
+    let SummaryPage {
+        state,
+        facts,
+        sections,
+        about,
+        labels,
+        annotations,
+    } = SummaryPage::new(&group, &kind, object, facts);
     let is_node = (group.as_str(), kind.as_str()) == ("", "Node");
-    let state = summary.state.clone();
-    let is_said = |value: &String| {
-        let state = state.as_ref();
-        state.is_some_and(|s| *value == s.reason || *value == s.text)
-    };
-    let facts: Vec<Field> = facts
-        .into_iter()
-        .filter(|(_, value)| {
-            let empty = matches!(value.as_str(), "" | "-" | "—");
-            !summary.known_kind && !empty && !is_said(value)
-        })
-        .map(|(label, value)| Field {
-            label,
-            value,
-            link: None,
-            exact: String::new(),
-        })
-        .collect();
-    let about = summary::about(object);
-    let labels: Vec<String> = pairs(object, "labels")
-        .into_iter()
-        .map(|(key, value)| {
-            if value.is_empty() {
-                key
-            } else {
-                format!("{key}={value}")
-            }
-        })
-        .collect();
-    let annotations = pairs(object, "annotations");
 
     rsx! {
-        if let Some(State { tone, text, reason }) = summary.state {
+        if let Some(State { tone, text, reason }) = state {
             div { class: "sum-state {tone_class(tone)}",
                 span { class: "status-dot {tone_class(tone)}" }
                 div {
@@ -287,19 +227,19 @@ fn SummaryView(
         if !facts.is_empty() {
             div { class: "drawer-section",
                 div { class: "drawer-section-title", "Overview" }
-                Fields { fields: facts, conn: conn.clone(), targets }
+                Fields { fields: facts, conn: conn.clone(), send }
             }
         }
-        for section in summary.sections {
+        for section in sections {
             div { key: "{section.title}", class: "drawer-section",
                 div { class: "drawer-section-title", "{section.title}" }
                 match section.content {
                     Content::Fields(fields) => rsx! {
-                        Fields { fields, conn: conn.clone(), targets }
+                        Fields { fields, conn: conn.clone(), send }
                     },
                     Content::Cards(cards) => rsx! {
                         for card in cards {
-                            CardView { key: "{card.title}", card, conn: conn.clone(), targets }
+                            CardView { key: "{card.title}", card, conn: conn.clone(), send }
                         }
                     },
                     Content::Conditions(conditions) => rsx! {
@@ -322,7 +262,7 @@ fn SummaryView(
                                         tr { key: "{index}",
                                             for (column, field) in cells.into_iter().enumerate() {
                                                 td { key: "{column}",
-                                                    FieldValue { field, conn: conn.clone(), targets }
+                                                    FieldValue { field, conn: conn.clone(), send }
                                                 }
                                             }
                                         }
@@ -332,7 +272,7 @@ fn SummaryView(
                         }
                     },
                     Content::Tags(tags) => rsx! {
-                        Tags { tags, targets }
+                        Tags { tags, send }
                     },
                 }
             }
@@ -348,12 +288,12 @@ fn SummaryView(
         if !labels.is_empty() {
             div { class: "drawer-section",
                 div { class: "drawer-section-title", "Labels" }
-                Tags { tags: labels, targets }
+                Tags { tags: labels, send }
             }
         }
         div { class: "drawer-section",
             div { class: "drawer-section-title", "About" }
-            Fields { fields: about, conn: conn.clone(), targets }
+            Fields { fields: about, conn: conn.clone(), send }
         }
         if !annotations.is_empty() {
             details { class: "drawer-section sum-more",
@@ -370,13 +310,13 @@ fn SummaryView(
 }
 
 #[component]
-fn Fields(fields: Vec<Field>, conn: ClusterConn, targets: MenuTargets) -> Element {
+fn Fields(fields: Vec<Field>, conn: ClusterConn, send: Callback<PanelMessage>) -> Element {
     rsx! {
         dl { class: "sum-fields",
             for (index, field) in fields.into_iter().enumerate() {
                 Fragment { key: "{index}",
                     dt { "{field.label}" }
-                    dd { FieldValue { field, conn: conn.clone(), targets } }
+                    dd { FieldValue { field, conn: conn.clone(), send } }
                 }
             }
         }
@@ -385,7 +325,7 @@ fn Fields(fields: Vec<Field>, conn: ClusterConn, targets: MenuTargets) -> Elemen
 
 /// A value, which leads to the object it names if there is a page for it.
 #[component]
-fn FieldValue(field: Field, conn: ClusterConn, targets: MenuTargets) -> Element {
+fn FieldValue(field: Field, conn: ClusterConn, send: Callback<PanelMessage>) -> Element {
     let jump = field.link.as_ref().and_then(|to| {
         Jump::to_object(
             &to.group,
@@ -406,7 +346,7 @@ fn FieldValue(field: Field, conn: ClusterConn, targets: MenuTargets) -> Element 
                 button {
                     class: "sum-link",
                     title: "{title}",
-                    onclick: move |_| targets.on_jump.call(jump.clone()),
+                    onclick: move |_| send.call(PanelMessage::Jump(jump.clone())),
                     "{field.value}"
                 }
             }
@@ -418,7 +358,7 @@ fn FieldValue(field: Field, conn: ClusterConn, targets: MenuTargets) -> Element 
 }
 
 #[component]
-fn CardView(card: Card, conn: ClusterConn, targets: MenuTargets) -> Element {
+fn CardView(card: Card, conn: ClusterConn, send: Callback<PanelMessage>) -> Element {
     let tone = card.state.as_ref().map_or("", |s| tone_class(s.tone));
     rsx! {
         div { class: "sum-card {tone}",
@@ -433,7 +373,7 @@ fn CardView(card: Card, conn: ClusterConn, targets: MenuTargets) -> Element {
                     div { class: "sum-card-reason", "{state.reason}" }
                 }
             }
-            Fields { fields: card.fields, conn, targets }
+            Fields { fields: card.fields, conn, send }
         }
     }
 }
@@ -471,8 +411,7 @@ fn ConditionView(condition: Condition) -> Element {
 }
 
 #[component]
-fn Tags(tags: Vec<String>, targets: MenuTargets) -> Element {
-    let mut status = targets.status;
+fn Tags(tags: Vec<String>, send: Callback<PanelMessage>) -> Element {
     rsx! {
         div { class: "sum-tags",
             for tag in tags {
@@ -480,9 +419,9 @@ fn Tags(tags: Vec<String>, targets: MenuTargets) -> Element {
                     key: "{tag}",
                     class: "sum-tag",
                     title: "Copy {tag}",
-                    onclick: move |_| match copy(tag.clone(), false) {
-                        Ok(()) => status.set(Some((true, format!("Copied {tag}")))),
-                        Err(e) => status.set(Some((false, e))),
+                    onclick: {
+                        let tag = tag.clone();
+                        move |_| send.call(PanelMessage::CopyTag(tag.clone()))
                     },
                     "{tag}"
                 }
@@ -492,63 +431,6 @@ fn Tags(tags: Vec<String>, targets: MenuTargets) -> Element {
 }
 
 // -------------------------------------------------------------- events ---
-
-/// One row of the drawer's Events tab (a status dot, the message summary, a repeat count and an age).
-#[derive(Clone)]
-struct EventRow {
-    warning: bool,
-    reason: String,
-    message: String,
-    count: i32,
-    age: String,
-}
-
-/// Whether an event is about an object. The UID tells it apart from an earlier
-/// object of the same name, but some components leave it out or, like the
-/// kubelet for nodes, fill in the name.
-fn is_about(ev: &Event, kind: &str, name: &str, namespace: &str, uid: &str) -> bool {
-    let on = &ev.involved_object;
-    let on_uid = on.uid.as_deref().unwrap_or_default();
-    if !uid.is_empty() && on_uid == uid {
-        return true;
-    }
-    (uid.is_empty() || on_uid.is_empty() || on_uid == name)
-        && on.kind.as_deref() == Some(kind)
-        && on.name.as_deref() == Some(name)
-        && (namespace.is_empty() || on.namespace.as_deref() == Some(namespace))
-}
-
-/// The events about an object, newest first.
-async fn fetch_events_for(
-    client: &Client,
-    kind: &str,
-    name: &str,
-    namespace: &str,
-    uid: &str,
-) -> Result<Vec<EventRow>> {
-    let api: Api<Event> = Api::all(client.clone());
-    let params = ListParams::default().fields(&format!("involvedObject.name={name}"));
-    let list = api.list(&params).await?;
-    let mut rows: Vec<(Option<i64>, EventRow)> = list
-        .items
-        .iter()
-        .filter(|ev| is_about(ev, kind, name, namespace, uid))
-        .map(|ev| {
-            let seen = crate::cluster_issues::last_seen(ev);
-            let row = EventRow {
-                warning: ev.type_.as_deref() == Some("Warning"),
-                reason: ev.reason.clone().unwrap_or_default(),
-                message: ev.message.clone().unwrap_or_default(),
-                count: ev.count.unwrap_or(0),
-                age: rows::format_age(seen),
-            };
-            (seen, row)
-        })
-        .collect();
-    // Newest first.
-    rows.sort_by_key(|row| std::cmp::Reverse(row.0));
-    Ok(rows.into_iter().map(|(_, r)| r).collect())
-}
 
 /// Events of one resource: events whose involvedObject matches it, refreshed
 /// on a timer while visible. Shown in the detail drawer's Events
@@ -633,38 +515,6 @@ pub fn ObjectEvents(
             }
         }
     }
-}
-
-/// Sum one resource quantity (`requests`/`limits` × `cpu`/`memory`) over all
-/// containers of a pod; `None` when no container sets it. Used to show the
-/// pod's schedulable footprint next to its live usage in the Metrics tab.
-fn sum_container_quantity(
-    row: &RowView,
-    field: &str,
-    res: &str,
-    parse: fn(&str) -> Option<f64>,
-) -> Option<f64> {
-    let containers = row
-        .object
-        .get("spec")
-        .and_then(|s| s.get("containers"))
-        .and_then(Value::as_array)?;
-    let mut total = 0.0;
-    let mut found = false;
-    for c in containers {
-        if let Some(q) = c
-            .get("resources")
-            .and_then(|r| r.get(field))
-            .and_then(|m| m.get(res))
-            .and_then(Value::as_str)
-        {
-            if let Some(v) = parse(q) {
-                total += v;
-                found = true;
-            }
-        }
-    }
-    found.then_some(total)
 }
 
 /// Samples kept for the Metrics-tab sparklines (15s polls, up to 15 minutes).
@@ -768,30 +618,5 @@ fn DrawerMetrics(
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn events_are_matched_by_uid_or_by_name_without_one() {
-        let event = |uid: Option<&str>| -> Event {
-            let mut event = Event::default();
-            event.involved_object.kind = Some("Node".into());
-            event.involved_object.name = Some("n1".into());
-            event.involved_object.uid = uid.map(String::from);
-            event
-        };
-        let about = |uid: Option<&str>| is_about(&event(uid), "Node", "n1", "", "u1");
-        assert!(about(Some("u1")));
-        assert!(about(None));
-        // The kubelet reports the name of the node as its UID.
-        assert!(about(Some("n1")));
-        // An earlier object of the same name.
-        assert!(!about(Some("u0")));
-        assert!(!is_about(&event(None), "Pod", "n1", "", "u1"));
-        assert!(!is_about(&event(None), "Node", "n2", "", "u1"));
     }
 }

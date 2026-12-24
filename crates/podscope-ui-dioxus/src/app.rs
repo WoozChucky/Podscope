@@ -21,9 +21,10 @@ use crate::ui::cost_page::CostMonitoringPage;
 use crate::ui::dock::{
     DockMenuAction, DockMinimizedBar, DockPanel, DockRequest, DockTab, DockTabKind,
 };
-use crate::ui::eso_pages::{EsoDashboardPage, EsoListPage};
-use crate::ui::flux_pages::{FluxDashboardPage, FluxListPage};
+use crate::ui::eso_pages::EsoDashboardPage;
+use crate::ui::flux_pages::FluxDashboardPage;
 use crate::ui::helm_releases::HelmReleasesPage;
+use crate::ui::integration_list::IntegrationListPage;
 use crate::ui::links;
 use crate::ui::loading::LoadingIndicator;
 use crate::ui::metrics_page::MetricsPage;
@@ -37,6 +38,7 @@ use crate::ui::resource_list::ResourceListPage;
 use crate::ui::shell::{
     use_window_title, CaptionBar, CaptionSpace, HotbarCommand, Sidebar, StatusBar, TabView, TopBar,
 };
+use podscope_core::integration_table::Source;
 
 /// App stylesheet, embedded so plain `cargo run` works without a dev server.
 pub const STYLE: &str = include_str!("../assets/main.css");
@@ -349,10 +351,10 @@ fn ClusterPageView(
                 }
             },
             other => rsx! {
-                FluxListPage {
+                IntegrationListPage {
                     key: "{page_key}",
                     conn,
-                    view: other,
+                    source: Source::Flux(other),
                     pane_key: pane_key.clone(),
                     ns_filter,
                     on_jump,
@@ -370,10 +372,10 @@ fn ClusterPageView(
                 }
             },
             other => rsx! {
-                EsoListPage {
+                IntegrationListPage {
                     key: "{page_key}",
                     conn,
-                    view: other,
+                    source: Source::ExternalSecrets(other),
                     pane_key: pane_key.clone(),
                     ns_filter,
                     on_jump,

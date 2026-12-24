@@ -22,7 +22,7 @@ use crate::cluster_issues;
 use crate::discovery::DiscoveryCache;
 use crate::k8s::ClusterConn;
 use crate::model::{Context, Model, Out};
-use crate::object_menu::{kind_of, DetailTab, JumpTo};
+use crate::object_menu::JumpTo;
 use crate::object_panel::{ObjectPanel, PanelMessage, PanelRequest};
 use crate::page::Page;
 use crate::rows::{self, CellView, KindSpec, RowView};
@@ -128,6 +128,7 @@ pub struct TableCell<'a> {
     pub cell: Cow<'a, CellView>,
     /// For the CPU and memory of a node: how much of it is used, in percent.
     pub used: Option<f64>,
+    pub is_cpu: bool,
 }
 
 /// An entry of the list of columns to choose from.
@@ -137,14 +138,6 @@ pub struct ColumnChoice {
     pub shown: bool,
     pub can_move_up: bool,
     pub can_move_down: bool,
-}
-
-/// An object that was asked for before the rows were there.
-struct Wanted {
-    kind: String,
-    namespace: String,
-    name: String,
-    tab: DetailTab,
 }
 
 pub struct ResourceTable {
@@ -179,7 +172,6 @@ pub struct ResourceTable {
     shown: Vec<usize>,
     insights: Option<Insights>,
     outdated: bool,
-    wanted: Option<Wanted>,
 
     checked: HashSet<Key>,
     pub asking_to_delete: bool,
@@ -280,7 +272,6 @@ impl ResourceTable {
             shown: Vec::new(),
             insights: None,
             outdated: true,
-            wanted: None,
             checked: HashSet::new(),
             asking_to_delete: false,
             deleting: false,
@@ -427,6 +418,7 @@ impl ResourceTable {
                 usage.filter(|_| self.page == Page::Nodes && matches!(name, "CPU" | "Memory"));
             Some(TableCell {
                 cell: self.cell(row, usage, index)?,
+                is_cpu: name == "CPU",
                 used: used.and_then(|usage| node_metric_percent(name, usage, &row.object)),
             })
         })
@@ -589,33 +581,6 @@ impl ResourceTable {
         compute_insights(&shown, total, &self.warned)
     }
 
-    /// Opens the details that a jump was for, once its object is in the list.
-    fn arrive(&mut self) {
-        let Some(wanted) = &self.wanted else {
-            return;
-        };
-        let found = self.rows.iter().find(|row| {
-            // A reference does not say whether its kind is cluster-scoped.
-            let here = row.namespace.is_empty() || row.namespace == wanted.namespace;
-            here && row.name == wanted.name && kind_of(row) == wanted.kind
-        });
-        if let Some(row) = found {
-            self.panel.tab = wanted.tab;
-            self.panel.selected = Some(row.clone());
-        } else if self.fresh {
-            let place = match wanted.namespace.as_str() {
-                "" => String::new(),
-                namespace => format!(" of namespace {namespace}"),
-            };
-            let (kind, name) = (&wanted.kind, &wanted.name);
-            let text = format!("{kind} {name}{place} is not in this list.");
-            self.panel.status = Some((false, text));
-        } else {
-            return;
-        }
-        self.wanted = None;
-    }
-
     fn take_rows(&mut self, delta: RowDelta) {
         let touched = match &delta {
             RowDelta::Upsert(row) => Some(key_of(row)),
@@ -635,13 +600,9 @@ impl ResourceTable {
         };
         self.conn.cache.apply(&self.page, delta.clone());
         watch::apply_delta(&mut self.rows, &self.page, delta);
-        // The open details follow their object, and close when it is gone.
-        if let Some(open) = &self.panel.selected {
-            let key = key_of(open);
-            if touched.is_none_or(|touched| touched == key) {
-                let row = self.rows.iter().find(|row| key_of(row) == key);
-                self.panel.selected = row.cloned();
-            }
+        let open = self.panel.selected.as_ref().map(key_of);
+        if open.is_some() && (touched.is_none() || touched == open) {
+            self.panel.follow(&self.rows);
         }
     }
 
@@ -760,27 +721,23 @@ impl ResourceTable {
 
     fn panel_update(&mut self, message: PanelMessage, cx: &mut Context<Self>) {
         let mut refresh = false;
-        cx.part(TableMessage::Panel, TableRequest, |inner| {
-            self.panel.update(message, inner);
-            inner.requests_mut().retain(|request| {
-                let is_refresh = matches!(request, PanelRequest::Refresh);
-                refresh |= is_refresh;
-                !is_refresh
-            });
-        });
+        cx.part(
+            TableMessage::Panel,
+            |request| request,
+            |inner| {
+                self.panel.update(message, inner);
+                refresh = inner.take_refresh();
+            },
+        );
         if refresh {
             self.follow_rows(cx);
         }
     }
 }
 
-/// The table asks the window only for what its panel does.
-#[derive(Clone, Debug)]
-pub struct TableRequest(pub PanelRequest);
-
 impl Model for ResourceTable {
     type Message = TableMessage;
-    type Request = TableRequest;
+    type Request = PanelRequest;
 
     fn start(&mut self, cx: &mut Context<Self>) {
         self.follow_rows(cx);
@@ -826,19 +783,7 @@ impl Model for ResourceTable {
                 self.panel.selected = None;
                 self.only = Some((what, members));
             }
-            M::Arrive(JumpTo::Object {
-                kind,
-                namespace,
-                name,
-                tab,
-            }) => {
-                self.wanted = Some(Wanted {
-                    kind,
-                    namespace,
-                    name,
-                    tab,
-                });
-            }
+            M::Arrive(jump) => self.panel.want(jump),
             M::Namespaces(namespaces) => self.namespaces = namespaces,
             M::Filter(text) => self.filter = text,
             M::ShowAll => self.only = None,
@@ -947,7 +892,7 @@ impl Model for ResourceTable {
     }
 
     fn settle(&mut self) {
-        self.arrive();
+        self.panel.arrive(&self.rows, self.fresh);
         if std::mem::take(&mut self.outdated) {
             self.shown = self.find_shown();
             self.insights = self.find_insights();
@@ -1429,7 +1374,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::object_menu::{Command, What};
+    use crate::object_menu::{Command, DetailTab, What};
     use crate::test_support::{conn, row};
 
     fn table(page: Page) -> ResourceTable {
@@ -1537,7 +1482,7 @@ mod tests {
     #[test]
     fn usage_is_shown_found_and_sorted_by_value() {
         let mut table = pods();
-        assert_eq!(table.metrics_text().unwrap().0, false);
+        assert!(!table.metrics_text().unwrap().0);
         let usage = |cpu_cores| Usage {
             cpu_cores,
             mem_bytes: 1024.0,

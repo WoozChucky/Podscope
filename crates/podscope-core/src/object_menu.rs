@@ -739,6 +739,54 @@ impl IconName {
     }
 }
 
+/// What a button of the details does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToolAction {
+    Run(Command),
+    /// Opens a menu with these.
+    Choose(Vec<(String, Command)>),
+}
+
+/// A button of the details of an object.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolButton {
+    pub icon: ToolIcon,
+    pub label: String,
+    /// The label, and what one should know before clicking.
+    pub tip: String,
+    pub danger: bool,
+    pub action: ToolAction,
+}
+
+/// The buttons for an object of `kind` with this menu, with `None` between
+/// groups. Asking the assistant comes first and deleting last.
+pub fn tool_buttons(menu: Vec<Entry>, kind: &str) -> Vec<Option<ToolButton>> {
+    let button = |entry: Entry| {
+        let (label, command, action) = match entry {
+            Entry::Item(label, command) => (label, command.clone(), ToolAction::Run(command)),
+            Entry::Submenu(label, items) => {
+                let (_, first) = items.first()?.clone();
+                (label, first, ToolAction::Choose(items))
+            }
+            Entry::Separator => return None,
+        };
+        let label = label.trim_end_matches('…').to_string();
+        let tip = match tool_hint(&command, kind) {
+            "" => label.clone(),
+            hint => format!("{label}: {hint}"),
+        };
+        Some(ToolButton {
+            icon: tool_icon(&command)?,
+            label,
+            tip,
+            danger: matches!(command, Command::Request(What::Act(a)) if a.is_destructive()),
+            action,
+        })
+    };
+    let groups = tool_groups(menu).into_iter();
+    groups.map(|entry| button(entry?)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,15 +1,16 @@
 //! Podscope's front end in a web view, drawn with Dioxus.
 
 use podscope_ai::{self as ai, ai_cli, ai_prompts};
-use podscope_core::{actions, ansi, extensions, k8s, rows, terminal, updates, watch};
+use podscope_core::{actions, ansi, extensions, k8s, rows, terminal, updates};
 use podscope_integrations::{eso, flux, helm, helm_cli};
 use podscope_kube::discovery;
-use podscope_kube::{cluster_issues, deployment_status, manifest, portforward, related};
+use podscope_kube::portforward;
 use podscope_observability::{cost, metrics};
 use podscope_settings as settings;
 use podscope_tools::{ai_tools, mcp_server};
 
 mod app;
+mod part;
 mod ui;
 
 /// Keep HTML drag-and-drop working in Windows WebView2. Dioxus's native file

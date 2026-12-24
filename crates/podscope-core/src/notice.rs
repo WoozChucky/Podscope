@@ -1,8 +1,9 @@
 //! What the user has to hear although the part it is about is gone.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
+
+use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notice {
@@ -11,7 +12,7 @@ pub struct Notice {
 }
 
 /// The windows that show notices.
-static WINDOWS: Mutex<Vec<Sender<Notice>>> = Mutex::new(Vec::new());
+static WINDOWS: Mutex<Vec<UnboundedSender<Notice>>> = Mutex::new(Vec::new());
 
 /// How many changes to a cluster have not finished yet.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
@@ -42,12 +43,12 @@ impl Drop for Running {
 pub fn show(ok: bool, text: String) {
     let notice = Notice { ok, text };
     let mut windows = WINDOWS.lock().unwrap();
-    windows.retain(|window| window.send(notice.clone()).is_ok());
+    windows.retain(|window| window.unbounded_send(notice.clone()).is_ok());
 }
 
 /// The notices from now on.
-pub fn subscribe() -> Receiver<Notice> {
-    let (sender, receiver) = channel();
+pub fn subscribe() -> UnboundedReceiver<Notice> {
+    let (sender, receiver) = unbounded();
     WINDOWS.lock().unwrap().push(sender);
     receiver
 }
