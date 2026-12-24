@@ -56,6 +56,9 @@ fn outside(cx: &App) -> Arc<dyn Outside> {
 #[cfg(test)]
 pub struct FakeAi(pub Arc<podscope_core::test_support::FakeOutside>);
 
+/// The sidebar and a page that can still be used, next to the panel.
+const LEAST_BESIDE: Pixels = px(760.0);
+
 #[cfg(test)]
 impl Global for FakeAi {}
 
@@ -838,10 +841,22 @@ fn draw_message(id: SharedString, message: &Msg, window: &mut Window, cx: &mut A
     }
 }
 
+impl AskPanel {
+    /// How much of the window the page leaves to the panel. In a narrow window
+    /// the panel lies above the page instead.
+    pub fn beside(&self, window: &Window, cx: &App) -> Option<Pixels> {
+        let all = window.viewport_size().width;
+        let is_open = self.chat.read(cx).model().is_open();
+        let width = px(self.width.into()).min(all * 0.6);
+        (is_open && all - width >= LEAST_BESIDE).then_some(width)
+    }
+}
+
 impl Render for AskPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = colors(cx);
         let is_open = self.chat.read(cx).model().is_open();
+        let is_above = self.beside(window, cx).is_none();
         let drawer = is_open.then(|| {
             column()
                 .id("ask-ai-panel")
@@ -858,7 +873,7 @@ impl Render for AskPanel {
                 .bg(rgba(p.bg_primary))
                 .border_l_1()
                 .border_color(rgba(p.border))
-                .shadow_lg()
+                .when(is_above, |this| this.shadow_lg())
                 .child(self.header(cx))
                 .children(self.seen(cx))
                 .child(self.conversation(window, cx))

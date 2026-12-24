@@ -4,6 +4,7 @@ use futures::StreamExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Sizable, WindowExt};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use podscope_core::clipboard::copy;
 use podscope_core::clusters::PICK_FILES;
@@ -312,7 +313,10 @@ impl Frame {
         if let Some(around) = &mut self.around {
             if around.ask_ai.is_none() && was_opened {
                 let main = main.clone();
-                around.ask_ai = Some(cx.new(|cx| AskPanel::new(main, window, cx)));
+                let panel = cx.new(|cx| AskPanel::new(main, window, cx));
+                // The page makes room for it.
+                cx.observe(&panel, |_, _, cx| cx.notify()).detach();
+                around.ask_ai = Some(panel);
             }
         }
         let tab = main.read(cx).model().tab();
@@ -686,6 +690,11 @@ impl Render for Frame {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = colors(cx);
         let pages = self.pages(window, cx);
+        let ask_ai = self
+            .around
+            .as_ref()
+            .and_then(|around| around.ask_ai.as_ref());
+        let beside = ask_ai.and_then(|panel| panel.read(cx).beside(window, cx));
         let window = column()
             .relative()
             .size_full()
@@ -712,10 +721,11 @@ impl Render for Frame {
                         column()
                             .flex_1()
                             .min_w_0()
+                            .when_some(beside, |this, width| this.pr(width))
                             .child(pages)
                             .child(around.dock.clone()),
                     )
-                    // Lies above the page.
+                    // Lies above the page if there is no room beside it.
                     .children(around.ask_ai.clone()),
             )
             .child(around.status_bar.clone())

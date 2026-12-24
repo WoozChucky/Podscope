@@ -178,8 +178,10 @@ impl MetricsPage {
         let choices = move |cx: &App| page.read(cx).model().table(table).sheet.grid.choices();
         let note = content.note.map(|note| self::note(id, note, cx));
         column()
+            .w_full()
             .child(
                 row()
+                    .w_full()
                     .pr(px(SIDE))
                     .child(div().flex_1().child(section_title(content.title, cx)))
                     .child(

@@ -287,9 +287,9 @@ pub fn all_items(
             icon,
         })
         .collect();
-    // Discovery-driven kinds (CRDs and other generic pages). CRD kinds get
-    // humanized names ("Virtual Service"), like the navigator. The ESO kinds
-    // are owned by the External Secrets subgroup, so they stay out.
+    // Discovery-driven kinds (CRDs and other generic pages), with the names
+    // that they have in the navigator. The ESO kinds are owned by the External
+    // Secrets subgroup, so they stay out.
     let eso_present = has_external_secrets(discovery);
     items.extend(
         discovery
@@ -297,14 +297,7 @@ pub fn all_items(
             .filter(|e| !(eso_present && crate::eso::has_page(&e.group, &e.kind)))
             .map(|e| Item {
                 kind: ItemKind::Page(Page::Generic(e.id.clone())),
-                label: format!(
-                    "Go to {}",
-                    if e.crd {
-                        crate::discovery::humanize_kind(&e.kind)
-                    } else {
-                        e.kind.clone()
-                    }
-                ),
+                label: format!("Go to {}", kind_label(e)),
                 icon: if e.crd { "⬡" } else { "◇" },
             }),
     );
@@ -352,15 +345,32 @@ pub fn all_items(
     items
 }
 
-/// Case-insensitive substring filter; empty query keeps everything.
+/// How a kind is called in the navigator. The definitions of custom resources
+/// are only "Definitions" there, which says too little without its group.
+fn kind_label(entry: &NavEntry) -> String {
+    use crate::discovery::{humanize_kind, plural, section};
+    if section(&entry.group, &entry.kind).is_some() || entry.group == "apiextensions.k8s.io" {
+        plural(&entry.kind)
+    } else if entry.crd {
+        humanize_kind(&entry.kind)
+    } else {
+        entry.kind.clone()
+    }
+}
+
+/// Keeps the items that contain the text, whatever its case and spaces, so
+/// "external secrets" and "ExternalSecrets" find the same.
 pub fn filter_items(items: &[Item], query: &str) -> Vec<Item> {
-    if query.is_empty() {
+    fn plain(text: &str) -> String {
+        text.split_whitespace().collect::<String>().to_lowercase()
+    }
+    let q = plain(query);
+    if q.is_empty() {
         return items.to_vec();
     }
-    let q = query.to_lowercase();
     items
         .iter()
-        .filter(|i| i.label.to_lowercase().contains(&q))
+        .filter(|i| plain(&i.label).contains(&q))
         .cloned()
         .collect()
 }
@@ -515,6 +525,38 @@ mod tests {
         assert_eq!(missing_label("generic:example.io/v1/Widget"), "Widget");
         assert_eq!(missing_label("page:helm-releases"), "helm releases");
         assert_eq!(missing_label("odd"), "odd");
+    }
+
+    #[test]
+    fn kinds_are_found_by_the_name_they_have_in_the_navigator() {
+        let kind = |group: &str, kind: &str, crd| NavEntry {
+            id: format!("{group}/v1/{kind}"),
+            kind: kind.into(),
+            group: group.into(),
+            version: "v1".into(),
+            plural: String::new(),
+            namespaced: true,
+            columns: Vec::new(),
+            crd,
+        };
+        let discovery = [
+            kind("", "Namespace", false),
+            kind("rbac.authorization.k8s.io", "ClusterRole", false),
+            kind("apiextensions.k8s.io", "CustomResourceDefinition", false),
+            kind("networking.istio.io", "VirtualService", true),
+        ];
+        let items = all_items(&[], &discovery, Theme::Dark, false);
+        for (query, label) in [
+            ("Namespaces", "Go to Namespaces"),
+            ("clusterroles", "Go to ClusterRoles"),
+            ("Cluster Roles", "Go to ClusterRoles"),
+            ("definitions", "Go to CustomResourceDefinitions"),
+            ("virtualservice", "Go to Virtual Service"),
+            ("externalsecrets", "Go to External Secrets"),
+        ] {
+            let found = filter_items(&items, query);
+            assert!(found.iter().any(|item| item.label == label), "{query}");
+        }
     }
 
     // Saved shortcuts refer to items by this key.

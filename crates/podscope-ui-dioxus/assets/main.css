@@ -4018,6 +4018,15 @@ table.cost-table td.dim {
     z-index: 12;
 }
 
+/* With enough room it lies beside the page instead of above it. */
+@media (min-width: 1160px) {
+    .chat-drawer {
+        position: relative;
+        flex: 0 0 auto;
+        box-shadow: none;
+    }
+}
+
 .chat-drawer.chat-hidden {
     display: none;
 }
