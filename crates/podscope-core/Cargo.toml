@@ -10,6 +10,8 @@ publish = false
 podscope-settings = { path = "../podscope-settings" }
 podscope-observability = { path = "../podscope-observability" }
 podscope-kube = { path = "../podscope-kube" }
+podscope-ai = { path = "../podscope-ai" }
+podscope-tools = { path = "../podscope-tools" }
 podscope-integrations = { path = "../podscope-integrations" }
 kube = { version = "5.3", default-features = false, features = [
     "client",
