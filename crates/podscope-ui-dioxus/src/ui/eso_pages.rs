@@ -5,12 +5,17 @@
 use std::time::Duration;
 
 use dioxus::prelude::*;
+use podscope_core::eso_view::{
+    self, activity_note, attention_note, figure_text, hidden_events_text, kind_of,
+    managed_secrets_note, open_url, row_key, stores_note, used_by_text, used_text, GETTING_STARTED,
+    SHOWN_EVENTS,
+};
 
 use crate::app::{AskSeed, Page};
 use crate::eso::dashboard::{
     self, Activity, Attention, Dashboard, Figure, ManagedSecret, Snapshot, StoreRow,
 };
-use crate::eso::{self, EsoView, ListProblem};
+use crate::eso::{self, EsoView};
 use crate::k8s::ClusterConn;
 use crate::rows::RowView;
 use crate::ui::context_menu::{ctx_menu_event, use_menu_ctx};
@@ -23,24 +28,6 @@ use crate::ui::object_menu::{
 use crate::ui::resource_list::render_cell;
 use crate::ui::resource_list::use_main_window;
 
-const GETTING_STARTED: &str = "https://external-secrets.io/latest/introduction/getting-started/";
-
-/// Open a URL in the system browser (no extra dependency: `start` on the
-/// empty-title trick). `cmd` interprets the text, so only constants are
-/// accepted and never anything read from a cluster.
-fn open_url(url: &'static str) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-            .spawn();
-    }
-    #[cfg(not(windows))]
-    let _ = url;
-}
-
 /// Placeholder shown when the cluster has no External Secrets CRDs.
 fn not_installed(title: &str) -> Element {
     rsx! {
@@ -51,12 +38,11 @@ fn not_installed(title: &str) -> Element {
             div { class: "page-body",
                 div { class: "page-placeholder",
                     div { class: "placeholder-icon", "☁" }
-                    div { "External Secrets Operator is not installed on this cluster" }
+                    div { {eso_view::NOT_INSTALLED} }
                     div {
                         class: "dim",
                         style: "margin-top: 8px; max-width: 520px;",
-                        "No external-secrets.io CRDs were found. Install the External \
-                         Secrets Operator and this page will populate automatically."
+                        {eso_view::NOT_INSTALLED_HINT}
                     }
                 }
             }
@@ -113,10 +99,7 @@ pub fn EsoListPage(
 
     let client = use_signal(|| conn.client.clone());
     let versions = use_signal(|| conn.integration_versions.clone());
-    let columns = targets
-        .first()
-        .map(eso::columns_for_target)
-        .unwrap_or(&["Age"]);
+    let columns = eso_view::columns(&targets);
     let group = targets.first().map_or("", |target| target.group);
     let poll_targets = targets.clone();
     let mut poll = use_future(move || {
@@ -126,41 +109,20 @@ pub fn EsoListPage(
             let client = client.read().clone();
             let versions = versions.read().clone();
             loop {
-                let mut all: Vec<RowView> = Vec::new();
-                let mut any_ok = false;
-                let mut problems: Vec<(&str, ListProblem)> = Vec::new();
-                for t in &poll_targets {
-                    match eso::list_target(&client, &versions, t).await {
-                        Ok(objs) => {
-                            any_ok = true;
-                            all.extend(eso::rows_for_target(t, &objs));
-                        }
-                        Err(e) => problems.push((t.kind, ListProblem::from(&e))),
-                    }
+                let listing = eso_view::list(&client, &versions, &poll_targets).await;
+                crd_missing.set(listing.not_installed);
+                if let Some(listed) = listing.rows {
+                    rows.set(listed);
                 }
-                // Kinds that are not installed are left out, e.g. on the
-                // Generators page. Any other problem is shown next to the kinds
-                // that could be listed, so that it does not look like "none".
-                let problem = eso::describe_problems(&problems);
-                crd_missing.set(!any_ok && problem.is_none());
-                if any_ok || problem.is_none() {
-                    rows.set(all);
-                }
-                partial.set(any_ok);
-                error.set(problem);
+                partial.set(listing.any_listed);
+                error.set(listing.problem);
                 loaded.set(true);
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
         }
     });
 
-    let q = filter.read().to_lowercase();
-    let visible: Vec<RowView> = rows
-        .read()
-        .iter()
-        .filter(|r| is_visible(r, &ns_filter, &q))
-        .cloned()
-        .collect();
+    let visible = eso_view::visible_rows(&rows.read(), &ns_filter, &filter.read());
 
     let err = error.read().clone();
     let has_err = err.is_some();
@@ -282,32 +244,7 @@ pub fn EsoListPage(
     }
 }
 
-fn kind_of(row: &RowView) -> &str {
-    row.object["kind"].as_str().unwrap_or_default()
-}
-
-/// Some pages list several kinds, whose objects can share a name.
-fn row_key(row: &RowView) -> String {
-    format!("{}/{}/{}", kind_of(row), row.namespace, row.name)
-}
-
-/// `query` must be lowercase.
-fn is_visible(row: &RowView, namespaces: &[String], query: &str) -> bool {
-    // Cluster-scoped objects belong to no namespace, so choosing some does not
-    // rule them out.
-    let in_scope =
-        namespaces.is_empty() || row.namespace.is_empty() || namespaces.contains(&row.namespace);
-    let matches = |text: &str| text.to_lowercase().contains(query);
-    in_scope
-        && (matches(&row.name)
-            || matches(&row.namespace)
-            || row.cells.iter().any(|cell| matches(&cell.text)))
-}
-
 // ------------------------------------------------------------- dashboard ---
-
-/// Operator events shown, newest first. Busy clusters have one per secret.
-const SHOWN_EVENTS: usize = 30;
 
 /// Figures by health, what needs attention, the stores and their use, recent
 /// operator events and the managed Secrets.
@@ -366,11 +303,9 @@ pub fn EsoDashboardPage(conn: ClusterConn, on_navigate: EventHandler<EsoView>) -
 fn not_allowed() -> Element {
     rsx! {
         div { class: "page-placeholder",
-            div { "Not allowed to list External Secrets resources" }
+            div { {eso_view::NOT_ALLOWED} }
             div { class: "dim", style: "margin: 8px auto 0; max-width: 520px;",
-                "This page needs permission to list at least one of externalsecrets, \
-                 secretstores, clustersecretstores and clusterexternalsecrets \
-                 (API group external-secrets.io) in all namespaces."
+                {eso_view::NOT_ALLOWED_HINT}
             }
         }
     }
@@ -379,11 +314,9 @@ fn not_allowed() -> Element {
 fn nothing_created() -> Element {
     rsx! {
         div { class: "page-placeholder",
-            div { "No external secrets or stores yet" }
+            div { {eso_view::NOTHING_CREATED} }
             div { class: "dim", style: "margin: 8px auto 12px; max-width: 520px;",
-                "The operator is installed. It copies values from a secret provider into \
-                 Kubernetes Secrets and keeps them up to date. Create a SecretStore that \
-                 says how to reach the provider, then an ExternalSecret that says what to copy."
+                {eso_view::NOTHING_CREATED_HINT}
             }
             button { class: "btn-link", onclick: move |_| open_url(GETTING_STARTED),
                 "Open the getting started guide"
@@ -410,39 +343,30 @@ fn figures_view(dashboard: &Dashboard, on_navigate: EventHandler<EsoView>) -> El
                 span { class: "ov-warn-badge", "{attention_count}" }
             }
         }
-        if attention_count > 0 {
-            {attention_table(&dashboard.attention, on_navigate)}
-        } else if dashboard.incomplete.is_some() {
-            {note("Nothing among the resources that could be listed")}
+        if let Some(text) = attention_note(dashboard) {
+            {note(&text)}
         } else {
-            {note("Nothing needs attention")}
+            {attention_table(&dashboard.attention, on_navigate)}
         }
 
         div { class: "ov-section-title", "Stores" }
-        match &dashboard.stores {
-            Err(problem) => note(&problem_text("stores", problem)),
-            Ok(stores) if stores.is_empty() && dashboard.incomplete.is_some() => {
-                note("No stores among the resources that could be listed")
-            }
-            Ok(stores) if stores.is_empty() => note("No stores"),
-            Ok(stores) => stores_table(stores, on_navigate),
+        if let Some(text) = stores_note(dashboard) {
+            {note(&text)}
+        } else if let Ok(stores) = &dashboard.stores {
+            {stores_table(stores, on_navigate)}
         }
 
         div { class: "ov-section-title", "Recent operator events" }
-        match &dashboard.activity {
-            Err(problem) => note(problem),
-            Ok(activity) if activity.is_empty() => note("No recent events"),
-            Ok(activity) => activity_table(activity, on_navigate),
+        if let Some(text) = activity_note(dashboard) {
+            {note(&text)}
+        } else if let Ok(activity) = &dashboard.activity {
+            {activity_table(activity, on_navigate)}
         }
 
         div { class: "ov-section-title", "Managed Kubernetes Secrets" }
-        match &dashboard.managed_secrets {
-            Err(problem) => note(&problem_text("external secrets", problem)),
-            Ok(secrets) if secrets.is_empty() => note("The operator has not written any Secrets"),
-            Ok(secrets) => rsx! {
-                {note(&usage_text(secrets, dashboard.pods_problem.as_deref()))}
-                {managed_secrets_table(secrets, on_navigate)}
-            },
+        {note(&managed_secrets_note(dashboard))}
+        if let Some(secrets) = dashboard.managed_secrets.as_ref().ok().filter(|s| !s.is_empty()) {
+            {managed_secrets_table(secrets, on_navigate)}
         }
     }
 }
@@ -451,23 +375,6 @@ fn note(text: &str) -> Element {
     rsx! {
         div { class: "dim", style: "margin: 0 16px 8px; font-size: 13px;", "{text}" }
     }
-}
-
-fn problem_text(what: &str, problem: &ListProblem) -> String {
-    eso::describe_problems(&[(what, problem.clone())])
-        .unwrap_or_else(|| "Not installed on this cluster".to_string())
-}
-
-fn usage_text(secrets: &[ManagedSecret], pods_problem: Option<&str>) -> String {
-    if let Some(problem) = pods_problem {
-        return format!("{problem}, so it is unknown which Secrets are used");
-    }
-    let used = secrets.iter().filter(|s| s.used == Some(true)).count();
-    let unused = secrets.len() - used;
-    format!(
-        "{used} referenced by a pod in the same namespace, {unused} not. \
-         Those may still be used in other ways, for example by an Ingress."
-    )
 }
 
 fn figure_card(figure: &Figure, on_navigate: EventHandler<EsoView>) -> Element {
@@ -482,28 +389,6 @@ fn figure_card(figure: &Figure, on_navigate: EventHandler<EsoView>) -> Element {
             span { class: "ov-count", "{total}" }
             span { class: "ov-label", "{figure.title}" }
             span { class: "ov-warn-state-hint", "{detail}" }
-        }
-    }
-}
-
-fn figure_text(figure: &Figure) -> (String, String) {
-    match &figure.counts {
-        Ok(counts) if counts.total == 0 => ("0".to_string(), "None exist".to_string()),
-        Ok(counts) => {
-            let parts: Vec<String> = counts
-                .by_health
-                .iter()
-                .map(|(label, count)| format!("{label}: {count}"))
-                .collect();
-            (counts.total.to_string(), parts.join(" · "))
-        }
-        Err(problem) => {
-            let reason = match problem {
-                ListProblem::NotInstalled => "Not installed",
-                ListProblem::NotAllowed => "Not allowed to list",
-                ListProblem::Failed(_) => "Could not be listed",
-            };
-            ("–".to_string(), reason.to_string())
         }
     }
 }
@@ -565,7 +450,7 @@ fn stores_table(rows: &[StoreRow], on_navigate: EventHandler<EsoView>) -> Elemen
                         td { span { class: "dim", "{row.store.namespace}" } }
                         td { "{row.store.name}" }
                         td { span { class: "dim", "{row.provider}" } }
-                        td { {row.used_by.map_or("Unknown".to_string(), |n| n.to_string())} }
+                        td { {used_by_text(row.used_by)} }
                     }
                 }
             }
@@ -574,7 +459,6 @@ fn stores_table(rows: &[StoreRow], on_navigate: EventHandler<EsoView>) -> Elemen
 }
 
 fn activity_table(rows: &[Activity], on_navigate: EventHandler<EsoView>) -> Element {
-    let hidden = rows.len().saturating_sub(SHOWN_EVENTS);
     rsx! {
         table { class: "res-table",
             thead {
@@ -612,8 +496,8 @@ fn activity_table(rows: &[Activity], on_navigate: EventHandler<EsoView>) -> Elem
                 }
             }
         }
-        if hidden > 0 {
-            {note(&format!("{hidden} older entries are not shown"))}
+        if let Some(text) = hidden_events_text(rows.len()) {
+            {note(&text)}
         }
     }
 }
@@ -635,11 +519,7 @@ fn managed_secrets_table(rows: &[ManagedSecret], on_navigate: EventHandler<EsoVi
                         key: "{row.namespace}/{row.name}",
                         onclick: move |_| on_navigate.call(EsoView::ExternalSecrets),
                         td {
-                            match row.used {
-                                Some(true) => "Yes",
-                                Some(false) => "No",
-                                None => "Unknown",
-                            }
+                            {used_text(row.used)}
                         }
                         td { span { class: "dim", "{row.namespace}" } }
                         td { "{row.name}" }
@@ -648,83 +528,5 @@ fn managed_secrets_table(rows: &[ManagedSecret], on_navigate: EventHandler<EsoVi
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::eso::dashboard::Counts;
-    use serde_json::json;
-
-    fn row(kind: &str, namespace: &str, name: &str) -> RowView {
-        RowView {
-            namespace: namespace.into(),
-            name: name.into(),
-            cells: Vec::new(),
-            object: json!({ "kind": kind }),
-            ts: 0,
-        }
-    }
-
-    #[test]
-    fn namespace_filter_keeps_cluster_scoped_objects() {
-        let shop = ["shop".to_string()];
-        assert!(is_visible(&row("SecretStore", "shop", "a"), &shop, ""));
-        assert!(!is_visible(&row("SecretStore", "other", "a"), &shop, ""));
-        assert!(is_visible(&row("ClusterSecretStore", "", "a"), &shop, ""));
-        assert!(!is_visible(&row("ClusterSecretStore", "", "a"), &shop, "b"));
-    }
-
-    #[test]
-    fn objects_of_different_kinds_are_different_rows() {
-        assert_ne!(
-            row_key(&row("Password", "shop", "db")),
-            row_key(&row("UUID", "shop", "db"))
-        );
-    }
-
-    #[test]
-    fn figure_tells_none_from_unknown() {
-        let text = |counts| {
-            figure_text(&Figure {
-                title: "Secret Stores",
-                view: EsoView::SecretStores,
-                counts,
-            })
-        };
-        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
-        let none = Counts {
-            total: 0,
-            by_health: vec![],
-        };
-        let some = Counts {
-            total: 3,
-            by_health: vec![("Not ready", 1), ("Ready", 2)],
-        };
-        assert_eq!(text(Ok(none)), pair("0", "None exist"));
-        assert_eq!(text(Ok(some)), pair("3", "Not ready: 1 · Ready: 2"));
-        assert_eq!(
-            text(Err(ListProblem::NotAllowed)),
-            pair("–", "Not allowed to list")
-        );
-        assert_eq!(
-            text(Err(ListProblem::NotInstalled)),
-            pair("–", "Not installed")
-        );
-    }
-
-    #[test]
-    fn usage_is_not_guessed_without_pods() {
-        let secret = |used| ManagedSecret {
-            namespace: "shop".into(),
-            name: "db".into(),
-            external_secrets: vec!["db".into()],
-            used,
-        };
-        let known = [secret(Some(false)), secret(Some(true)), secret(Some(true))];
-        assert!(usage_text(&known, None).starts_with("2 referenced by a pod"));
-        let text = usage_text(&[secret(None)], Some("Not allowed to list pods"));
-        assert!(text.contains("Not allowed to list pods") && text.contains("unknown"));
     }
 }
