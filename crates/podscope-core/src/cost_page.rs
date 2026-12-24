@@ -250,7 +250,7 @@ pub enum CostMessage {
     // From the work in the background.
     /// The outcome of a search and the setting that limited it.
     Found(Request, String, Detection),
-    Read(Request, Result<Figures, String>),
+    Read(Request, Result<Box<Figures>, String>),
 }
 
 /// The settings dialog closed. The focus goes back to where it was.
@@ -451,7 +451,7 @@ impl Model for CostPage {
             }
             M::Read(_, Ok(figures)) => {
                 self.slots = figures.slots.clone();
-                self.figures = Some(figures);
+                self.figures = Some(*figures);
                 self.problem = None;
             }
             M::Read(_, Err(problem)) => self.problem = Some(problem),
@@ -488,7 +488,7 @@ impl Failures {
             return (refresh_after(window), false);
         }
         self.0 += 1;
-        (RETRY, self.0 % FAILURES_BEFORE_SEARCH == 0)
+        (RETRY, self.0.is_multiple_of(FAILURES_BEFORE_SEARCH))
     }
 }
 
@@ -522,7 +522,7 @@ async fn follow(
             }
             out.send(CostMessage::Read(
                 request,
-                read.map_err(|e| format!("{e:#}")),
+                read.map(Box::new).map_err(|e| format!("{e:#}")),
             ));
             if search {
                 source = None;
@@ -564,7 +564,7 @@ mod tests {
     }
 
     fn read(page: &mut CostPage, result: Result<Figures, &str>) {
-        let result = result.map_err(String::from);
+        let result = result.map(Box::new).map_err(String::from);
         let message = CostMessage::Read(page.request, result);
         send(page, message);
     }
@@ -671,7 +671,7 @@ mod tests {
         assert!(page.shown().is_none() && !page.searching());
         assert!(page.slots.contains(&Some("shop".to_string())));
         // What was on its way for the other period comes too late.
-        let late = Ok(cost_figures("24h", COSTS));
+        let late = Ok(Box::new(cost_figures("24h", COSTS)));
         send(&mut page, CostMessage::Read(before, late));
         assert_eq!(page.view(), View::Loading);
         read(&mut page, Ok(cost_figures("7d", COSTS)));
