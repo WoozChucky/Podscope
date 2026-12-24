@@ -12,6 +12,8 @@ use podscope_core::test_support::{conn, row};
 use podscope_core::watch::RowDelta;
 use podscope_core::workspace::{ConnState, Tab};
 
+mod metrics;
+
 use crate::frame::{Frame, Main};
 use crate::object_menu::Table;
 use crate::part::Part;
@@ -22,6 +24,9 @@ fn init(cx: &mut TestAppContext) {
     let nothing = std::env::temp_dir().join("podscope-ui-gpui-tests");
     std::env::set_var("KUBECONFIG", nothing.join("no-kubeconfig"));
     std::env::set_var("APPDATA", nothing);
+    // The core works in threads of its own, which GPUI takes for a mistake
+    // otherwise.
+    cx.executor().allow_parking();
     cx.update(gpui_kit::init);
 }
 
@@ -90,7 +95,7 @@ fn a_page_that_is_missing_says_so(cx: &mut TestAppContext) {
     let (window, main) = open_all(cx);
     cx.update(|cx| {
         main.update(cx, |main, cx| {
-            main.send(WindowMessage::ShowPage(Page::Overview), cx);
+            main.send(WindowMessage::ShowPage(Page::CostMonitoring), cx);
         });
     });
     cx.run_until_parked();

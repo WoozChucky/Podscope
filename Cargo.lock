@@ -8117,8 +8117,10 @@ version = "0.1.2"
 dependencies = [
  "futures",
  "gpui-kit",
+ "jiff 0.2.46",
  "podscope-core",
  "podscope-kube",
+ "podscope-observability",
  "podscope-settings",
  "serde_json",
 ]

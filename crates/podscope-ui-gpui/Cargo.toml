@@ -13,8 +13,11 @@ podscope-kube = { path = "../podscope-kube" }
 # Pins GPUI itself, which changes its API between versions.
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 futures = "0.3"
+# Knows the time zone of the user. GPUI uses it too.
+jiff = "0.2"
 serde_json = "1"
 
 [dev-dependencies]
 podscope-core = { path = "../podscope-core", features = ["test-support"] }
+podscope-observability = { path = "../podscope-observability" }
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["test-support"] }
