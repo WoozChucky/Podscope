@@ -24,5 +24,32 @@ fn main() {
         return;
     }
 
-    podscope_ui_dioxus::run();
+    match interface().as_deref() {
+        None | Some("web") => podscope_ui_dioxus::run(),
+        #[cfg(feature = "gpui")]
+        Some("native") => podscope_ui_gpui::run(),
+        #[cfg(not(feature = "gpui"))]
+        Some("native") => refuse("This build of Podscope has no native interface."),
+        Some(other) => refuse(&format!(
+            "There is no interface \"{other}\". Use \"web\" or \"native\"."
+        )),
+    }
+}
+
+/// The interface asked for with `--interface`.
+fn interface() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    args.find(|arg| arg == "--interface")?;
+    Some(args.next().unwrap_or_default())
+}
+
+/// Says why Podscope does not start. A release build has no console to say it in.
+fn refuse(why: &str) -> ! {
+    eprintln!("{why}");
+    rfd::MessageDialog::new()
+        .set_title("Podscope")
+        .set_description(why)
+        .set_level(rfd::MessageLevel::Error)
+        .show();
+    std::process::exit(2);
 }

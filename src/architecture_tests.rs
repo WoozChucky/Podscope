@@ -91,6 +91,13 @@ fn only_the_front_ends_depend_on_a_ui_toolkit() {
         "the check must see indirect packages"
     );
     assert!(!web.iter().any(|package| package.starts_with("gpui")));
+    let native = all_dependencies("podscope-ui-gpui");
+    assert!(native.contains("gpui"));
+    let web_only = |package: &&String| is_ui_toolkit(package) && !package.starts_with("gpui");
+    assert_eq!(native.iter().find(web_only), None);
+    // The feature `gpui` is off by default.
+    let app = all_dependencies("podscope");
+    assert!(!app.iter().any(|package| package.starts_with("gpui")));
 }
 
 #[test]

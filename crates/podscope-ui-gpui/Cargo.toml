@@ -1,0 +1,19 @@
+[package]
+name = "podscope-ui-gpui"
+version.workspace = true
+edition = "2021"
+description = "Podscope's native front end, drawn with GPUI"
+license = "MIT"
+publish = false
+
+[dependencies]
+podscope-core = { path = "../podscope-core" }
+podscope-settings = { path = "../podscope-settings" }
+podscope-kube = { path = "../podscope-kube" }
+# Pins GPUI itself, which changes its API between versions.
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+serde_json = "1"
+
+[dev-dependencies]
+podscope-core = { path = "../podscope-core", features = ["test-support"] }
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["test-support"] }
