@@ -26,6 +26,7 @@ use podscope_core::workspace::{ConnState, Tab, ViewCloseAction};
 use podscope_integrations::eso::EsoView;
 use podscope_integrations::flux::FluxView;
 
+use crate::cost_page::CostPage;
 use crate::dashboards::{self, DashboardPage};
 use crate::dock::DockPanel;
 use crate::integration_list::IntegrationList;
@@ -66,6 +67,7 @@ enum PageView {
     Table(Entity<ResourceList>),
     Overview(Entity<OverviewPage>),
     Metrics(Entity<MetricsPage>),
+    Cost(Entity<CostPage>),
     Integration(Entity<IntegrationList>),
     Dashboard(Entity<DashboardPage>),
     PortForwards(Entity<ForwardsPage>),
@@ -236,7 +238,10 @@ impl Frame {
                             page.update(cx, |page, cx| page.send(message, cx));
                         }
                         // These show the whole cluster.
-                        PageView::Overview(_) | PageView::Dashboard(_) | PageView::Missing => {}
+                        PageView::Overview(_)
+                        | PageView::Cost(_)
+                        | PageView::Dashboard(_)
+                        | PageView::Missing => {}
                     }
                 }
             }
@@ -266,6 +271,7 @@ impl Frame {
                 Some(
                     PageView::Overview(_)
                     | PageView::Metrics(_)
+                    | PageView::Cost(_)
                     | PageView::Dashboard(_)
                     | PageView::PortForwards(_)
                     | PageView::Missing,
@@ -288,6 +294,7 @@ impl Frame {
         match page {
             Page::Overview => self.open_overview(&conn, window, cx),
             Page::Metrics => PageView::Metrics(cx.new(|cx| MetricsPage::new(conn, namespaces, cx))),
+            Page::CostMonitoring => PageView::Cost(cx.new(|cx| CostPage::new(conn, window, cx))),
             Page::PortForwards => {
                 let forwards = port_forwards::open(conn, namespaces, cx);
                 PageView::PortForwards(cx.new(|cx| ForwardsPage::new(forwards, window, cx)))
@@ -322,7 +329,7 @@ impl Frame {
             | Page::Generic(_) => {
                 PageView::Table(self.open_table(conn, page.clone(), namespaces, window, cx))
             }
-            Page::CostMonitoring | Page::HelmReleases => PageView::Missing,
+            Page::HelmReleases => PageView::Missing,
         }
     }
 
@@ -531,6 +538,7 @@ impl Frame {
                 PageView::Table(list) => list.clone().into_any_element(),
                 PageView::Overview(page) => page.clone().into_any_element(),
                 PageView::Metrics(page) => page.clone().into_any_element(),
+                PageView::Cost(page) => page.clone().into_any_element(),
                 PageView::Integration(list) => list.clone().into_any_element(),
                 PageView::Dashboard(page) => page.clone().into_any_element(),
                 PageView::PortForwards(page) => page.clone().into_any_element(),

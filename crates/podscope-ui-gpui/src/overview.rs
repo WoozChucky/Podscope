@@ -50,13 +50,13 @@ struct Choice {
 }
 
 /// How many cards of at least `min` fit beside each other.
-fn columns(width: Pixels, min: f32, gap: f32) -> u16 {
+pub fn columns(width: Pixels, min: f32, gap: f32) -> u16 {
     let count = (f32::from(width) - 2.0 * SIDE + gap) / (min + gap);
     count.floor().clamp(1.0, 100.0) as u16
 }
 
 /// The room at both sides of the page.
-const SIDE: f32 = 16.0;
+pub const SIDE: f32 = 16.0;
 
 impl OverviewPage {
     pub fn new(

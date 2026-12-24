@@ -10,6 +10,7 @@ publish = false
 podscope-core = { path = "../podscope-core" }
 podscope-settings = { path = "../podscope-settings" }
 podscope-kube = { path = "../podscope-kube" }
+podscope-observability = { path = "../podscope-observability" }
 podscope-integrations = { path = "../podscope-integrations" }
 # Pins GPUI itself, which changes its API between versions.
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
@@ -25,5 +26,4 @@ windows-sys = { version = "0.101", features = ["Win32_UI_Input_KeyboardAndMouse"
 
 [dev-dependencies]
 podscope-core = { path = "../podscope-core", features = ["test-support"] }
-podscope-observability = { path = "../podscope-observability" }
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["test-support"] }
