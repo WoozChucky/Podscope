@@ -16,7 +16,7 @@ podscope-integrations = { path = "../podscope-integrations" }
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 futures = "0.3"
 # Knows the time zone of the user. GPUI uses it too.
-jiff = "0.2"
+jiff = "1.0"
 serde_json = "1"
 # The keys of the shortcuts, as the core takes them.
 keyboard-types = "0.7"

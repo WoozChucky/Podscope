@@ -7910,7 +7910,7 @@ dependencies = [
  "base64 0.23.1",
  "cargo-packager-updater",
  "futures",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "k8s-openapi",
  "keyboard-types",
  "kube",
@@ -8105,7 +8105,7 @@ version = "0.2.0"
 dependencies = [
  "futures",
  "gpui-kit",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "keyboard-types",
  "podscope-core",
  "podscope-integrations",
