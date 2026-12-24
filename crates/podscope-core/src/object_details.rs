@@ -313,6 +313,8 @@ mod tests {
         assert!(about(Some("n1")));
         // An earlier object of the same name.
         assert!(!about(Some("u0")));
+        // A tab of the dock knows only the name.
+        assert!(is_about(&event(Some("u0")), "Node", "n1", "", ""));
         assert!(!is_about(&event(None), "Pod", "n1", "", "u1"));
         assert!(!is_about(&event(None), "Node", "n2", "", "u1"));
     }

@@ -192,7 +192,7 @@ fn DockPane(tab: DockTab, conn: Option<ClusterConn>, shown: bool) -> Element {
                                 kind: kind_label,
                                 name: target,
                                 namespace,
-                                uid: "-".to_string(),
+                                uid: String::new(),
                             }
                         },
                     }}
