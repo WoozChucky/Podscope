@@ -4,13 +4,14 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use podscope_observability::capacity::NodeCapacity;
+use podscope_observability::capacity::{self, NodeCapacity};
 use podscope_observability::cluster_history::{self, History, NodeUsage, Points};
 use podscope_observability::is_absent;
 use podscope_observability::metrics::{self, Usage};
 use podscope_observability::prometheus::unix_now;
 
-use crate::charts::{axis_ticks, runs, share, Frame, HOUR};
+use crate::charts::{axis_ticks, runs, share, Frame, Key, HOUR};
+use crate::model::{Context, Model};
 use crate::view_cache::ViewCache;
 
 /// The time ranges to choose from, in seconds, and their names.
@@ -21,12 +22,18 @@ pub const RANGES: [(i64, &str); 4] = [
     (7 * 24 * HOUR, "Last 7 days"),
 ];
 
+/// What the current usage means.
+const USED_HINT: &str = "What the nodes use now";
 /// What the requests of the pods mean.
-pub const REQUESTED_HINT: &str =
+const REQUESTED_HINT: &str =
     "What the pods reserve. A new pod only fits on a node if its requests are still free there.";
 /// What the limits of the pods mean.
-pub const LIMITS_HINT: &str =
+const LIMITS_HINT: &str =
     "What the pods may use at most, all together. Containers without a limit are not included.";
+/// What the number of pods means.
+const SCHEDULED_HINT: &str = "Pods on these nodes that have not finished";
+/// Marks a resource whose limits add up to more than there is.
+pub const OVERCOMMITTED: &str = "⚠ Overcommitted";
 
 /// The nodes to show. Anything but these three is the name of a node.
 pub const ALL: &str = "";
@@ -250,15 +257,32 @@ pub fn tone(share: Option<f64>) -> Tone {
 /// One bar and the amount beside it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bar {
+    pub label: &'static str,
+    pub hint: &'static str,
     pub text: String,
     pub share: Option<f64>,
     pub tone: Tone,
+}
+
+impl Bar {
+    /// How much of the bar is filled, from 0 to 1. What goes beyond the whole is
+    /// said by the number and a broken end.
+    pub fn fill(&self) -> f64 {
+        self.share.unwrap_or_default().clamp(0.0, 1.0)
+    }
+
+    /// The share as text, or nothing if there is no whole.
+    pub fn percent(&self) -> String {
+        self.share.map(percent).unwrap_or_default()
+    }
 }
 
 /// The pods on the nodes, of those that fit.
 pub fn pods_bar(scheduled: f64, allocatable: f64) -> Bar {
     let share = share(scheduled, allocatable);
     Bar {
+        label: "Scheduled",
+        hint: SCHEDULED_HINT,
         text: scheduled.to_string(),
         share,
         tone: tone(share),
@@ -309,16 +333,22 @@ pub fn resource_bars(
             )
         }),
         used: Bar {
+            label: "In use",
+            hint: USED_HINT,
             text: used.map_or("–".to_string(), |used| unit.text(used)),
             share: used_share,
             tone: tone(used_share),
         },
         requested: Bar {
+            label: "Requested",
+            hint: REQUESTED_HINT,
             text: unit.text(requested),
             share: requested_share,
             tone: tone(requested_share),
         },
         limits: Bar {
+            label: "Limits",
+            hint: LIMITS_HINT,
             text: unit.text(limits),
             share: limits_share,
             tone: if is_overcommitted {
@@ -415,13 +445,300 @@ impl UsagePlot {
 }
 
 /// Said instead of a chart that has no line to draw.
-pub fn no_line_text(source: Source) -> &'static str {
+fn no_line_text(source: Source) -> &'static str {
     match source {
         Source::Samples => "The first points appear in half a minute",
         Source::Prometheus => {
             "Prometheus has too little data about these nodes for this time range"
         }
     }
+}
+
+/// The use of one resource over time, with what a user reads from it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimeChart {
+    pub label: &'static str,
+    unit: Unit,
+    source: Source,
+    points: Points,
+    pub frame: Frame,
+    pub plot: UsagePlot,
+}
+
+impl TimeChart {
+    fn new(label: &'static str, unit: Unit, source: Source, points: Points, frame: Frame) -> Self {
+        Self {
+            plot: UsagePlot::new(label, unit, &points, &frame),
+            label,
+            unit,
+            source,
+            points,
+            frame,
+        }
+    }
+
+    /// Said instead of the chart if there is no line to draw.
+    pub fn note(&self) -> Option<&'static str> {
+        let is_empty = self.plot.runs.is_empty();
+        is_empty.then(|| no_line_text(self.source))
+    }
+
+    pub fn mark(&self, at: i64) -> Option<Mark> {
+        self.plot.mark(self.unit, &self.points, &self.frame, at)
+    }
+
+    /// The moment that a key leads to from the selected one.
+    pub fn moved(&self, selected: Option<i64>, key: &Key) -> Option<Option<i64>> {
+        self.frame.moved(&self.points, selected, key)
+    }
+
+    /// The moments of the points and where they are, from 0 to 100.
+    pub fn spots(&self) -> Vec<(i64, f64)> {
+        let spots = self.points.iter().map(|p| (p.0, self.frame.x(p.0)));
+        spots.collect()
+    }
+
+    /// How wide the place around a point is that belongs to it.
+    pub fn spot_width(&self) -> f64 {
+        let seconds = (self.frame.end - self.frame.start).max(1);
+        100.0 * self.frame.step as f64 / seconds as f64
+    }
+
+    /// The moment of the point whose place includes `x`, if there is one.
+    pub fn spot_at(&self, x: f64) -> Option<i64> {
+        let distance = |at: i64| (self.frame.x(at) - x).abs();
+        let moments = self.points.iter().map(|p| p.0);
+        let nearest = moments.min_by(|a, b| distance(*a).total_cmp(&distance(*b)))?;
+        (distance(nearest) <= self.spot_width() / 2.0).then_some(nearest)
+    }
+}
+
+// -------------------------------------------------------------- state ---
+
+/// The part of the Overview about CPU, memory and pods.
+pub struct Capacity {
+    client: kube::Client,
+    cache: ViewCache,
+    nodes: Vec<NodeCapacity>,
+    /// The chosen nodes, as in [`is_in`].
+    scope: String,
+    /// The chosen time range in seconds.
+    range: i64,
+    usage: Option<HashMap<String, Usage>>,
+    usage_error: Option<String>,
+    history: Option<(Source, History)>,
+    history_error: Option<String>,
+    /// Whether the history of the chosen time range has not been read yet.
+    loading: bool,
+}
+
+pub enum CapacityMessage {
+    /// The nodes of the cluster and what their pods reserve.
+    Nodes(Vec<NodeCapacity>),
+    /// The user chose the nodes to show, as in [`is_in`].
+    Scope(String),
+    /// The user chose a time range in seconds.
+    Range(i64),
+    /// The current usage by node, and all samples of the connection.
+    Usage(Result<(HashMap<String, Usage>, History), String>),
+    /// The history of a time range in seconds.
+    History(i64, Result<(Source, History), String>),
+    /// It is time to read the history again.
+    HistoryDue,
+}
+
+impl Capacity {
+    pub fn new(client: kube::Client, cache: ViewCache, nodes: Vec<NodeCapacity>) -> Self {
+        Self {
+            client,
+            cache,
+            nodes,
+            scope: ALL.to_string(),
+            range: HOUR,
+            usage: None,
+            usage_error: None,
+            history: None,
+            history_error: None,
+            loading: true,
+        }
+    }
+
+    /// The names of the work, to stop it with this part.
+    pub const WORK: [&'static str; 2] = ["usage", "history"];
+
+    fn read_history(&self, cx: &mut Context<Self>) {
+        let (client, cache) = (self.client.clone(), self.cache.clone());
+        let nodes = self.nodes.iter();
+        let nodes: Vec<_> = nodes
+            .map(|node| (node.name.clone(), node.addresses.clone()))
+            .collect();
+        let seconds = self.range;
+        cx.start("history", move |out| async move {
+            let found = load_history(&client, &cache, &nodes, seconds).await;
+            out.send(CapacityMessage::History(seconds, found));
+        });
+    }
+
+    /// What to draw, with times `utc_offset` seconds ahead of UTC.
+    pub fn view(&self, utc_offset: i64) -> CapacityView {
+        let chosen = known_scope(&self.nodes, self.scope.clone());
+        let shown: Vec<_> = self.nodes.iter().filter(|n| is_in(n, &chosen)).collect();
+        let sum = capacity::total(shown.iter().copied());
+
+        let source = self.history.as_ref().map(|(source, _)| *source);
+        let found = self.history.as_ref().map(|(_, history)| history);
+        let cpu = points_of(found, &shown, |n| &n.cpu);
+        let memory = points_of(found, &shown, |n| &n.memory);
+
+        let usage = self.usage.as_ref();
+        let now = usage.and_then(|usage| usage_now(usage, &shown));
+        let (cpu_now, memory_now) = latest_usage(now, &cpu, &memory);
+        let resource = |unit, used, pick: fn(&capacity::Amounts) -> f64| {
+            let (requested, limits) = (pick(&sum.requests), pick(&sum.limits));
+            let (allocatable, capacity) = (pick(&sum.allocatable), pick(&sum.capacity));
+            resource_bars(unit, used, requested, limits, allocatable, capacity)
+        };
+        let resources = [
+            ("CPU", resource(Unit::Cores, cpu_now, |a| a.cpu)),
+            ("Memory", resource(Unit::Bytes, memory_now, |a| a.memory)),
+        ];
+        let no_usage = self.usage_error.as_ref();
+        let no_usage = no_usage.filter(|_| cpu_now.is_none() && memory_now.is_none());
+
+        let usage_error = self.usage_error.as_deref();
+        let no_source = source
+            .filter(|_| cpu.is_empty() && memory.is_empty())
+            .and_then(|source| no_source_text(source, usage_error));
+        let has_source = no_source.is_none();
+        let history = match (no_source, &self.history) {
+            (Some(text), _) => UsageHistory::NoSource(text),
+            (None, Some((source, history))) => {
+                let frame = Frame::new(history, utc_offset);
+                UsageHistory::Charts(vec![
+                    TimeChart::new("CPU", Unit::Cores, *source, cpu, frame),
+                    TimeChart::new("Memory", Unit::Bytes, *source, memory, frame),
+                ])
+            }
+            (None, None) if self.loading => UsageHistory::Loading("Loading history…"),
+            (None, None) => UsageHistory::Unknown,
+        };
+        let names = self.nodes.iter().map(|node| node.name.clone());
+        CapacityView {
+            has_ranges: source != Some(Source::Samples),
+            range: self.range,
+            groups: node_groups(&self.nodes),
+            nodes: names.collect(),
+            chosen,
+            source_text: source.filter(|_| has_source).map_or("", Source::text),
+            is_outdated: self.loading && self.history.is_some(),
+            history_error: self
+                .history_error
+                .as_ref()
+                .map(|error| format!("The history could not be loaded: {error}")),
+            history,
+            resources,
+            pods_total: sum.allocatable.pods.to_string(),
+            pods: pods_bar(sum.requests.pods, sum.allocatable.pods),
+            missing: usage.and_then(|usage| missing_text(usage, &shown)),
+            no_usage: no_usage.map(|error| format!("Current usage is not available: {error}")),
+        }
+    }
+}
+
+impl Model for Capacity {
+    type Message = CapacityMessage;
+    type Request = ();
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        let (client, cache) = (self.client.clone(), self.cache.clone());
+        cx.start("usage", move |out| async move {
+            loop {
+                out.send(CapacityMessage::Usage(sample_usage(&client, &cache).await));
+                tokio::time::sleep(SAMPLE_EVERY).await;
+            }
+        });
+        self.read_history(cx);
+    }
+
+    fn update(&mut self, message: CapacityMessage, cx: &mut Context<Self>) {
+        match message {
+            CapacityMessage::Nodes(nodes) => self.nodes = nodes,
+            CapacityMessage::Scope(scope) => self.scope = scope,
+            CapacityMessage::Range(seconds) => {
+                if self.range != seconds {
+                    self.range = seconds;
+                    self.loading = true;
+                    self.read_history(cx);
+                }
+            }
+            CapacityMessage::Usage(Ok((usage, samples))) => {
+                if let Some((Source::Samples, history)) = &mut self.history {
+                    *history = samples;
+                }
+                self.usage = Some(usage);
+                self.usage_error = None;
+            }
+            CapacityMessage::Usage(Err(error)) => self.usage_error = Some(error),
+            // An answer for the range before the chosen one can still arrive.
+            CapacityMessage::History(seconds, _) if seconds != self.range => {}
+            CapacityMessage::History(_, found) => {
+                match found {
+                    Ok(found) => {
+                        self.history = Some(found);
+                        self.history_error = None;
+                    }
+                    Err(error) => self.history_error = Some(error),
+                }
+                self.loading = false;
+                cx.start("history", |out| async move {
+                    tokio::time::sleep(HISTORY_EVERY).await;
+                    out.send(CapacityMessage::HistoryDue);
+                });
+            }
+            CapacityMessage::HistoryDue => self.read_history(cx),
+        }
+    }
+}
+
+/// What [`Capacity`] shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CapacityView {
+    /// Whether to offer [`RANGES`]. Samples cover the time the page was open.
+    pub has_ranges: bool,
+    /// The chosen time range in seconds.
+    pub range: i64,
+    /// The groups of nodes to choose from and their names.
+    pub groups: Vec<(&'static str, String)>,
+    /// The names of all nodes. There is nothing to choose if it is just one.
+    pub nodes: Vec<String>,
+    /// The chosen group or node.
+    pub chosen: String,
+    /// Where the history comes from.
+    pub source_text: &'static str,
+    /// Whether the history of another time range is shown until the one of the
+    /// chosen range is there.
+    pub is_outdated: bool,
+    pub history_error: Option<String>,
+    pub history: UsageHistory,
+    pub resources: [(&'static str, ResourceBars); 2],
+    /// How many pods fit on the nodes.
+    pub pods_total: String,
+    pub pods: Bar,
+    /// Says that the current usage leaves out some nodes.
+    pub missing: Option<String>,
+    /// Says why there is no current usage.
+    pub no_usage: Option<String>,
+}
+
+/// The usage over time.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UsageHistory {
+    /// The cluster has nothing that could tell, which this says.
+    NoSource(String),
+    Charts(Vec<TimeChart>),
+    Loading(&'static str),
+    /// It could not be read. The error is said on its own.
+    Unknown,
 }
 
 #[cfg(test)]

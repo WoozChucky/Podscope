@@ -6,12 +6,14 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use k8s_openapi::jiff::Timestamp;
-use keyboard_types::Key;
 use podscope_observability::cluster_history::{self, Points};
 use podscope_observability::is_absent;
 use podscope_observability::metrics::{self, PodMetric, Usage};
 use podscope_observability::{node_history, pod_history};
 use serde_json::Value;
+
+/// The keys that move between the points of a chart.
+pub use keyboard_types::Key;
 
 /// Seconds in an hour.
 pub const HOUR: i64 = 3600;
@@ -267,6 +269,27 @@ pub fn history_error_text(error: &str, has_history: bool) -> String {
         return format!("{shown}No history: {error}");
     }
     format!("{shown}History refresh failed: {error}")
+}
+
+// ----------------------------------------------------- missing numbers ---
+
+/// Says why numbers are missing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub text: String,
+    /// Whether something failed. A cluster that just has no such source is
+    /// normal, so that is said quietly.
+    pub is_error: bool,
+}
+
+impl Note {
+    /// Says `text` because of `error`.
+    pub fn new(error: &str, text: String) -> Self {
+        Self {
+            text,
+            is_error: !is_absent(error),
+        }
+    }
 }
 
 // -------------------------------------------------------- current usage ---
@@ -626,6 +649,15 @@ mod tests {
             "Showing last successful node sample. Node metrics: down"
         );
         assert_eq!(table_error_text("pod", "down", false), "Pod metrics: down");
+    }
+
+    #[test]
+    fn a_missing_source_is_no_error() {
+        let is_error = |error| Note::new(error, String::new()).is_error;
+        assert!(!is_error(metrics::NOT_INSTALLED));
+        assert!(!is_error(metrics::NOT_ALLOWED));
+        assert!(!is_error(podscope_observability::prometheus::NOT_FOUND));
+        assert!(is_error("connection refused"));
     }
 
     #[test]
