@@ -19,6 +19,7 @@ use crate::metrics_page::MetricsPage;
 use crate::object_details::ObjectDetails;
 use crate::object_menu::Owner;
 use crate::overview::OverviewPage;
+use podscope_core::object_menu::Place;
 
 const USAGE: Usage = Usage {
     cpu_cores: 0.5,
@@ -288,7 +289,7 @@ fn open_metrics_tab(
 ) -> (WindowHandle<Root>, Entity<ObjectDetails>) {
     init(cx);
     let table: Table = cx.new(|cx| {
-        let model = ResourceTable::new(conn(), page, Vec::new(), true);
+        let model = ResourceTable::new(conn(), page, Vec::new(), Place::native(true));
         let mut table = Part::new(model, |_, _, _| {}, cx);
         table.send(M::Rows(RowDelta::Replace(vec![object.clone()])), cx);
         table.send(M::Panel(PanelMessage::Open(object)), cx);

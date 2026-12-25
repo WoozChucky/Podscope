@@ -15,7 +15,7 @@ use podscope_core::main_window::{MainWindow, WindowMessage as W, WindowRequest};
 use podscope_core::model::Model;
 use podscope_core::navigation::{connection_hint, NO_CLUSTER, NO_PAGE};
 use podscope_core::notice;
-use podscope_core::object_menu::{Jump, JumpTo};
+use podscope_core::object_menu::{Jump, JumpTo, Place};
 use podscope_core::object_panel::{PanelMessage, PanelRequest};
 use podscope_core::page::Page;
 use podscope_core::port_forward_view::ForwardsMessage;
@@ -473,7 +473,12 @@ impl Frame {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PageView {
-        let model = IntegrationTable::new(conn.clone(), source, namespaces, self.is_main());
+        let model = IntegrationTable::new(
+            conn.clone(),
+            source,
+            namespaces,
+            Place::native(self.is_main()),
+        );
         let on_request = does(cx.weak_entity(), IntegrationMessage::Panel);
         let table = cx.new(|cx| Part::new(model, on_request, cx));
         PageView::Integration(cx.new(|cx| IntegrationList::new(conn, table, window, cx)))
@@ -504,7 +509,12 @@ impl Frame {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<ResourceList> {
-        let model = ResourceTable::new(conn.clone(), page, namespaces, self.is_main());
+        let model = ResourceTable::new(
+            conn.clone(),
+            page,
+            namespaces,
+            Place::native(self.is_main()),
+        );
         let on_request = does(cx.weak_entity(), M::Panel);
         let table = cx.new(|cx| Part::new(model, on_request, cx));
         cx.new(|cx| ResourceList::new(conn, table, window, cx))

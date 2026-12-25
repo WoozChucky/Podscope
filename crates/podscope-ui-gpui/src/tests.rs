@@ -27,6 +27,7 @@ use crate::frame::{Frame, Main};
 use crate::object_menu::Table;
 use crate::part::Part;
 use crate::resource_list::ResourceList;
+use podscope_core::object_menu::Place;
 
 /// Gets GPUI ready, without the settings and clusters of whoever runs this.
 pub fn init(cx: &mut TestAppContext) {
@@ -172,7 +173,7 @@ fn every_page_opens(cx: &mut TestAppContext) {
 fn open(cx: &mut TestAppContext) -> (WindowHandle<Root>, Table) {
     init(cx);
     let table: Entity<_> = cx.new(|cx| {
-        let model = ResourceTable::new(conn(), Page::Pods, Vec::new(), true);
+        let model = ResourceTable::new(conn(), Page::Pods, Vec::new(), Place::native(true));
         let mut table = Part::new(model, |_, _, _| {}, cx);
         let rows = (0..500).map(|n| row("shop", &format!("web-{n:03}")));
         table.send(M::Rows(RowDelta::Replace(rows.collect())), cx);

@@ -10,7 +10,7 @@ use crate::grid::{self, count_text, Column, Grid, GridMessage};
 use crate::k8s::ClusterConn;
 use crate::model::{Context, Model};
 use crate::object_details::facts;
-use crate::object_menu::{kind_of, JumpTo};
+use crate::object_menu::{kind_of, JumpTo, Place};
 use crate::object_panel::{ObjectPanel, PanelMessage, PanelRequest};
 use crate::page::Page;
 use crate::rows::{CellView, RowView};
@@ -149,14 +149,9 @@ pub enum IntegrationMessage {
 }
 
 impl IntegrationTable {
-    pub fn new(
-        conn: ClusterConn,
-        source: Source,
-        namespaces: Vec<String>,
-        main_window: bool,
-    ) -> Self {
+    pub fn new(conn: ClusterConn, source: Source, namespaces: Vec<String>, place: Place) -> Self {
         Self {
-            panel: ObjectPanel::new(conn.clone(), main_window),
+            panel: ObjectPanel::new(conn.clone(), place),
             conn,
             source,
             rows: Vec::new(),
@@ -375,7 +370,7 @@ mod tests {
     #[test]
     fn earlier_rows_stay_when_a_list_fails() {
         let source = Source::Flux(FluxView::Kustomizations);
-        let mut table = IntegrationTable::new(conn(), source, Vec::new(), true);
+        let mut table = IntegrationTable::new(conn(), source, Vec::new(), Place::native(true));
         assert_eq!(table.empty_text(), None);
         assert_eq!(
             table.loading_text().as_deref(),
@@ -399,7 +394,7 @@ mod tests {
     #[test]
     fn objects_of_several_kinds_can_share_a_name() {
         let source = Source::ExternalSecrets(EsoView::SecretStores);
-        let mut table = IntegrationTable::new(conn(), source, Vec::new(), true);
+        let mut table = IntegrationTable::new(conn(), source, Vec::new(), Place::native(true));
         let store = of_kind("SecretStore", "vault");
         let cluster = of_kind("ClusterSecretStore", "vault");
         let jump = JumpTo::Object {

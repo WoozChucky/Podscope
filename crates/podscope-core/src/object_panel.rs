@@ -11,7 +11,7 @@ use crate::k8s::ClusterConn;
 use crate::model::{Context, Model};
 use crate::object_menu::{
     self, fetch_values, first_port, kind_of, local_port, service_forward, Command, DetailTab,
-    Entry, Jump, JumpTo, ObjectRequest, ValueEntry, What,
+    Entry, Jump, JumpTo, ObjectRequest, Place, ValueEntry, What,
 };
 use crate::port_forward_view;
 use crate::rows::RowView;
@@ -59,7 +59,7 @@ struct Wanted {
 pub struct ObjectPanel {
     conn: ClusterConn,
     /// The dock and Ask AI are only in the main window.
-    main_window: bool,
+    place: Place,
     pub status: Status,
     /// The object whose details are open.
     pub selected: Option<RowView>,
@@ -131,10 +131,10 @@ pub(crate) fn describe(result: &Result<String>) -> (bool, String) {
 }
 
 impl ObjectPanel {
-    pub fn new(conn: ClusterConn, main_window: bool) -> Self {
+    pub fn new(conn: ClusterConn, place: Place) -> Self {
         Self {
             conn,
-            main_window,
+            place,
             status: None,
             selected: None,
             tab: DetailTab::default(),
@@ -156,7 +156,7 @@ impl ObjectPanel {
             group,
             kind,
             row,
-            self.main_window,
+            self.place,
         )
     }
 
@@ -266,7 +266,7 @@ impl ObjectPanel {
             })),
             Command::Jump(jump) => cx.request(PanelRequest::Jump(jump)),
             // Only the main window has a choice of namespaces.
-            Command::OnlyNamespace if !self.main_window => {}
+            Command::OnlyNamespace if !self.place.main_window => {}
             Command::OnlyNamespace => {
                 self.status = Some((true, format!("Showing only namespace {name}.")));
                 cx.request(PanelRequest::PickNamespaces(vec![name]));
@@ -492,7 +492,7 @@ mod tests {
 
     #[test]
     fn an_action_asks_before_it_changes_anything() {
-        let mut panel = ObjectPanel::new(conn(), true);
+        let mut panel = ObjectPanel::new(conn(), Place::native(true));
         let cx = run(&mut panel, Command::Request(What::Act(Action::Delete)));
         assert_eq!(cx.changes(), 0);
         assert!(panel.confirming.is_some());
@@ -512,7 +512,7 @@ mod tests {
 
     #[test]
     fn the_editor_ignores_what_belongs_to_an_earlier_text() {
-        let mut panel = ObjectPanel::new(conn(), true);
+        let mut panel = ObjectPanel::new(conn(), Place::native(true));
         let edit = || Command::Request(What::EditYaml);
         assert_eq!(run(&mut panel, edit()).started(), ["yaml"]);
         run(&mut panel, edit());
@@ -543,7 +543,7 @@ mod tests {
 
     #[test]
     fn late_values_of_another_object_are_not_shown() {
-        let mut panel = ObjectPanel::new(conn(), true);
+        let mut panel = ObjectPanel::new(conn(), Place::native(true));
         let values = || Command::Request(What::Values);
         run(&mut panel, values());
         send(&mut panel, PanelMessage::CloseValues);
@@ -556,7 +556,7 @@ mod tests {
 
     #[test]
     fn commands_that_need_the_window_are_requests() {
-        let mut panel = ObjectPanel::new(conn(), true);
+        let mut panel = ObjectPanel::new(conn(), Place::native(true));
         let mut cx = run(&mut panel, Command::Logs(Some("app".into())));
         match cx.take_requests().pop() {
             Some(PanelRequest::OpenDock(DockRequest::Logs { pod, container, .. })) => {
@@ -570,7 +570,7 @@ mod tests {
 
     #[test]
     fn a_pod_is_forwarded_from_its_first_port() {
-        let mut panel = ObjectPanel::new(conn(), true);
+        let mut panel = ObjectPanel::new(conn(), Place::native(true));
         let mut pod = row("shop", "web");
         pod.object["spec"] = json!({"containers": [{"ports": [{"containerPort": 80}]}]});
         let request = ObjectRequest {

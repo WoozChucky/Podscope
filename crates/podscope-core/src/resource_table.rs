@@ -23,7 +23,7 @@ use crate::discovery::DiscoveryCache;
 use crate::grid::{self, count_text, Column, Grid, GridMessage};
 use crate::k8s::ClusterConn;
 use crate::model::{Context, Model, Out};
-use crate::object_menu::JumpTo;
+use crate::object_menu::{JumpTo, Place};
 use crate::object_panel::{ObjectPanel, PanelMessage, PanelRequest};
 use crate::page::Page;
 use crate::rows::{self, CellView, KindSpec, RowView};
@@ -249,17 +249,17 @@ pub enum TableMessage {
 }
 
 impl ResourceTable {
-    pub fn new(conn: ClusterConn, page: Page, namespaces: Vec<String>, main_window: bool) -> Self {
+    pub fn new(conn: ClusterConn, page: Page, namespaces: Vec<String>, place: Place) -> Self {
         let spec = rows::kind_spec(&page, &conn.discovery);
         let grid = load_grid(&page, &spec);
-        Self::with_grid(conn, page, namespaces, main_window, spec, grid)
+        Self::with_grid(conn, page, namespaces, place, spec, grid)
     }
 
     fn with_grid(
         conn: ClusterConn,
         page: Page,
         namespaces: Vec<String>,
-        main_window: bool,
+        place: Place,
         spec: KindSpec,
         grid: Grid,
     ) -> Self {
@@ -270,7 +270,7 @@ impl ResourceTable {
             None => (String::new(), page.title()),
         };
         Self {
-            panel: ObjectPanel::new(conn.clone(), main_window),
+            panel: ObjectPanel::new(conn.clone(), place),
             rows: conn.cache.rows(&page).unwrap_or_default(),
             loaded: conn.cache.has_rows(&page),
             conn,
@@ -1232,7 +1232,7 @@ mod tests {
         let conn = conn();
         let spec = rows::kind_spec(&page, &conn.discovery);
         let grid = make_grid(&page, &spec, ("test", "test"), None, HashMap::new());
-        ResourceTable::with_grid(conn, page, Vec::new(), true, spec, grid)
+        ResourceTable::with_grid(conn, page, Vec::new(), Place::native(true), spec, grid)
     }
 
     fn send(table: &mut ResourceTable, message: TableMessage) -> Context<ResourceTable> {

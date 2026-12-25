@@ -19,7 +19,7 @@ use podscope_core::grid::GridMessage;
 use podscope_core::integration_table::{IntegrationMessage, IntegrationTable, Listed, Source};
 use podscope_core::k8s::ClusterConn;
 use podscope_core::node_view::{NodePods, NodePodsMessage};
-use podscope_core::object_menu::Jump;
+use podscope_core::object_menu::{Jump, Place};
 use podscope_core::object_panel::{PanelMessage, PanelRequest};
 use podscope_core::page::Page;
 use podscope_core::port_forward_view::ForwardsMessage;
@@ -141,7 +141,7 @@ fn table(
     let asked = Requests::default();
     let requests = asked.clone();
     let table = cx.new(|cx| {
-        let model = ResourceTable::new(conn.clone(), page, Vec::new(), true);
+        let model = ResourceTable::new(conn.clone(), page, Vec::new(), Place::native(true));
         let ask = move |_: &mut _, request, _: &mut Context<_>| requests.borrow_mut().push(request);
         let mut table = Part::new(model, ask, cx);
         table.send(TableMessage::Rows(RowDelta::Replace(rows)), cx);
@@ -324,7 +324,7 @@ fn integration(
 ) -> (WindowHandle<Root>, Integration) {
     init(cx);
     let table = cx.new(|cx| {
-        let model = IntegrationTable::new(conn(), source, Vec::new(), true);
+        let model = IntegrationTable::new(conn(), source, Vec::new(), Place::native(true));
         let mut table = Part::new(model, |_, _, _| {}, cx);
         table.send(IntegrationMessage::Listed(listed), cx);
         table

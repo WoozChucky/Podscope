@@ -21,6 +21,7 @@ use crate::ui::object_menu::{
 };
 use crate::ui::resource_list::use_main_window;
 use crate::ui::table_view::{row_class, use_table_view, Piece};
+use podscope_core::object_menu::Place;
 
 /// Placeholder shown when the cluster has none of the kinds of the page.
 pub fn not_installed(title: &str, source: Source) -> Element {
@@ -64,7 +65,14 @@ pub fn IntegrationListPage(
         namespaces: use_hook(try_consume_context::<NamespacePicker>),
     };
     let table = use_part(
-        || IntegrationTable::new(conn.clone(), source, ns_filter.clone(), main_window),
+        || {
+            IntegrationTable::new(
+                conn.clone(),
+                source,
+                ns_filter.clone(),
+                Place::web(main_window),
+            )
+        },
         move |table, request| {
             if let Err(e) = host.run(request) {
                 table.send(M::Panel(PanelMessage::Status(Some((false, e)))));

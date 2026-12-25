@@ -25,6 +25,7 @@ use crate::ui::object_menu::{
 };
 use crate::ui::table_view::{row_class, use_table_view, Piece, TableView};
 use crate::ui::yaml_editor::YamlEditorModal;
+use podscope_core::object_menu::Place;
 
 /// Marks a window with a single view. The dock and Ask AI are only in the main
 /// window, so what opens them is left out.
@@ -54,7 +55,14 @@ pub fn ResourceListPage(
         namespaces: use_hook(try_consume_context::<NamespacePicker>),
     };
     let table = use_part(
-        || ResourceTable::new(conn.clone(), page.clone(), ns_filter.clone(), main_window),
+        || {
+            ResourceTable::new(
+                conn.clone(),
+                page.clone(),
+                ns_filter.clone(),
+                Place::web(main_window),
+            )
+        },
         move |table, request| {
             if let Err(e) = host.run(request) {
                 table.send(M::Panel(PanelMessage::Status(Some((false, e)))));

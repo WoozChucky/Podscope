@@ -16,6 +16,31 @@ use crate::page::Page;
 use crate::rows::RowView;
 use crate::workspace::{AskResource, AskSeed};
 
+/// Where a menu is shown, which decides what it can offer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    /// Only the main window has the dock and Ask AI.
+    pub main_window: bool,
+    /// The web view is deprecated and does not get new commands.
+    pub native: bool,
+}
+
+impl Place {
+    pub fn native(main_window: bool) -> Self {
+        Self {
+            main_window,
+            native: true,
+        }
+    }
+
+    pub fn web(main_window: bool) -> Self {
+        Self {
+            main_window,
+            native: false,
+        }
+    }
+}
+
 /// The tabs of the details of an object.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum DetailTab {
@@ -266,8 +291,9 @@ pub fn entries(
     group: &str,
     kind: &str,
     row: &RowView,
-    main_window: bool,
+    place: Place,
 ) -> Vec<Entry> {
+    let main_window = place.main_window;
     let item = |label: &str, command: Command| Entry::Item(label.to_string(), command);
     let act = |action: Action| {
         // Every action asks first, like a menu that ends in "…" suggests.
@@ -822,18 +848,25 @@ mod tests {
         let namespace = if kind == "Node" { "" } else { "shop" };
         let row = row(namespace, "web", object);
         let discovery = DiscoveryCache::default();
-        entries("dev", &discovery, group, kind, &row, main_window)
-            .into_iter()
-            .map(|entry| match entry {
-                Entry::Item(label, _) => label,
-                Entry::Separator => "-".to_string(),
-                Entry::Submenu(label, items) => {
-                    let items: Vec<String> = items.into_iter().map(|(label, _)| label).collect();
-                    format!("{label}: {}", items.join(", "))
-                }
-            })
-            .filter(|label| !label.starts_with("Ask AI"))
-            .collect()
+        entries(
+            "dev",
+            &discovery,
+            group,
+            kind,
+            &row,
+            Place::web(main_window),
+        )
+        .into_iter()
+        .map(|entry| match entry {
+            Entry::Item(label, _) => label,
+            Entry::Separator => "-".to_string(),
+            Entry::Submenu(label, items) => {
+                let items: Vec<String> = items.into_iter().map(|(label, _)| label).collect();
+                format!("{label}: {}", items.join(", "))
+            }
+        })
+        .filter(|label| !label.starts_with("Ask AI"))
+        .collect()
     }
 
     #[test]
@@ -959,7 +992,7 @@ mod tests {
             "",
             "ConfigMap",
             &row("a", "c", owned),
-            true,
+            Place::web(true),
         );
         let jump = Jump {
             page: Page::Generic("example.io/v1/Widget".into()),
@@ -982,7 +1015,14 @@ mod tests {
             "spec": {"nodeName": "n1", "containers": [{"name": "a"}, {"name": "b"}]}
         });
         let discovery = DiscoveryCache::default();
-        let all = entries("dev", &discovery, "", "Pod", &row("ns", "p", object), true);
+        let all = entries(
+            "dev",
+            &discovery,
+            "",
+            "Pod",
+            &row("ns", "p", object),
+            Place::web(true),
+        );
         let labels: Vec<String> = tool_groups(all)
             .into_iter()
             .map(|entry| match entry {
