@@ -686,7 +686,11 @@ pub fn pod_row(pod: &Pod) -> RowView {
 
     let (dot, cls) = phase_dot(Some(phase));
     let status_cell = dot_cell(phase.to_string(), dot, cls);
-    let ready_cell = ratio_cell(ready, total);
+    // The containers of a Pod that has done its work are not ready, as they should.
+    let ready_cell = match phase {
+        "Succeeded" => cell(format!("{ready}/{total}"), "dim"),
+        _ => ratio_cell(ready, total),
+    };
     let restarts_cell = if restarts > 0 {
         cell(restarts.to_string(), "phase-pending")
     } else {
@@ -1325,6 +1329,20 @@ mod node_status_tests {
         });
         let row = super::replica_set_row(&serde_json::from_value(set).unwrap());
         assert_eq!(row.cells[0].text, "0/1");
+    }
+
+    #[test]
+    fn a_pod_that_has_done_its_work_is_not_shown_as_broken() {
+        let ready = |phase: &str| {
+            let pod = serde_json::json!({
+                "metadata": {"name": "job-1", "namespace": "shop"},
+                "spec": {"containers": [{"name": "job"}]},
+                "status": {"phase": phase},
+            });
+            super::pod_row(&serde_json::from_value(pod).unwrap()).cells[1].clone()
+        };
+        assert_eq!(ready("Succeeded").text, "0/1");
+        assert_ne!(ready("Succeeded").dot, ready("Failed").dot);
     }
 
     #[test]
