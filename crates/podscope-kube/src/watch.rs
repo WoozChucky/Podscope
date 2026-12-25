@@ -7,10 +7,15 @@
 //! [`RowDelta::Replace`]; later re-lists (resource-version expiry) do the
 //! same, so the table is never left half-updated.
 
+use std::collections::BTreeMap;
 use std::mem;
+use std::time::Duration;
 
 use anyhow::Result;
-use kube::api::{Api, Resource, ResourceExt};
+use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
+use kube::api::{Api, ListParams, Resource, ResourceExt};
+use kube::core::Selector;
 use kube::Client;
 use serde::de::DeserializeOwned;
 
@@ -241,6 +246,90 @@ where
     }
 }
 
+/// Follows the Pods that a selector picks, by name, until it is cancelled. All
+/// of them are passed on after every change.
+///
+/// Like the tables, it reads them every five seconds if watching is not
+/// allowed, and tries again after any other error. An error is passed on if
+/// there was no answer since the one before.
+pub async fn follow_pods(
+    client: &Client,
+    namespace: &str,
+    selector: &LabelSelector,
+    mut on_change: impl FnMut(Result<&BTreeMap<String, Pod>>),
+) {
+    let selector = match Selector::try_from(selector.clone()) {
+        Ok(selector) => selector,
+        Err(e) => return on_change(Err(e.into())),
+    };
+    let api: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let mut pause = Duration::from_secs(1);
+    loop {
+        let mut answered = false;
+        let passed_on = |pods: &BTreeMap<String, Pod>| {
+            answered = true;
+            on_change(Ok(pods));
+        };
+        let Err(e) = watch_pods(api.clone(), &selector, passed_on).await else {
+            return;
+        };
+        if matches!(watcher_status_code(&e), Some(401 | 403)) {
+            break;
+        }
+        if answered {
+            pause = Duration::from_secs(1);
+        } else {
+            on_change(Err(anyhow::anyhow!("{e:#}")));
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_secs(30));
+    }
+    loop {
+        match api
+            .list(&ListParams::default().labels_from(&selector))
+            .await
+        {
+            Ok(list) => {
+                let named = list.items.into_iter().map(|pod| (pod.name_any(), pod));
+                on_change(Ok(&named.collect()));
+            }
+            Err(e) => on_change(Err(crate::manifest::explain(e))),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+/// Ends with the first error.
+async fn watch_pods(
+    api: Api<Pod>,
+    selector: &Selector,
+    mut on_change: impl FnMut(&BTreeMap<String, Pod>),
+) -> std::result::Result<(), kube::runtime::watcher::Error> {
+    use futures::TryStreamExt;
+    use kube::runtime::watcher::{self, Event};
+
+    let config = watcher::Config::default().labels_from(selector);
+    let mut stream = Box::pin(watcher::watcher(api, config));
+    let (mut pods, mut listed) = (BTreeMap::new(), BTreeMap::new());
+    while let Some(event) = stream.try_next().await? {
+        match event {
+            Event::Apply(pod) => drop(pods.insert(pod.name_any(), pod)),
+            Event::Delete(pod) => drop(pods.remove(&pod.name_any())),
+            Event::Init => {
+                listed.clear();
+                continue;
+            }
+            Event::InitApply(pod) => {
+                listed.insert(pod.name_any(), pod);
+                continue;
+            }
+            Event::InitDone => pods = mem::take(&mut listed),
+        }
+        on_change(&pods);
+    }
+    Ok(())
+}
+
 /// The HTTP status code behind a watcher error, if any (for the autoscaling
 /// v2→v1 fallback and the 401/403 polling fallback).
 fn watcher_status_code(e: &kube::runtime::watcher::Error) -> Option<u16> {
@@ -278,6 +367,103 @@ mod tests {
 
     fn names(rows: &[RowView]) -> Vec<&str> {
         rows.iter().map(|r| r.name.as_str()).collect()
+    }
+
+    /// An API server where watching is allowed or not. Returns the number of each
+    /// time that the Pods were passed on, with their names, and what was asked.
+    async fn followed(may_watch: bool, times: usize) -> (Vec<Vec<String>>, Vec<String>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::{Arc, Mutex};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let requests = asked.clone();
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for socket in listener.incoming() {
+                let mut socket = socket.unwrap();
+                let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
+                let request = lines.next().unwrap().unwrap();
+                lines.find(|line| line.as_ref().unwrap().is_empty());
+                let pod = |name: &str| {
+                    let version = json!({"name": name, "resourceVersion": "2"});
+                    json!({"apiVersion": "v1", "kind": "Pod", "metadata": version})
+                };
+                let is_watch = request.contains("watch=");
+                requests.lock().unwrap().push(request);
+                let (status, body) = match (is_watch, may_watch) {
+                    (true, false) => (
+                        "403 Forbidden",
+                        json!({"kind": "Status", "status": "Failure", "code": 403,
+                            "reason": "Forbidden", "message": "no"})
+                        .to_string(),
+                    ),
+                    (true, true) => {
+                        let added = json!({"type": "ADDED", "object": pod("web-2")});
+                        let deleted = json!({"type": "DELETED", "object": pod("web-1")});
+                        ("200 OK", format!("{added}\n{deleted}\n"))
+                    }
+                    (false, _) => (
+                        "200 OK",
+                        json!({"apiVersion": "v1", "kind": "PodList",
+                            "metadata": {"resourceVersion": "1"}, "items": [pod("web-1")]})
+                        .to_string(),
+                    ),
+                };
+                // The answer to a watch does not end.
+                let length = match is_watch && may_watch {
+                    true => String::new(),
+                    false => format!("Content-Length: {}\r\n", body.len()),
+                };
+                let head = format!("HTTP/1.1 {status}\r\nConnection: close\r\n{length}\r\n");
+                socket.write_all(head.as_bytes()).unwrap();
+                socket.write_all(body.as_bytes()).unwrap();
+                if is_watch {
+                    open.push(socket);
+                }
+            }
+        });
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let config = kube::Config::new(address.parse().unwrap());
+        let client = Client::try_from(config).unwrap();
+        let selector: LabelSelector =
+            serde_json::from_value(json!({"matchLabels": {"app": "web"}})).unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let on_change = move |pods: Result<&BTreeMap<String, Pod>>| {
+            sender
+                .send(pods.unwrap().keys().cloned().collect())
+                .unwrap();
+        };
+        let follow = follow_pods(&client, "shop", &selector, on_change);
+        let mut seen = Vec::new();
+        let read = async {
+            while seen.len() < times {
+                seen.push(receiver.recv().await.unwrap());
+            }
+        };
+        tokio::select! {
+            _ = follow => panic!("it does not end by itself"),
+            _ = read => {}
+        }
+        let asked = asked.lock().unwrap().clone();
+        (seen, asked)
+    }
+
+    #[tokio::test]
+    async fn pods_of_a_selector_are_followed() {
+        let (seen, asked) = followed(true, 3).await;
+        assert_eq!(seen, [vec!["web-1"], vec!["web-1", "web-2"], vec!["web-2"]]);
+        assert!(asked.iter().all(|request| {
+            request.contains("/namespaces/shop/pods") && request.contains("labelSelector=app%3Dweb")
+        }));
+    }
+
+    #[tokio::test]
+    async fn pods_are_listed_when_they_may_not_be_watched() {
+        let (seen, _) = followed(false, 2).await;
+        assert_eq!(seen, [["web-1"], ["web-1"]]);
     }
 
     #[test]
