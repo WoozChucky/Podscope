@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use keyboard_types::{Code, Key, Modifiers};
 use podscope_ai as ai;
+use podscope_kube::copy;
 
 use crate::ask_ai::Around;
 use crate::background_prompts::{PromptForm, PromptFormMessage};
@@ -811,11 +812,15 @@ impl MainWindow {
         let shells = self.dock.tabs.iter();
         let shells = shells.filter(|tab| tab.kind == DockTabKind::Terminal);
         let shells = shells.filter(|tab| is_same(&tab.context)).count();
+        let copies = copy::list().into_iter();
+        let copies = copies.filter(|copy| is_same_server(&copy.request.server, &server));
+        let copies = copies.count();
         self.dialog = Some(Dialog::Lock(LockDialog {
             name: self.cluster_name(context),
             others: others.map(|other| self.cluster_name(other)).collect(),
             locks: locks_it,
             shells: if locks_it { shells } else { 0 },
+            copies: if locks_it { copies } else { 0 },
             unreadable: locks().problem(),
             server,
             error: None,
@@ -833,6 +838,10 @@ impl MainWindow {
         (dialog.error, dialog.is_busy) = (None, true);
         let server = dialog.server.clone();
         cx.start(LOCK, move |out| async move {
+            // These can take long, and the user agreed to it.
+            if lock.is_read_only() {
+                copy::stop_on(&server);
+            }
             // Half of a change can be worse than all of it.
             while lock.is_read_only() && notice::is_running() {
                 tokio::time::sleep(Duration::from_millis(100)).await;

@@ -326,7 +326,7 @@ fn background_processes_are_listed_and_stopped(cx: &mut TestAppContext) {
         local_port: 8080,
         pod_port: 80,
     };
-    let listed = ProcessMessage::Listed(vec![forward], Vec::new());
+    let listed = ProcessMessage::Listed(vec![forward], Vec::new(), Vec::new());
     cx.update(|cx| processes.update(cx, |processes, cx| processes.send(listed, cx)));
     assert_eq!(count(cx), 1);
     all.click(cx, "processes");

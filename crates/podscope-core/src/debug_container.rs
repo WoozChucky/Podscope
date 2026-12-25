@@ -15,7 +15,7 @@ use serde_json::Value;
 use crate::blocked;
 use crate::k8s::ClusterConn;
 use crate::model::{self, Context, Model};
-use crate::object_menu::container_names_of;
+use crate::object_menu::{container_names_of, default_container};
 use crate::settings;
 
 pub const IMAGE: &str = "Image";
@@ -184,15 +184,19 @@ impl Choices {
                 .into());
         }
         let containers = container_names_of(pod, "containers");
-        let annotation = &pod["metadata"]["annotations"]["kubectl.kubernetes.io/default-container"];
-        let named = annotation.as_str().map(String::from);
-        let named = named.filter(|name| containers.contains(name));
         Ok(Self {
-            first: named.or_else(|| containers.first().cloned()),
+            first: default_container(pod),
             is_without_root: pod["spec"]["securityContext"]["runAsNonRoot"] == true,
             containers,
         })
     }
+}
+
+/// A Pod as it is now, for a form about it.
+pub(crate) async fn load_pod(client: Client, namespace: &str, pod: &str) -> Result<Value, String> {
+    let pods: Api<Pod> = Api::namespaced(client, namespace);
+    let pod = pods.get(pod).await.map_err(|e| format!("{e:#}"))?;
+    serde_json::to_value(&pod).map_err(|e| e.to_string())
 }
 
 /// The form for a debug container.
@@ -307,16 +311,11 @@ impl Model for DebugForm {
     type Request = DebugFormRequest;
 
     fn start(&mut self, cx: &mut Context<Self>) {
-        let pods: Api<Pod> = Api::namespaced(self.conn.client.clone(), &self.namespace);
+        let (client, namespace) = (self.conn.client.clone(), self.namespace.clone());
         let pod = self.pod.clone();
         cx.start("pod to debug", move |out| async move {
-            let choices = match pods.get(&pod).await {
-                Ok(pod) => serde_json::to_value(&pod)
-                    .map_err(|e| e.to_string())
-                    .and_then(|pod| Choices::of(&pod)),
-                Err(e) => Err(format!("{e:#}")),
-            };
-            out.send(DebugMessage::Loaded(choices));
+            let pod = load_pod(client, &namespace, &pod).await;
+            out.send(DebugMessage::Loaded(pod.and_then(|pod| Choices::of(&pod))));
         });
     }
 

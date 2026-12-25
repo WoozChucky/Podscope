@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use podscope_ai::{self as ai, AiRunInfo};
+use podscope_kube::copy::{self, CopyInfo};
 use podscope_kube::portforward::{self, ForwardInfo};
 
 use crate::model::{Context, Model};
@@ -13,17 +14,19 @@ pub const LABEL: &str = "Processes";
 pub const TIP: &str = "View and stop background port-forwards";
 pub const EMPTY: &str = "No active background processes";
 
-/// The port forwards and the AI runs of this Podscope.
+/// The port forwards, the AI runs and the copies of this Podscope.
 #[derive(Default)]
 pub struct Processes {
     forwards: Vec<ForwardInfo>,
     ai_runs: Vec<AiRunInfo>,
+    copies: Vec<CopyInfo>,
     pub is_open: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ProcessKind {
     PortForward,
+    Copy,
     AiRun,
 }
 
@@ -31,6 +34,7 @@ impl ProcessKind {
     pub fn title(self) -> &'static str {
         match self {
             Self::PortForward => "Port Forwards",
+            Self::Copy => "File Copies",
             Self::AiRun => "Ask AI",
         }
     }
@@ -38,13 +42,14 @@ impl ProcessKind {
     pub fn stop_tip(self) -> &'static str {
         match self {
             Self::PortForward => "Stop port-forward",
+            Self::Copy => "Stop copy",
             Self::AiRun => "Stop AI run",
         }
     }
 }
 
 pub enum ProcessMessage {
-    Listed(Vec<ForwardInfo>, Vec<AiRunInfo>),
+    Listed(Vec<ForwardInfo>, Vec<AiRunInfo>, Vec<CopyInfo>),
     /// Opens or closes the panel.
     Open(bool),
     Stop(ProcessKind, u64),
@@ -52,15 +57,17 @@ pub enum ProcessMessage {
 
 impl Processes {
     pub fn count(&self) -> usize {
-        self.forwards.len() + self.ai_runs.len()
+        self.forwards.len() + self.ai_runs.len() + self.copies.len()
     }
 
     /// What runs, by kind. A kind without any is left out.
     pub fn sections(&self) -> Vec<(ProcessKind, Vec<ProcessRow>)> {
         let forwards = self.forwards.iter().map(ProcessRow::from).collect();
         let ai_runs = self.ai_runs.iter().map(ProcessRow::from).collect();
+        let copies = self.copies.iter().map(ProcessRow::from).collect();
         let sections = [
             (ProcessKind::PortForward, forwards),
+            (ProcessKind::Copy, copies),
             (ProcessKind::AiRun, ai_runs),
         ];
         let is_used = |(_, rows): &(_, Vec<_>)| !rows.is_empty();
@@ -74,12 +81,12 @@ impl Model for Processes {
 
     fn start(&mut self, cx: &mut Context<Self>) {
         cx.start("processes", |out| async move {
-            let mut last = (Vec::new(), Vec::new());
+            let mut last = (Vec::new(), Vec::new(), Vec::new());
             loop {
-                let now = (portforward::list(), ai::list_runs());
+                let now = (portforward::list(), ai::list_runs(), copy::list());
                 if now != last {
                     last = now.clone();
-                    if !out.send(ProcessMessage::Listed(now.0, now.1)) {
+                    if !out.send(ProcessMessage::Listed(now.0, now.1, now.2)) {
                         return;
                     }
                 }
@@ -90,15 +97,16 @@ impl Model for Processes {
 
     fn update(&mut self, message: ProcessMessage, cx: &mut Context<Self>) {
         match message {
-            ProcessMessage::Listed(forwards, ai_runs) => {
-                (self.forwards, self.ai_runs) = (forwards, ai_runs);
+            ProcessMessage::Listed(forwards, ai_runs, copies) => {
+                (self.forwards, self.ai_runs, self.copies) = (forwards, ai_runs, copies);
             }
             ProcessMessage::Open(is_open) => self.is_open = is_open,
             ProcessMessage::Stop(ProcessKind::PortForward, id) => {
                 self.forwards.retain(|forward| forward.id != id);
                 cx.save(move || portforward::stop(id));
             }
-            // It stays in the list until it has stopped.
+            // These stay in the list until they have stopped.
+            ProcessMessage::Stop(ProcessKind::Copy, id) => cx.save(move || copy::stop(id)),
             ProcessMessage::Stop(ProcessKind::AiRun, id) => cx.save(move || ai::cancel_run(id)),
         }
     }
@@ -127,7 +135,7 @@ mod tests {
     fn only_kinds_that_run_have_a_section() {
         let mut model = Processes::default();
         assert!(model.sections().is_empty());
-        let listed = ProcessMessage::Listed(vec![forward(1), forward(2)], Vec::new());
+        let listed = ProcessMessage::Listed(vec![forward(1), forward(2)], Vec::new(), Vec::new());
         send(&mut model, listed);
         let sections = model.sections();
         assert_eq!((model.count(), sections.len()), (2, 1));
@@ -140,7 +148,7 @@ mod tests {
         let mut model = Processes::default();
         send(
             &mut model,
-            ProcessMessage::Listed(vec![forward(1), forward(2)], Vec::new()),
+            ProcessMessage::Listed(vec![forward(1), forward(2)], Vec::new(), Vec::new()),
         );
         send(
             &mut model,

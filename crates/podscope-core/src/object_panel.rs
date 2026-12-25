@@ -401,6 +401,10 @@ impl ObjectPanel {
                 pod: row.name,
                 container: None,
             })),
+            What::CopyFiles => cx.request(PanelRequest::OpenDialog(PodDialog::CopyFiles {
+                namespace: row.namespace,
+                pod: row.name,
+            })),
             What::EditYaml => self.load_editor(row, cx),
         }
     }

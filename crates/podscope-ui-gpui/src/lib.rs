@@ -80,7 +80,7 @@ use frame::Frame;
 use podscope_core::interface::Start;
 use podscope_core::main_window::MainWindow;
 use podscope_core::update_view::Updates;
-use podscope_core::{debug_container, notice, rescue};
+use podscope_core::{copy_files, debug_container, notice, rescue};
 
 /// Opens the main window and returns when Podscope ends. An error says why it
 /// did not open.
@@ -131,6 +131,7 @@ pub fn run(start: Start) -> Result<(), String> {
     });
     rescue::closed();
     debug_container::end_all();
+    copy_files::end_copies_from_pods();
     notice::finish_changes();
     problem.take().map_or(Ok(()), Err)
 }

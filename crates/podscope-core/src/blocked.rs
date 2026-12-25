@@ -41,7 +41,7 @@ impl Blocked {
 fn is_change(command: &Command) -> bool {
     match command {
         Command::Request(what) => match what {
-            What::Act(_) | What::Debug => true,
+            What::Act(_) | What::Debug | What::CopyFiles => true,
             // Its review works without saving.
             What::EditYaml | What::ForwardPod | What::ForwardService(_) | What::Values => false,
         },
@@ -68,6 +68,11 @@ fn needs(command: &Command, resource: &ApiResource, version: Option<&str>) -> Ve
             What::Act(action) => action_needs(*action, resource),
             What::EditYaml => vec![object("update")],
             What::Debug => debug_needs(version),
+            What::CopyFiles => {
+                let mut needs = vec![Need::of_pod("get", "", On::Object)];
+                needs.extend(stream_needs("exec", On::Object, version));
+                needs
+            }
             What::Values => vec![object("get")],
             What::ForwardPod => stream_needs("portforward", On::Object, version),
             // To a pod that is not known yet.
@@ -244,7 +249,8 @@ mod tests {
         assert_eq!(blocked(&delete), None);
         locks().set(&conn.server, Lock::ReadOnly).unwrap();
         let debug = Command::Request(What::Debug);
-        for command in [&delete, &Command::Terminal(None), &debug] {
+        let copy = Command::Request(What::CopyFiles);
+        for command in [&delete, &Command::Terminal(None), &debug, &copy] {
             assert_eq!(blocked(command), Some(Blocked::ReadOnly));
         }
         for command in [

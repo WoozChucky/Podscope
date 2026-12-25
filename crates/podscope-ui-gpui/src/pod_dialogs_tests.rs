@@ -5,9 +5,11 @@ use std::sync::Arc;
 use gpui_kit::component::Root;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{Entity, TestAppContext, WindowHandle};
+use podscope_core::copy_files::{CopyForm, CopyMessage, Found, Question};
 use podscope_core::debug_container::{Choices, DebugContainer, DebugForm, DebugMessage};
 use podscope_core::dock::DockRequest;
 use podscope_core::main_window::WindowMessage as W;
+use podscope_core::model::Model;
 use podscope_core::object_menu::PodDialog;
 use podscope_core::terminal_view::{End, TerminalMessage, TerminalView, NO_SHELL_TEXT};
 use podscope_core::test_support::conn;
@@ -17,7 +19,7 @@ use serde_json::json;
 use crate::frame::Frame;
 use crate::page_tests::{act, click, is_there};
 use crate::part::Part;
-use crate::pod_dialogs::DebugDialog;
+use crate::pod_dialogs::{CopyDialog, DebugDialog};
 use crate::pod_terminal::PodTerminal;
 use crate::tests::open_frame;
 
@@ -71,15 +73,15 @@ impl Test {
     }
 }
 
-fn give(cx: &mut TestAppContext, form: &Entity<Part<DebugForm>>, message: DebugMessage) {
+fn give<T: Model>(cx: &mut TestAppContext, form: &Entity<Part<T>>, message: T::Message) {
     cx.update(|cx| form.update(cx, |form, cx| form.send(message, cx)));
     cx.run_until_parked();
 }
 
-fn see<R>(
+fn see<T: Model, R>(
     cx: &mut TestAppContext,
-    form: &Entity<Part<DebugForm>>,
-    see: impl FnOnce(&DebugForm) -> R,
+    form: &Entity<Part<T>>,
+    see: impl FnOnce(&T) -> R,
 ) -> R {
     cx.update(|cx| see(form.read(cx).model()))
 }
@@ -206,4 +208,87 @@ fn a_terminal_without_a_shell_offers_a_debug_container(cx: &mut TestAppContext) 
     click(test.window, cx, "debug");
     let form = test.debug_form(cx);
     assert_eq!(see(cx, &form, |form| form.pod.clone()), "web-1");
+}
+
+/// The dialog for a Pod with two containers.
+fn open_copy(test: &Test, cx: &mut TestAppContext) -> Entity<Part<CopyForm>> {
+    let dialog = PodDialog::CopyFiles {
+        namespace: "shop".into(),
+        pod: "web-1".into(),
+    };
+    cx.update(|cx| Frame::open_dialog(&test.frame.downgrade(), conn(), dialog, cx));
+    cx.run_until_parked();
+    let form = cx.update(|cx| {
+        let dialog = test.frame.read(cx).dialog().unwrap();
+        let dialog: Entity<CopyDialog> = dialog.downcast().ok().unwrap();
+        dialog.read(cx).form()
+    });
+    let pod = json!({"spec": {"containers": [{"name": "web"}, {"name": "side"}]}});
+    let found = Found::of(&pod, Some("C:\\Downloads".into()));
+    give(cx, &form, CopyMessage::Loaded(Ok(found)));
+    form
+}
+
+#[gpui_kit::test]
+fn the_copy_dialog_has_paths_for_both_ways(cx: &mut TestAppContext) {
+    let test = Test::new(cx);
+    let form = open_copy(&test, cx);
+    act(test.window, cx, |window, cx| {
+        window.click("path-there", cx);
+        window.input("var/log", cx);
+    });
+    let paths = |cx: &mut TestAppContext| {
+        see(cx, &form, |form| {
+            let paths = form.paths();
+            (paths.there.clone(), paths.here.clone())
+        })
+    };
+    assert_eq!(paths(cx), ("var/log".into(), "C:\\Downloads".into()));
+    assert!(is_there(test.window, cx, "choose-folder"));
+    assert!(!is_there(test.window, cx, "choose-file"));
+    // It has to start with a slash.
+    click(test.window, cx, "copy");
+    assert!(is_there(test.window, cx, "dialog-error-scroll"));
+
+    click(test.window, cx, "To the Pod");
+    assert!(!is_there(test.window, cx, "dialog-error-scroll"));
+    assert!(is_there(test.window, cx, "choose-file"));
+    assert_eq!(paths(cx), ("/tmp".into(), String::new()));
+    // What a chooser gives is shown in the field.
+    give(cx, &form, CopyMessage::Here("C:\\notes.txt".into()));
+    act(test.window, cx, |window, cx| {
+        window.click("path-here", cx);
+        window.press("end", cx);
+        window.input("2", cx);
+    });
+    assert_eq!(paths(cx).1, "C:\\notes.txt2");
+}
+
+#[gpui_kit::test]
+fn the_copy_dialog_asks_before_it_replaces_something(cx: &mut TestAppContext) {
+    let test = Test::new(cx);
+    let form = open_copy(&test, cx);
+    give(cx, &form, CopyMessage::There("/var/log".into()));
+    // No folder has this name, so that nothing is copied when it agrees.
+    let here = std::env::temp_dir().join("podscope-ui-gpui-no-folder");
+    give(cx, &form, CopyMessage::Here(here.display().to_string()));
+    let request = see(cx, &form, |form| form.request().unwrap());
+    let ask = || {
+        let question = Question {
+            text: "It exists already.\nThe copy takes its place.".into(),
+            agree: "Replace",
+        };
+        CopyMessage::Checked(request.clone(), Ok(Some(question)))
+    };
+    give(cx, &form, ask());
+    assert!(is_there(test.window, cx, "copy-question"));
+    assert!(!is_there(test.window, cx, "copy"));
+    // One step back, not out of the dialog.
+    act(test.window, cx, |window, cx| window.press("escape", cx));
+    assert!(!is_there(test.window, cx, "copy-question"));
+    assert!(is_there(test.window, cx, "path-there"));
+
+    give(cx, &form, ask());
+    click(test.window, cx, "agree");
+    assert!(!is_there(test.window, cx, "copy-dialog"));
 }

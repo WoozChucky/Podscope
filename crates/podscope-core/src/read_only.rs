@@ -23,6 +23,8 @@ pub struct LockDialog {
     pub(crate) locks: bool,
     /// How many shells would end.
     pub(crate) shells: usize,
+    /// How many copies of files would stop.
+    pub(crate) copies: usize,
     /// Why it is not known which clusters are read-only.
     pub(crate) unreadable: Option<String>,
     pub error: Option<String>,
@@ -45,7 +47,7 @@ impl LockDialog {
             ));
         }
         text.push(match self.locks {
-            true => "Podscope then refuses to change this cluster, also with Helm and in shells. Looking, logs and port forwards still work.".into(),
+            true => "Podscope then refuses to change this cluster, also with Helm and in shells, and copies no files. Looking, logs and port forwards still work.".into(),
             false => "Actions, shells and Helm can then change this cluster again.".into(),
         });
         if !self.others.is_empty() {
@@ -58,6 +60,11 @@ impl LockDialog {
             0 => {}
             1 => text.push("This ends 1 open shell.".into()),
             count => text.push(format!("This ends {count} open shells.")),
+        }
+        match self.copies {
+            0 => {}
+            1 => text.push("This stops 1 copy of files.".into()),
+            count => text.push(format!("This stops {count} copies of files.")),
         }
         text
     }

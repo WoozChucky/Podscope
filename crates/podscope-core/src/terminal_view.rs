@@ -335,7 +335,7 @@ impl TerminalView {
 
 /// Ends when nothing may change the cluster any more, whichever Podscope that
 /// was decided in.
-async fn until_read_only(server: &str) {
+pub(crate) async fn until_read_only(server: &str) {
     while !locks().drawn(server).is_read_only() {
         tokio::time::sleep(Duration::from_millis(250)).await;
     }

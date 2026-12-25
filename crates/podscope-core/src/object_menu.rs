@@ -199,6 +199,14 @@ pub fn container_names(row: &RowView, field: &str) -> Vec<String> {
     container_names_of(&row.object, field)
 }
 
+/// The container that `kubectl` uses when none is named.
+pub fn default_container(pod: &Value) -> Option<String> {
+    let mut names = container_names_of(pod, "containers");
+    let annotation = &pod["metadata"]["annotations"]["kubectl.kubernetes.io/default-container"];
+    let named = names.iter().position(|name| annotation == name.as_str());
+    (!names.is_empty()).then(|| names.swap_remove(named.unwrap_or(0)))
+}
+
 pub fn container_names_of(pod: &Value, field: &str) -> Vec<String> {
     let containers = pod["spec"][field].as_array();
     let names = containers.into_iter().flatten().map(|c| &c["name"]);
@@ -341,6 +349,13 @@ pub fn entries(
             }
         }
         connect.push(item("Port Forward…", Command::Request(What::ForwardPod)));
+        let is_over = matches!(
+            row.object["status"]["phase"].as_str(),
+            Some("Succeeded" | "Failed")
+        );
+        if place.native && !is_over {
+            connect.push(item("Copy Files…", Command::Request(What::CopyFiles)));
+        }
     } else if is_workload && main_window {
         connect.push(match place.native {
             true => item("Logs", Command::LogsOfWorkload),
@@ -486,6 +501,7 @@ pub fn tool_hint(command: &Command, kind: &str) -> &'static str {
     let action = match command {
         Command::Request(What::Act(action)) => action,
         Command::Request(What::Debug) => return "adds a container with a shell to the running pod",
+        Command::Request(What::CopyFiles) => return "between a container and this PC",
         _ => return "",
     };
     match action {
@@ -522,6 +538,7 @@ pub fn tool_icon(command: &Command) -> Option<ToolIcon> {
             What::ForwardPod | What::ForwardService(_) => I::Forward,
             What::Values => I::Values,
             What::Debug => I::Debug,
+            What::CopyFiles => I::CopyFiles,
             What::Act(action) => match action {
                 Action::Restart => I::Restart,
                 Action::Scale(_) => I::Scale,
@@ -610,6 +627,8 @@ pub enum What {
     Values,
     /// Add a debug container to a Pod.
     Debug,
+    /// Copy files to or from a Pod.
+    CopyFiles,
 }
 
 /// A dialog for a Pod that is not part of a table, because it can also be
@@ -621,6 +640,10 @@ pub enum PodDialog {
         pod: String,
         /// The container to look into, when the user comes from one.
         container: Option<String>,
+    },
+    CopyFiles {
+        namespace: String,
+        pod: String,
     },
 }
 
@@ -724,6 +747,7 @@ pub async fn fetch_values(
 pub enum IconName {
     Browser,
     Copy,
+    CopyFiles,
     Cordon,
     Debug,
     Delete,
@@ -763,6 +787,10 @@ impl IconName {
             ],
             Self::Copy => &["M9 8h11v13H9z", "M15 8V3H4v13h5"],
             Self::Cordon => &[CIRCLE, "M6 6l12 12"],
+            Self::CopyFiles => &[
+                "M4 6.5v11A1.5 1.5 0 0 0 5.5 19h13a1.5 1.5 0 0 0 1.5-1.5V9a1.5 1.5 0 0 0-1.5-1.5H12L10 5H5.5A1.5 1.5 0 0 0 4 6.5z",
+                "M9 13.2h6M12.7 10.9l2.3 2.3-2.3 2.3",
+            ],
             Self::Debug => &[
                 "M8 9a4 4 0 0 1 8 0v6a4 4 0 0 1-8 0z",
                 "M8 12h8",
@@ -961,6 +989,24 @@ mod tests {
         assert!(!separate.contains(&debug));
         let over = json!({"spec": {"containers": containers}, "status": {"phase": "Failed"}});
         assert!(!native(over).contains(&debug));
+    }
+
+    #[test]
+    fn files_can_be_copied_in_every_window_of_the_native_interface() {
+        let copy = Entry::Item("Copy Files…".into(), Command::Request(What::CopyFiles));
+        let pod = |phase: &str| {
+            let containers = json!([{"name": "a"}]);
+            json!({"spec": {"containers": containers}, "status": {"phase": phase}})
+        };
+        let discovery = DiscoveryCache::default();
+        for main_window in [true, false] {
+            let row = row("shop", "web", pod("Running"));
+            let place = Place::native(main_window);
+            let menu = entries("dev", &discovery, "", "Pod", &row, place);
+            assert!(menu.contains(&copy));
+        }
+        assert!(!native(pod("Succeeded")).contains(&copy));
+        assert!(!labels("", "Pod", pod("Running"), true).contains(&"Copy Files…".to_string()));
     }
 
     #[test]
