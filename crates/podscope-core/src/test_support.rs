@@ -119,6 +119,12 @@ fn serve(mut stream: &TcpStream, state: &Mutex<OneObject>) -> std::io::Result<()
 
 impl OneObject {
     fn answer(&mut self, request: &str, body: &[u8]) -> (u16, Value) {
+        if request.contains("selfsubjectaccessreviews") {
+            // The user may do everything, and to ask changes nothing.
+            let mut review: Value = serde_json::from_slice(body).unwrap_or_default();
+            review["status"] = json!({"allowed": true});
+            return (201, review);
+        }
         let kind = self.object["kind"].as_str().unwrap_or_default();
         let plural = format!("{}s", kind.to_lowercase());
         let failure = |code: u16, reason: &str, message: &str| {

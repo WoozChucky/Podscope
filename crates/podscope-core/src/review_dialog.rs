@@ -8,6 +8,7 @@ use kube::Client;
 use podscope_kube::manifest::{self, Proposal, Review, Saved};
 use serde_json::Value;
 
+use crate::blocked;
 use crate::k8s::ClusterConn;
 use crate::model::{Context, Model};
 use crate::review::{compare, Comparison, Row, MAX_LINES};
@@ -42,8 +43,7 @@ pub struct Found {
 
 /// A review from the click on **Review changes** until the change is saved.
 pub struct Reviewing {
-    client: Client,
-    cluster: String,
+    conn: ClusterConn,
     /// Tells this review from an earlier one.
     number: u32,
     asked: Arc<Asked>,
@@ -130,8 +130,7 @@ impl Reviewing {
     /// The first review. The editor stays until it is there.
     pub fn new(conn: &ClusterConn, number: u32, asked: Asked) -> Self {
         Self {
-            client: conn.client.clone(),
-            cluster: conn.context.name.clone(),
+            conn: conn.clone(),
             number,
             asked: Arc::new(asked),
             found: None,
@@ -146,7 +145,7 @@ impl Reviewing {
 
     fn read(&mut self, cx: &mut Context<Self>) {
         self.is_reading = true;
-        let (client, asked, number) = (self.client.clone(), self.asked.clone(), self.number);
+        let (client, asked, number) = (self.conn.client.clone(), self.asked.clone(), self.number);
         cx.start(WORK, move |out| async move {
             out.send(ReviewMessage::Found(number, find(client, asked).await));
         });
@@ -159,9 +158,9 @@ impl Reviewing {
         };
         self.is_saving = true;
         self.error = None;
-        let (client, number) = (self.client.clone(), self.number);
+        let (client, number) = (self.conn.client.clone(), self.number);
         cx.finish(
-            &self.cluster,
+            &self.conn.context.name,
             async move { manifest::save(&client, &proposal).await },
             describe,
             move |result| ReviewMessage::Saved(number, result),
@@ -211,6 +210,11 @@ impl Reviewing {
         let found = self.found.as_ref();
         let is_new = found.is_some_and(|f| f.proposal.is_some() && f.comparison.changes > 0);
         is_new && !self.is_busy()
+    }
+
+    /// Why nothing can be saved in this cluster, if so. A review still works.
+    pub fn blocked(&self) -> Option<String> {
+        blocked::change(&self.conn).map(|blocked| blocked.reason())
     }
 
     /// What the user should know before saving, or why that is not possible.

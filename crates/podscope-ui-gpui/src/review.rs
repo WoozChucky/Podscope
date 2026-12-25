@@ -16,7 +16,7 @@ use podscope_core::review_dialog::{ReviewMessage, Reviewing, BACK, COPY_TEXT, LO
 
 use crate::dialogs::{error, text, Modal};
 use crate::theme::colors;
-use crate::widgets::{button, column, focus_line, row, warning};
+use crate::widgets::{button, column, focus_line, row, unless, warning};
 
 const WIDTH: f32 = 1240.0;
 /// With less room than this for the lines, there is only one column.
@@ -58,7 +58,7 @@ pub fn draw(
     let (remarks, problem) = (review.remarks(), review.error.clone());
     let (can_save, is_busy, busy_label) =
         (review.can_save(), review.is_busy(), review.busy_label());
-    let id = review.id();
+    let (id, blocked) = (review.id(), review.blocked());
     let count = found.rows().len();
     let lines: usize = found.rows().iter().map(lines_in).sum();
 
@@ -82,7 +82,11 @@ pub fn draw(
     let is_wide = WIDTH.min(viewport.width.as_f32() - 40.0) - 36.0 >= TWO_COLUMNS;
     // It has room for all lines from the start, so that the buttons stay where
     // they are when something is opened.
-    let most = (viewport.height.as_f32() - 330.0).max(140.0);
+    let most = match can_save || is_busy || is_outdated {
+        true => (viewport.height.as_f32() - 330.0).max(140.0),
+        // Nothing changes, so there is hardly anything to look at.
+        false => 140.0,
+    };
     let height = (lines as f32 * LINE_HEIGHT + 2.0).clamp(60.0, most);
     let ids = ["remark-1", "remark-2", "remark-3", "remark-4"];
     let remarks = ids.into_iter().zip(remarks);
@@ -113,7 +117,7 @@ pub fn draw(
         let save = button("save", if is_busy { busy_label } else { "Save" });
         let save = save.primary().disabled(!can_save);
         let save = save.on_click(access.sends(|| ReviewMessage::Save));
-        save.into_any_element()
+        unless(save, blocked).into_any_element()
     });
     let send = access.send.clone();
     let modal = Modal {
