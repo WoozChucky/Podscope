@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::Root;
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::{Root, WindowExt};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
     point, px, size, App, AppContext, Entity, MouseButton, MouseDownEvent, MouseUpEvent,
@@ -22,6 +23,7 @@ use podscope_kube::portforward::ForwardInfo;
 
 use crate::frame::{may_close, Frame, Main};
 use crate::tests::open_frame;
+use crate::theme;
 
 /// The window and what the tests look at.
 pub struct Opened {
@@ -389,5 +391,20 @@ fn podscope_does_not_end_during_a_change_to_a_cluster(cx: &mut TestAppContext) {
     while !all.act(cx, may_close) {
         assert!(start.elapsed() < Duration::from_secs(20));
         std::thread::yield_now();
+    }
+}
+
+#[gpui_kit::test]
+fn a_message_does_not_get_in_the_way_of_the_title_bar(cx: &mut TestAppContext) {
+    let all = Opened::new(cx);
+    all.act(cx, |window, cx| {
+        window.push_notification(Notification::warning("Something happened"), cx);
+    });
+    // It slides in for less than half a second.
+    for _ in 0..15 {
+        let before = cx.update(|cx| theme::current(cx));
+        all.click(cx, "theme");
+        assert!(before != cx.update(|cx| theme::current(cx)), "no click");
+        cx.executor().advance_clock(Duration::from_millis(35));
     }
 }

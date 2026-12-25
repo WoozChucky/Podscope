@@ -99,8 +99,9 @@ pub fn apply(theme: Theme, cx: &mut App) {
     .ok();
     KitTheme::update(cx, |kit| {
         kit.scrollbar_mode = ScrollbarMode::Always;
-        // Clear of the title bar and the status bar.
-        kit.notification.margins.top = px(52.0);
+        // Clear of the title bar and the status bar. Messages slide in from 96
+        // pixels above their place and take the clicks on what they pass.
+        kit.notification.margins.top = px(136.0);
         kit.notification.margins.bottom = px(36.0);
         kit.apply_config(&Rc::new(config));
     });
