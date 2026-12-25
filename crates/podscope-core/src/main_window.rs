@@ -651,6 +651,7 @@ impl MainWindow {
             index += 1;
             if closes {
                 cx.stop_for(CONNECT, tab.id);
+                self.dock.leave(&tab.context);
             }
             !closes
         });
@@ -1267,6 +1268,13 @@ impl Model for MainWindow {
                 cx.save(move || settings::save_theme(theme));
             }
 
+            M::OpenDock(DockRequest::Debug(container)) => {
+                // It took a while to add, and another cluster can be in front.
+                let context = container.context().to_string();
+                if self.tabs.iter().any(|tab| tab.context == context) {
+                    self.dock.open(&context, DockRequest::Debug(container));
+                }
+            }
             M::OpenDock(request) => {
                 if let Some(tab) = self.tabs.get(self.active) {
                     self.dock.open(&tab.context, request);
@@ -1381,6 +1389,7 @@ fn is_same(context: &ContextInfo, tab: &Tab) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::debug_container::DebugContainer;
     use crate::test_support::conn;
 
     fn context(name: &str) -> ContextInfo {
@@ -1532,6 +1541,32 @@ mod tests {
             has_conn(&window),
             [("dev".to_string(), false), ("home".to_string(), true)]
         );
+    }
+
+    #[test]
+    fn a_debug_container_belongs_to_the_cluster_of_its_pod() {
+        let mut window = connected(&["dev", "home"]);
+        let container = |context: &str| {
+            let mut conn = conn();
+            std::sync::Arc::make_mut(&mut conn.context).name = context.into();
+            DebugContainer::new(&conn, "shop", "web", "debug-abc")
+        };
+        let (dev, home) = (window.tabs[0].id, window.tabs[1].id);
+        send(&mut window, M::SelectCluster(home));
+        send(
+            &mut window,
+            M::OpenDock(DockRequest::Debug(container("dev"))),
+        );
+        assert_eq!(window.dock.tabs.len(), 1);
+        assert_eq!(window.dock.tabs[0].context, "dev");
+        // Without a tab it ends at once.
+        send(
+            &mut window,
+            M::OpenDock(DockRequest::Debug(container("gone"))),
+        );
+        assert_eq!(window.dock.tabs.len(), 1);
+        send(&mut window, M::CloseCluster(dev));
+        assert!(window.dock.tabs.is_empty());
     }
 
     #[test]

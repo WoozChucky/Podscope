@@ -4,6 +4,7 @@
 use k8s_openapi::api::core::v1::{ConfigMap, Secret};
 use kube::Api;
 use podscope_ai::ai_prompts::AskAiCommand;
+use podscope_kube::debug;
 use podscope_kube::portforward::ForwardRequest;
 use podscope_kube::related::{self, Members};
 use serde_json::Value;
@@ -195,7 +196,11 @@ pub fn replicas_of(row: &RowView) -> Option<i32> {
 }
 
 pub fn container_names(row: &RowView, field: &str) -> Vec<String> {
-    let containers = row.object["spec"][field].as_array();
+    container_names_of(&row.object, field)
+}
+
+pub fn container_names_of(pod: &Value, field: &str) -> Vec<String> {
+    let containers = pod["spec"][field].as_array();
     let names = containers.into_iter().flatten().map(|c| &c["name"]);
     names.filter_map(Value::as_str).map(String::from).collect()
 }
@@ -322,13 +327,18 @@ pub fn entries(
         // The dock is only in the main window.
         if main_window {
             let mut containers = container_names(row, "containers");
-            connect.push(per_container(
-                "Terminal",
-                containers.clone(),
-                Command::Terminal,
-            ));
+            let mut with_shell = containers.clone();
             containers.extend(container_names(row, "initContainers"));
-            connect.insert(0, per_container("Logs", containers, Command::Logs));
+            if place.native {
+                let debugging = debug::running(&row.object);
+                with_shell.extend(debugging.iter().cloned());
+                containers.extend(debugging);
+            }
+            connect.push(per_container("Logs", containers, Command::Logs));
+            connect.push(per_container("Terminal", with_shell, Command::Terminal));
+            if place.native && debug::can_debug(&row.object) {
+                connect.push(item("Debug…", Command::Request(What::Debug)));
+            }
         }
         connect.push(item("Port Forward…", Command::Request(What::ForwardPod)));
     } else if is_workload && main_window {
@@ -473,8 +483,10 @@ pub fn entries(
 }
 
 pub fn tool_hint(command: &Command, kind: &str) -> &'static str {
-    let Command::Request(What::Act(action)) = command else {
-        return "";
+    let action = match command {
+        Command::Request(What::Act(action)) => action,
+        Command::Request(What::Debug) => return "adds a container with a shell to the running pod",
+        _ => return "",
     };
     match action {
         Action::Restart if kind == "Pod" => "deletes the pod, its controller makes a new one",
@@ -509,6 +521,7 @@ pub fn tool_icon(command: &Command) -> Option<ToolIcon> {
             What::EditYaml => I::Edit,
             What::ForwardPod | What::ForwardService(_) => I::Forward,
             What::Values => I::Values,
+            What::Debug => I::Debug,
             What::Act(action) => match action {
                 Action::Restart => I::Restart,
                 Action::Scale(_) => I::Scale,
@@ -595,6 +608,20 @@ pub enum What {
     ForwardService(usize),
     /// The values of a ConfigMap or Secret.
     Values,
+    /// Add a debug container to a Pod.
+    Debug,
+}
+
+/// A dialog for a Pod that is not part of a table, because it can also be
+/// opened from a terminal.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PodDialog {
+    Debug {
+        namespace: String,
+        pod: String,
+        /// The container to look into, when the user comes from one.
+        container: Option<String>,
+    },
 }
 
 pub fn kind_of(row: &RowView) -> String {
@@ -698,6 +725,7 @@ pub enum IconName {
     Browser,
     Copy,
     Cordon,
+    Debug,
     Delete,
     Drain,
     Edit,
@@ -735,6 +763,11 @@ impl IconName {
             ],
             Self::Copy => &["M9 8h11v13H9z", "M15 8V3H4v13h5"],
             Self::Cordon => &[CIRCLE, "M6 6l12 12"],
+            Self::Debug => &[
+                "M8 9a4 4 0 0 1 8 0v6a4 4 0 0 1-8 0z",
+                "M8 12h8",
+                "M3.5 12H8M16 12h4.5M4.5 6.5L8 9M19.5 6.5L16 9M4.5 18.5L8 16M19.5 18.5L16 16",
+            ],
             Self::Delete => &[
                 "M4 7h16",
                 "M9 7V4h6v3",
@@ -906,6 +939,51 @@ mod tests {
         assert!(two.contains(&"Logs: a, b, i".to_string()), "{two:?}");
         assert!(two.contains(&"Terminal: a, b".to_string()));
         assert!(two.contains(&"Copy: Name, Pod IP, kubectl Command".to_string()));
+    }
+
+    fn native(object: Value) -> Vec<Entry> {
+        let discovery = DiscoveryCache::default();
+        let row = row("shop", "web", object);
+        entries("dev", &discovery, "", "Pod", &row, Place::native(true))
+    }
+
+    #[test]
+    fn debugging_is_offered_for_pods_that_can_have_it() {
+        let debug = Entry::Item("Debug…".into(), Command::Request(What::Debug));
+        let containers = json!([{"name": "a"}]);
+        let running = json!({"spec": {"containers": containers}});
+        assert!(native(running.clone()).contains(&debug));
+        // The web view does not get it, and a separate window has no terminal.
+        assert!(!labels("", "Pod", running.clone(), true).contains(&"Debug…".to_string()));
+        let row = row("shop", "web", running);
+        let discovery = DiscoveryCache::default();
+        let separate = entries("dev", &discovery, "", "Pod", &row, Place::native(false));
+        assert!(!separate.contains(&debug));
+        let over = json!({"spec": {"containers": containers}, "status": {"phase": "Failed"}});
+        assert!(!native(over).contains(&debug));
+    }
+
+    #[test]
+    fn debug_containers_that_run_have_logs_and_a_terminal() {
+        let pod = json!({
+            "spec": {"containers": [{"name": "a"}], "initContainers": [{"name": "i"}]},
+            "status": {"ephemeralContainerStatuses": [
+                {"name": "debug-on", "state": {"running": {"startedAt": "x"}}},
+                {"name": "debug-off", "state": {"terminated": {"exitCode": 0}}},
+            ]}
+        });
+        let menu = native(pod.clone());
+        let names = |wanted: &str| {
+            let mut found = menu.iter().filter_map(|entry| match entry {
+                Entry::Submenu(label, items) if label == wanted => Some(items),
+                _ => None,
+            });
+            let items = found.next().unwrap().iter();
+            items.map(|(name, _)| name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names("Logs"), ["a", "i", "debug-on"]);
+        assert_eq!(names("Terminal"), ["a", "debug-on"]);
+        assert!(labels("", "Pod", pod, true).contains(&"Terminal".to_string()));
     }
 
     #[test]

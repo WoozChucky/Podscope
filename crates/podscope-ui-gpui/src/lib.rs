@@ -42,6 +42,9 @@ mod overview;
 mod page_tests;
 mod palette;
 mod part;
+mod pod_dialogs;
+#[cfg(test)]
+mod pod_dialogs_tests;
 mod pod_logs;
 mod pod_terminal;
 mod port_forwards;
@@ -77,7 +80,7 @@ use frame::Frame;
 use podscope_core::interface::Start;
 use podscope_core::main_window::MainWindow;
 use podscope_core::update_view::Updates;
-use podscope_core::{notice, rescue};
+use podscope_core::{debug_container, notice, rescue};
 
 /// Opens the main window and returns when Podscope ends. An error says why it
 /// did not open.
@@ -127,6 +130,7 @@ pub fn run(start: Start) -> Result<(), String> {
         .detach();
     });
     rescue::closed();
+    debug_container::end_all();
     notice::finish_changes();
     problem.take().map_or(Ok(()), Err)
 }

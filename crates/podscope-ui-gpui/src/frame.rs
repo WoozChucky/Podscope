@@ -15,7 +15,7 @@ use podscope_core::main_window::{MainWindow, WindowMessage as W, WindowRequest};
 use podscope_core::model::Model;
 use podscope_core::navigation::{connection_hint, NO_CLUSTER, NO_PAGE};
 use podscope_core::notice;
-use podscope_core::object_menu::{Jump, JumpTo, Place};
+use podscope_core::object_menu::{Jump, JumpTo, Place, PodDialog};
 use podscope_core::object_panel::{PanelMessage, PanelRequest};
 use podscope_core::page::Page;
 use podscope_core::port_forward_view::ForwardsMessage;
@@ -28,6 +28,7 @@ use podscope_integrations::flux::FluxView;
 use crate::ask_ai::AskPanel;
 use crate::cost_page::CostPage;
 use crate::dashboards::{self, DashboardPage};
+use crate::dialogs::FocusBefore;
 use crate::dock::DockPanel;
 use crate::helm_releases::{self, HelmPage};
 use crate::integration_list::IntegrationList;
@@ -42,7 +43,7 @@ use crate::status_bar::StatusBar;
 use crate::theme::{self, colors};
 use crate::title_bar::TopBar;
 use crate::widgets::{button, column, loading, note_press, outcome, sends};
-use crate::{about, separate, split};
+use crate::{about, pod_dialogs, separate, split};
 
 /// What the window shows and what can be done in it.
 pub type Main = Entity<Part<MainWindow>>;
@@ -146,6 +147,10 @@ pub struct Frame {
     open: [Option<Open>; 2],
     /// What the next page shows first.
     arrive: Option<JumpTo>,
+    /// The dialog about a Pod that is open.
+    dialog: Option<AnyView>,
+    before_dialog: FocusBefore,
+    own: AnyWindowHandle,
     _main: Subscription,
     _notices: Task<()>,
 }
@@ -162,10 +167,11 @@ impl Frame {
         let main = &frame.main;
         let updates = about::updates(updates, main, cx);
         window.on_window_should_close(cx, may_close);
+        let this = cx.weak_entity();
         frame.around = Some(Around {
             title_bar: cx.new(|cx| TopBar::new(main.clone(), cx)),
             sidebar: cx.new(|cx| Sidebar::new(main.clone(), cx)),
-            dock: cx.new(|cx| DockPanel::new(main.clone(), window, cx)),
+            dock: cx.new(|cx| DockPanel::new(main.clone(), this, window, cx)),
             ask_ai: None,
             status_bar: cx.new(|cx| StatusBar::new(main.clone(), updates.clone(), cx)),
             overlays: cx.new(|cx| Overlays::new(main.clone(), updates.clone(), window, cx)),
@@ -206,7 +212,7 @@ impl Frame {
                 WindowRequest::PickKubeconfigs => pick_kubeconfigs(cx),
                 WindowRequest::LocksChanged => cx.refresh_windows(),
                 WindowRequest::ChooseInterface(interface) => {
-                    later(&frame, cx, move |frame, cx| {
+                    Frame::later(&frame, cx, move |frame, cx| {
                         let Some(around) = &frame.around else {
                             return;
                         };
@@ -252,6 +258,9 @@ impl Frame {
             owner: None,
             open: [None, None],
             arrive: None,
+            dialog: None,
+            before_dialog: FocusBefore::default(),
+            own,
             _notices,
         }
     }
@@ -273,6 +282,11 @@ impl Frame {
     #[cfg(test)]
     pub fn dock(&self) -> Entity<DockPanel> {
         self.around.as_ref().unwrap().dock.clone()
+    }
+
+    #[cfg(test)]
+    pub fn dialog(&self) -> Option<AnyView> {
+        self.dialog.clone()
     }
 
     #[cfg(test)]
@@ -454,7 +468,8 @@ impl Frame {
         cx: &mut Context<Self>,
     ) -> PageView {
         let frame = cx.weak_entity();
-        let jump = move |jump, cx: &mut App| later(&frame, cx, |frame, cx| frame.jump(jump, cx));
+        let jump =
+            move |jump, cx: &mut App| Frame::later(&frame, cx, |frame, cx| frame.jump(jump, cx));
         let releases = helm_releases::open(conn, namespaces, jump, cx);
         PageView::Helm(cx.new(|cx| HelmPage::new(releases, window, cx)))
     }
@@ -462,7 +477,8 @@ impl Frame {
     fn open_dashboard(&self, model: dashboards::Model, cx: &mut Context<Self>) -> PageView {
         let main = self.main.clone();
         let frame = cx.weak_entity();
-        let jump = move |jump, cx: &mut App| later(&frame, cx, |frame, cx| frame.jump(jump, cx));
+        let jump =
+            move |jump, cx: &mut App| Frame::later(&frame, cx, |frame, cx| frame.jump(jump, cx));
         PageView::Dashboard(cx.new(|cx| DashboardPage::new(main, jump, model, cx)))
     }
 
@@ -480,7 +496,7 @@ impl Frame {
             namespaces,
             Place::native(self.is_main()),
         );
-        let on_request = does(cx.weak_entity(), IntegrationMessage::Panel);
+        let on_request = does(cx.weak_entity(), conn.clone(), IntegrationMessage::Panel);
         let table = cx.new(|cx| Part::new(model, on_request, cx));
         PageView::Integration(cx.new(|cx| IntegrationList::new(conn, table, window, cx)))
     }
@@ -516,7 +532,7 @@ impl Frame {
             namespaces,
             Place::native(self.is_main()),
         );
-        let on_request = does(cx.weak_entity(), M::Panel);
+        let on_request = does(cx.weak_entity(), conn.clone(), M::Panel);
         let table = cx.new(|cx| Part::new(model, on_request, cx));
         cx.new(|cx| ResourceList::new(conn, table, window, cx))
     }
@@ -526,7 +542,61 @@ impl Frame {
         self.send(W::ShowPage(jump.page), cx);
     }
 
-    fn send(&self, message: W, cx: &mut Context<Self>) {
+    /// Opens a dialog about a Pod of this cluster.
+    pub fn open_dialog(
+        frame: &WeakEntity<Self>,
+        conn: ClusterConn,
+        dialog: PodDialog,
+        cx: &mut App,
+    ) {
+        let own = frame.clone();
+        Self::later_in_window(frame, cx, move |this, window, cx| {
+            this.before_dialog.follow(true, window, cx);
+            this.dialog = Some(pod_dialogs::open(conn, dialog, own, window, cx));
+            cx.notify();
+        });
+    }
+
+    pub fn close_dialog(frame: &WeakEntity<Self>, cx: &mut App) {
+        Self::later_in_window(frame, cx, |this, window, cx| {
+            this.dialog = None;
+            this.before_dialog.follow(false, window, cx);
+            cx.notify();
+        });
+    }
+
+    /// Like [`Frame::later`], for work that needs the window.
+    fn later_in_window(
+        frame: &WeakEntity<Self>,
+        cx: &mut App,
+        work: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        let frame = frame.clone();
+        cx.defer(move |cx| {
+            // The window can be gone by then.
+            let Some(this) = frame.upgrade() else {
+                return;
+            };
+            let own = this.read(cx).own;
+            let _ = own.update(cx, |_, window, cx| {
+                this.update(cx, |this, cx| work(this, window, cx));
+            });
+        });
+    }
+
+    /// Tells the window something, which can be in the middle of telling a part
+    /// of it something.
+    pub fn later(
+        frame: &WeakEntity<Self>,
+        cx: &mut App,
+        work: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
+        let frame = frame.clone();
+        // The window can be gone by then.
+        cx.defer(move |cx| drop(frame.update(cx, work)));
+    }
+
+    pub fn send(&self, message: W, cx: &mut Context<Self>) {
         self.main.update(cx, |main, cx| main.send(message, cx));
     }
 
@@ -653,47 +723,42 @@ pub fn may_close(window: &mut Window, cx: &mut App) -> bool {
     !cuts_off
 }
 
-/// Tells the window something, which can be in the middle of telling the table
-/// something.
-fn later(
-    frame: &WeakEntity<Frame>,
-    cx: &mut App,
-    work: impl FnOnce(&mut Frame, &mut Context<Frame>) + 'static,
-) {
-    let frame = frame.clone();
-    // The window can be gone by then.
-    cx.defer(move |cx| drop(frame.update(cx, work)));
-}
-
 /// Does what the tables ask for, and tells them what went wrong.
 fn does<T: Model<Request = PanelRequest>>(
     frame: WeakEntity<Frame>,
+    conn: ClusterConn,
     message: fn(PanelMessage) -> T::Message,
 ) -> impl Fn(&mut Part<T>, PanelRequest, &mut Context<Part<T>>) {
     move |table, request, cx| {
-        if let Err(text) = run(&frame, request, cx) {
+        if let Err(text) = run(&frame, &conn, request, cx) {
             table.send(message(PanelMessage::Status(Some((false, text)))), cx);
         }
     }
 }
 
 /// Does what the table asks for. An error is for its status.
-fn run(frame: &WeakEntity<Frame>, request: PanelRequest, cx: &mut App) -> Result<(), String> {
+fn run(
+    frame: &WeakEntity<Frame>,
+    conn: &ClusterConn,
+    request: PanelRequest,
+    cx: &mut App,
+) -> Result<(), String> {
     match request {
         PanelRequest::Jump(jump) => {
-            later(frame, cx, move |frame, cx| frame.jump(jump, cx));
+            Frame::later(frame, cx, move |frame, cx| frame.jump(jump, cx));
         }
-        PanelRequest::PickNamespaces(names) => later(frame, cx, move |frame, cx| {
+        PanelRequest::PickNamespaces(names) => Frame::later(frame, cx, move |frame, cx| {
             frame.send(W::PickNamespaces(names), cx);
         }),
-        PanelRequest::AskAi(seed) => later(frame, cx, move |frame, cx| {
+        PanelRequest::AskAi(seed) => Frame::later(frame, cx, move |frame, cx| {
             frame.send(W::AskAbout(seed), cx);
         }),
-        PanelRequest::OpenDock(request) => later(frame, cx, |frame, cx| {
+        PanelRequest::OpenDock(request) => Frame::later(frame, cx, |frame, cx| {
             frame.send(W::OpenDock(request), cx);
         }),
         PanelRequest::Copy(text) => copy(text, false)?,
         PanelRequest::OpenUrl(url) => cx.open_url(&url),
+        PanelRequest::OpenDialog(dialog) => Frame::open_dialog(frame, conn.clone(), dialog, cx),
         // The table takes these itself.
         PanelRequest::Refresh => {}
     }
@@ -717,10 +782,11 @@ impl Render for Frame {
             .bg(rgba(p.bg_primary))
             .text_color(rgba(p.text_primary));
         let pages = div().flex_1().min_h_0().child(pages);
+        let dialog = self.dialog.clone();
         let Some(around) = &self.around else {
             let header = self.owner.as_ref();
             let header = header.map(|owner| separate::header(&self.main, owner, cx));
-            return window.children(header).child(pages);
+            return window.children(header).child(pages).children(dialog);
         };
         window
             .child(around.title_bar.clone())
@@ -743,6 +809,7 @@ impl Render for Frame {
                     .children(around.ask_ai.clone()),
             )
             .child(around.status_bar.clone())
+            .children(dialog)
             .child(around.overlays.clone())
     }
 }

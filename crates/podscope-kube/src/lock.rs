@@ -37,10 +37,13 @@ fn is_change<B>(request: &Request<B>) -> bool {
     let path: Vec<&str> = uri.path().trim_matches('/').split('/').collect();
     match *request.method() {
         // A shell can change anything, although it starts with a `GET`.
-        Method::GET => matches!(
-            path[..],
-            [.., "namespaces", _, "pods", _, "exec" | "attach"]
-        ),
+        Method::GET => {
+            let is_shell = matches!(
+                path[..],
+                [.., "namespaces", _, "pods", _, "exec" | "attach"]
+            );
+            is_shell && !crate::debug::is_end(uri.query().unwrap_or_default())
+        }
         Method::HEAD | Method::OPTIONS => false,
         // The question whether something is allowed.
         Method::POST
@@ -322,5 +325,26 @@ mod tests {
         assert!(!changes(Method::POST, review));
         assert!(changes(Method::DELETE, review));
         assert!(changes(Method::from_bytes(b"CONNECT").unwrap(), pod));
+    }
+
+    #[test]
+    fn a_debug_container_can_still_be_told_to_end() {
+        let run = |container: Option<&str>, command: &[&str]| {
+            let mut params = kube::api::AttachParams::default().stderr(false);
+            params.container = container.map(String::from);
+            let request = kube::core::Request::new("/api/v1/namespaces/a/pods");
+            is_change(&request.exec("b", command.iter().copied(), &params).unwrap())
+        };
+        let end = ["touch", "/tmp/.podscope-end"];
+        assert!(!run(Some("debug-abc"), &end));
+        // Anything else is a program that can do what it likes.
+        assert!(run(None, &end));
+        assert!(run(Some("web"), &end));
+        assert!(run(Some("debug-abc"), &["touch", "/tmp/a"]));
+        assert!(run(
+            Some("debug-abc"),
+            &[&end[..], &["/etc/passwd"]].concat()
+        ));
+        assert!(run(Some("debug-abc"), &["/bin/sh"]));
     }
 }

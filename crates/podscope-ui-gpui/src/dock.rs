@@ -14,7 +14,7 @@ use podscope_core::main_window::WindowMessage as W;
 use podscope_core::object_details::ObjectEvents;
 use podscope_core::rows::RowView;
 
-use crate::frame::Main;
+use crate::frame::{Frame, Main};
 use crate::object_details::event_list;
 use crate::part::Part;
 use crate::pod_logs::PodLogs;
@@ -49,6 +49,7 @@ impl Pane {
     fn new(
         tab: &DockTab,
         conn: ClusterConn,
+        frame: WeakEntity<Frame>,
         window: &mut Window,
         cx: &mut Context<DockPanel>,
     ) -> Self {
@@ -57,7 +58,7 @@ impl Pane {
                 Self::Logs(cx.new(|cx| PodLogs::new(conn, tab.clone(), window, cx)))
             }
             DockTabKind::Terminal => {
-                Self::Terminal(cx.new(|cx| PodTerminal::new(conn, tab.clone(), window, cx)))
+                Self::Terminal(cx.new(|cx| PodTerminal::new(conn, tab.clone(), frame, window, cx)))
             }
             DockTabKind::Events => {
                 // The tab outlives the row of the object, so it goes by the name.
@@ -79,6 +80,7 @@ impl Pane {
 
 pub struct DockPanel {
     main: Main,
+    frame: WeakEntity<Frame>,
     /// By the number of their tab.
     panes: Vec<(u64, Pane)>,
     /// The tab that is to be seen.
@@ -89,8 +91,14 @@ pub struct DockPanel {
 }
 
 impl DockPanel {
-    pub fn new(main: Main, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        main: Main,
+        frame: WeakEntity<Frame>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut panel = Self {
+            frame,
             _main: cx.observe_in(&main, window, |this, _, window, cx| {
                 this.main_changed(window, cx);
             }),
@@ -134,7 +142,8 @@ impl DockPanel {
         for (tab, conn) in tabs {
             let is_there = self.panes.iter().any(|(id, _)| *id == tab.id);
             if let Some(conn) = conn.filter(|_| !is_there) {
-                self.panes.push((tab.id, Pane::new(&tab, conn, window, cx)));
+                let pane = Pane::new(&tab, conn, self.frame.clone(), window, cx);
+                self.panes.push((tab.id, pane));
             }
         }
         if shown != self.shown {

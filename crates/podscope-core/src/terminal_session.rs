@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedReceiver;
 use futures::{SinkExt, StreamExt};
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Pod, PodSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::Status;
 use kube::api::{Api, AttachParams, AttachedProcess, TerminalSize};
 
@@ -157,32 +157,40 @@ impl TermState {
     }
 }
 
-/// Regular container names for the terminal pane's container dropdown.
+/// Regular container names for the terminal pane's container dropdown, and
+/// `wanted` if that is a debug container of the pod.
 pub async fn fetch_containers(
     client: &kube::Client,
     namespace: &str,
     pod: &str,
+    wanted: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let api: Api<Pod> = Api::namespaced(client.clone(), namespace);
     let p = api.get(pod).await.map_err(|e| format!("{e:#}"))?;
-    let mut cs: Vec<String> = p
-        .spec
-        .map(|s| s.containers)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|c| c.name)
-        .collect();
-    cs.sort();
-    Ok(cs)
+    Ok(p.spec.map_or_else(Vec::new, |spec| shells_of(spec, wanted)))
 }
 
-/// Start `/bin/sh` in a container of a pod, or in the pod's default container
+fn shells_of(spec: PodSpec, wanted: Option<&str>) -> Vec<String> {
+    let mut names: Vec<String> = spec.containers.into_iter().map(|c| c.name).collect();
+    names.sort();
+    let debugging = spec.ephemeral_containers.unwrap_or_default().into_iter();
+    // The first one is the default, so these come last.
+    names.extend(
+        debugging
+            .map(|c| c.name)
+            .filter(|name| Some(name.as_str()) == wanted),
+    );
+    names
+}
+
+/// Start a shell in a container of a pod, or in the pod's default container
 /// if `container` is empty. Dropping the process ends the connection.
 pub async fn open_shell(
     client: kube::Client,
     namespace: &str,
     pod: &str,
     container: String,
+    command: &[String],
 ) -> Result<AttachedProcess, String> {
     let ap = AttachParams {
         container: if container.is_empty() {
@@ -199,7 +207,7 @@ pub async fn open_shell(
         ..Default::default()
     };
     let api = Api::<Pod>::namespaced(client, namespace);
-    api.exec(pod, ["/bin/sh"], &ap)
+    api.exec(pod, command, &ap)
         .await
         .map_err(|e| format!("{e:#}"))
 }
@@ -477,6 +485,23 @@ mod tests {
         assert_eq!(texts(Some(0)), ["a", "b", "cd", " "]);
         let cursor = &row_spans(row, Some(0))[0];
         assert!(cursor.fg == row[0].bg && cursor.bg == row[0].fg && cursor.flags == 1);
+    }
+
+    #[test]
+    fn a_wanted_debug_container_comes_after_the_others() {
+        let spec = || -> PodSpec {
+            let spec = serde_json::json!({
+                "containers": [{"name": "web"}, {"name": "side"}],
+                "ephemeralContainers": [{"name": "debug-a"}, {"name": "debug-b"}]
+            });
+            serde_json::from_value(spec).unwrap()
+        };
+        assert_eq!(shells_of(spec(), None), ["side", "web"]);
+        assert_eq!(shells_of(spec(), Some("web")), ["side", "web"]);
+        assert_eq!(
+            shells_of(spec(), Some("debug-b")),
+            ["side", "web", "debug-b"]
+        );
     }
 
     #[test]

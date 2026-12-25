@@ -13,7 +13,7 @@ use podscope_core::object_menu::Command;
 use podscope_core::object_panel::PanelMessage;
 use podscope_core::resource_table::TableMessage;
 use podscope_core::terminal_session::ToShell;
-use podscope_core::terminal_view::{TerminalMessage, TerminalView};
+use podscope_core::terminal_view::{End, TerminalMessage, TerminalView};
 use podscope_core::test_support::row;
 
 use crate::frame::Frame;
@@ -525,7 +525,7 @@ fn an_ended_shell_starts_again(cx: &mut TestAppContext) {
     let mut shell = test.terminal();
     let part = shell.part.clone();
     test.shell(&part, |terminal| {
-        TerminalMessage::Ended(terminal.session(), "Process exited (0)".into())
+        TerminalMessage::Ended(terminal.session(), End::Exited, "Process exited (0)".into())
     });
     assert!(test.is_there("terminal-ended"));
     test.press("a");

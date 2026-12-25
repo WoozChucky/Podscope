@@ -15,18 +15,21 @@ use gpui_kit::*;
 use podscope_core::dock::DockTab;
 use podscope_core::k8s::ClusterConn;
 use podscope_core::keyboard_types::{Code, Key, Modifiers as KeyModifiers};
+use podscope_core::object_menu::PodDialog;
 use podscope_core::selection::Place;
 use podscope_core::terminal::{self, Color};
 use podscope_core::terminal_session::{row_spans, SpanView};
 use podscope_core::terminal_view::{
-    TerminalMessage as M, TerminalView, CONNECTING_TEXT, HISTORY_TEXT, LOADING_TEXT, RESTART_HINT,
+    TerminalMessage as M, TerminalView, DEBUG, DEBUG_HINT, HISTORY_TEXT, NO_SHELL_TEXT,
+    RESTART_HINT,
 };
 
 use crate::dock::follow_mouse;
+use crate::frame::Frame;
 use crate::part::Part;
 use crate::pod_logs::{letter_width, mono};
 use crate::theme::colors;
-use crate::widgets::{button, column, loading, row};
+use crate::widgets::{button, column, loading, row, Secondary};
 
 /// Where all keys are for the shell.
 pub const CONTEXT: &str = "Terminal";
@@ -39,6 +42,10 @@ const PADDING: Point<Pixels> = point(px(10.0), px(8.0));
 
 pub struct PodTerminal {
     terminal: Entity<Part<TerminalView>>,
+    conn: ClusterConn,
+    tab: DockTab,
+    /// Opens the dialog for a debug container.
+    frame: WeakEntity<Frame>,
     focus: FocusHandle,
     /// Whether its tab is in front.
     is_shown: bool,
@@ -58,10 +65,17 @@ impl PodTerminal {
     pub fn new(
         conn: ClusterConn,
         tab: DockTab,
+        frame: WeakEntity<Frame>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let model = TerminalView::new(conn, &tab.namespace, &tab.target, tab.container, PAUSE);
+        let model = match tab.debug.clone() {
+            Some(container) => TerminalView::in_debug_container(conn.clone(), container, PAUSE),
+            None => {
+                let container = tab.container.clone();
+                TerminalView::new(conn.clone(), &tab.namespace, &tab.target, container, PAUSE)
+            }
+        };
         let terminal = cx.new(|cx| Part::new(model, |_, (), _| {}, cx));
         Self {
             _terminal: cx.observe_in(&terminal, window, |this, _, window, cx| {
@@ -74,6 +88,9 @@ impl PodTerminal {
                 cx.notify();
             }),
             terminal,
+            conn,
+            tab,
+            frame,
             focus: cx.focus_handle(),
             is_shown: false,
             session: 0,
@@ -275,7 +292,7 @@ impl PodTerminal {
             })
             .child(
                 button("restart", "Restart")
-                    .secondary()
+                    .secondary_if(model.can_restart())
                     .tooltip(RESTART_HINT)
                     .on_click(move |_, _, cx| {
                         restarted.update(cx, |terminal, cx| terminal.send(M::Restart, cx));
@@ -387,13 +404,46 @@ impl PodTerminal {
             .shape_line(text, FONT_SIZE, &[run], None);
         Some((point(width * column as f32, ROW_HEIGHT * row as f32), text))
     }
+
+    /// Says that the container has no shell, and offers one that has.
+    fn no_shell(&self, cx: &Context<Self>) -> impl IntoElement {
+        let p = colors(cx);
+        let container = self.model(cx).container.clone();
+        let dialog = PodDialog::Debug {
+            namespace: self.tab.namespace.clone(),
+            pod: self.tab.target.clone(),
+            container: Some(container).filter(|name| !name.is_empty()),
+        };
+        let (frame, conn) = (self.frame.clone(), self.conn.clone());
+        row()
+            .id("no-shell")
+            .test_support()
+            .role(Role::Status)
+            .aria_label(NO_SHELL_TEXT)
+            .flex_none()
+            .gap(px(10.0))
+            .px(PADDING.x)
+            .py(px(6.0))
+            .text_size(px(12.0))
+            .text_color(rgba(p.notice))
+            .child(NO_SHELL_TEXT)
+            .child(
+                button("debug", DEBUG)
+                    .secondary()
+                    .tooltip(DEBUG_HINT)
+                    .on_click(move |_, _, cx| {
+                        Frame::open_dialog(&frame, conn.clone(), dialog.clone(), cx);
+                    }),
+            )
+    }
 }
 
 impl Render for PodTerminal {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = colors(cx);
         let model = self.model(cx);
-        let ended = model.ended.clone().map(|text| {
+        let ended = model.ended.clone().filter(|_| !model.has_no_shell);
+        let ended = ended.map(|text| {
             div()
                 .id("terminal-ended")
                 .test_support()
@@ -406,13 +456,9 @@ impl Render for PodTerminal {
                 .text_color(rgba(p.notice))
                 .child(text)
         });
-        let waiting = match (model.is_loaded, model.is_connecting()) {
-            (false, _) => Some(LOADING_TEXT),
-            (true, true) => Some(CONNECTING_TEXT),
-            (true, false) => None,
-        };
+        let no_shell = model.has_no_shell.then(|| self.no_shell(cx));
         // Over the grid, so that its size stays the same.
-        let waiting = waiting.map(|text| {
+        let waiting = model.waiting_text().map(|text| {
             let over = div().absolute().top_0().left_0().right_0();
             over.child(loading(text, cx))
         });
@@ -429,6 +475,7 @@ impl Render for PodTerminal {
                     .children(self.follow_marking(cx)),
             )
             .children(ended)
+            .children(no_shell)
     }
 }
 

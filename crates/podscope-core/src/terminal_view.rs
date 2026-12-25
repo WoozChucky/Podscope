@@ -8,8 +8,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use futures::channel::mpsc::{self, UnboundedSender};
+use k8s_openapi::api::core::v1::Pod;
 use keyboard_types::{Code, Key, Modifiers};
+use kube::Api;
+use podscope_kube::debug::{self, DebugState};
+use podscope_kube::exec::{self, ExecProblem};
 
+use crate::debug_container::DebugContainer;
 use crate::k8s::ClusterConn;
 use crate::logs::pick_container;
 use crate::model::{Context, Model, Out};
@@ -27,10 +32,20 @@ pub const HISTORY_TEXT: &str = "Viewing history — scroll down to follow output
 pub const RESTART_HINT: &str = "Restart the shell session";
 /// Why a shell ended that could have changed the cluster.
 pub const LOCKED_TEXT: &str = "The shell has ended because the cluster is read-only in Podscope.";
+pub const STARTING_TEXT: &str = "Pulling the image and starting the debug container…";
+/// Instead of what the container runtime says about it.
+pub const NO_SHELL_TEXT: &str = "This container has no /bin/sh.";
+/// The button beside that, and its hint.
+pub const DEBUG: &str = "Debug…";
+pub const DEBUG_HINT: &str = "Look into it from a container that has a shell";
 
 // The names of the work.
 const CONTAINERS: &str = "containers";
 const SESSION: &str = "session";
+const DEBUG_CONTAINER: &str = "debug container";
+
+/// The pause between two looks at a debug container that starts.
+const CONTAINER_PAUSE: Duration = Duration::from_secs(1);
 
 pub struct TerminalView {
     conn: ClusterConn,
@@ -38,6 +53,11 @@ pub struct TerminalView {
     pod: String,
     /// The container to start in, when the caller knows it.
     initial: Option<String>,
+    /// The container that was added for this terminal. It ends when the shell
+    /// or this view does.
+    debug: Option<DebugContainer>,
+    /// Why that one does not run yet.
+    delay: Option<String>,
     /// The shortest time between two drawings of new output.
     pause: Duration,
 
@@ -54,6 +74,8 @@ pub struct TerminalView {
     shell: Option<UnboundedSender<ToShell>>,
     /// Why there is no shell any more, or none at all.
     pub ended: Option<String>,
+    /// The last shell did not start because the container has none.
+    pub has_no_shell: bool,
     view: TermView,
     selection: Option<Selection>,
 }
@@ -76,10 +98,23 @@ pub enum TerminalMessage {
     ClearSelection,
 
     Containers(Result<Vec<String>, String>),
+    /// How far the debug container of this terminal is.
+    Debug(DebugState),
     Connected(u64, UnboundedSender<ToShell>),
     /// There is new output on the screen.
     Output(u64),
-    Ended(u64, String),
+    Ended(u64, End, String),
+}
+
+/// How a shell ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum End {
+    /// By itself.
+    Exited,
+    /// It did not start, because the container has no `/bin/sh`.
+    NoShell,
+    /// The connection was lost, or there was none.
+    Lost,
 }
 
 type Cx = Context<TerminalView>;
@@ -99,6 +134,8 @@ impl TerminalView {
             namespace: namespace.to_string(),
             pod: pod.to_string(),
             initial,
+            debug: None,
+            delay: None,
             pause,
             containers: Vec::new(),
             container: String::new(),
@@ -108,9 +145,23 @@ impl TerminalView {
             size: (session::COLS, session::ROWS),
             shell: None,
             ended: None,
+            has_no_shell: false,
             view: TermView::default(),
             selection: None,
         }
+    }
+
+    /// A terminal in a debug container that was added for it.
+    pub fn in_debug_container(
+        conn: ClusterConn,
+        container: DebugContainer,
+        pause: Duration,
+    ) -> Self {
+        let (namespace, pod) = (container.namespace(), container.pod());
+        let mut view = Self::new(conn, namespace, pod, None, pause);
+        view.container = container.name().to_string();
+        view.debug = Some(container);
+        view
     }
 
     // --------------------------------------------------------- to draw it ---
@@ -126,6 +177,26 @@ impl TerminalView {
 
     pub fn is_connecting(&self) -> bool {
         self.shell.is_none() && self.ended.is_none()
+    }
+
+    /// What it waits for, with the reason if that takes longer.
+    pub fn waiting_text(&self) -> Option<String> {
+        if self.ended.is_some() {
+            return None;
+        }
+        match (self.is_loaded, &self.debug) {
+            (true, _) => self.is_connecting().then(|| CONNECTING_TEXT.to_string()),
+            (false, None) => Some(LOADING_TEXT.to_string()),
+            (false, Some(_)) => Some(match &self.delay {
+                Some(delay) => format!("{STARTING_TEXT} {delay}"),
+                None => STARTING_TEXT.to_string(),
+            }),
+        }
+    }
+
+    /// Nothing starts again in a debug container that has ended.
+    pub fn can_restart(&self) -> bool {
+        !self.debug.as_ref().is_some_and(DebugContainer::is_ended)
     }
 
     /// The columns and rows of the grid.
@@ -172,6 +243,7 @@ impl TerminalView {
         self.session += 1;
         self.shell = None;
         self.ended = None;
+        self.has_no_shell = false;
         self.view = TermView::default();
         self.selection = None;
         let mut screen = TermState::default();
@@ -182,20 +254,51 @@ impl TerminalView {
         let server = self.conn.server.clone();
         let (namespace, pod) = (self.namespace.clone(), self.pod.clone());
         let (screen, pause, id) = (self.screen.clone(), self.pause, self.session);
+        let command = match self.debug {
+            Some(_) => debug::shell_command().to_vec(),
+            None => vec!["/bin/sh".to_string()],
+        };
         cx.start(SESSION, move |out| async move {
-            match open_shell(client, &namespace, &pod, container).await {
+            match open_shell(client, &namespace, &pod, container, &command).await {
                 Ok(shell) => {
                     let run = run_shell(shell, screen, pause, id, out.clone());
                     tokio::select! {
                         () = run => {}
                         () = until_read_only(&server) => {
-                            out.send(M::Ended(id, LOCKED_TEXT.into()));
+                            out.send(M::Ended(id, End::Exited, LOCKED_TEXT.into()));
                         }
                     }
                 }
                 Err(e) => {
-                    out.send(M::Ended(id, e));
+                    out.send(M::Ended(id, End::Lost, e));
                 }
+            }
+        });
+    }
+
+    /// Follows the debug container until it runs, or never will.
+    fn wait_for_container(&self, container: &DebugContainer, cx: &mut Cx) {
+        let pods: Api<Pod> = Api::namespaced(self.conn.client.clone(), &self.namespace);
+        let (pod, name) = (self.pod.clone(), container.name().to_string());
+        cx.start(DEBUG_CONTAINER, move |out| async move {
+            let mut last = None;
+            loop {
+                let state = match pods.get(&pod).await {
+                    Ok(pod) => debug::state(&pod, &name),
+                    Err(kube::Error::Api(e)) if e.code == 404 => {
+                        DebugState::Ended("The Pod is gone.".into())
+                    }
+                    // It can still come.
+                    Err(e) => DebugState::Starting(Some(format!("{e:#}"))),
+                };
+                if last.as_ref() != Some(&state) {
+                    last = Some(state.clone());
+                    let is_waiting = matches!(state, DebugState::Starting(_));
+                    if !out.send(M::Debug(state)) || !is_waiting {
+                        return;
+                    }
+                }
+                tokio::time::sleep(CONTAINER_PAUSE).await;
             }
         });
     }
@@ -261,8 +364,13 @@ async fn run_shell(
     };
     let end = async {
         if let Some(status) = status {
-            let text = exit_message(status.await.as_ref());
-            out.send(M::Ended(id, text));
+            let status = status.await;
+            let end = match exec::outcome(status.as_ref()) {
+                Err(ExecProblem::Missing) => End::NoShell,
+                Err(ExecProblem::Lost | ExecProblem::NotStarted(_)) => End::Lost,
+                Ok(()) | Err(ExecProblem::Code(_)) => End::Exited,
+            };
+            out.send(M::Ended(id, end, exit_message(status.as_ref())));
         }
     };
     futures::join!(
@@ -279,10 +387,13 @@ impl Model for TerminalView {
     type Request = ();
 
     fn start(&mut self, cx: &mut Cx) {
+        if let Some(container) = &self.debug {
+            return self.wait_for_container(container, cx);
+        }
         let (client, namespace) = (self.conn.client.clone(), self.namespace.clone());
-        let pod = self.pod.clone();
+        let (pod, wanted) = (self.pod.clone(), self.initial.clone());
         cx.start(CONTAINERS, move |out| async move {
-            let found = fetch_containers(&client, &namespace, &pod).await;
+            let found = fetch_containers(&client, &namespace, &pod, wanted.as_deref()).await;
             out.send(M::Containers(found));
         });
     }
@@ -295,7 +406,7 @@ impl Model for TerminalView {
             }
             M::Restart => {
                 // The first one starts when the containers are there.
-                if self.is_loaded {
+                if self.is_loaded && self.can_restart() {
                     self.start_session(cx);
                 }
             }
@@ -337,7 +448,28 @@ impl Model for TerminalView {
                 self.shell = Some(shell);
                 self.send(ToShell::Size(self.size.0, self.size.1));
             }
-            M::Ended(id, text) if id == self.session => self.ended = Some(text),
+            M::Debug(DebugState::Starting(delay)) => self.delay = delay,
+            M::Debug(DebugState::Running) => {
+                self.is_loaded = true;
+                self.start_session(cx);
+            }
+            M::Debug(DebugState::Ended(why)) => {
+                self.is_loaded = true;
+                self.ended = Some(why);
+                self.debug.iter().for_each(DebugContainer::end);
+            }
+            M::Ended(id, end, text) if id == self.session => {
+                self.has_no_shell = end == End::NoShell;
+                self.ended = Some(match &self.debug {
+                    // A lost connection can come back.
+                    Some(container) if end == End::Exited => {
+                        container.end();
+                        let text = text.trim_end_matches('.');
+                        format!("{text}. The debug container ends with it.")
+                    }
+                    _ => text,
+                });
+            }
             // The screen is read again below. Late news are of an earlier shell.
             M::Output(_) | M::Connected(..) | M::Ended(..) => {}
         }
@@ -460,7 +592,7 @@ mod tests {
             view.key(Code::Backquote, &backquote, Modifiers::CONTROL),
             None
         );
-        let ended = M::Ended(view.session(), "Process exited (0)".into());
+        let ended = M::Ended(view.session(), End::Exited, "Process exited (0)".into());
         send(&mut view, ended);
         assert_eq!(view.key(Code::Enter, &Key::Enter, none), None);
         send(&mut view, M::Text("x".into()));
@@ -475,19 +607,89 @@ mod tests {
         assert_eq!(text(&view, 0), "old");
         assert!(view.view().cursor.is_some());
         let last = view.session();
-        send(&mut view, M::Ended(last, "Connection closed".into()));
+        send(
+            &mut view,
+            M::Ended(last, End::Lost, "Connection closed".into()),
+        );
         assert_eq!(view.view().cursor, None);
 
         assert_eq!(send(&mut view, M::Restart), [SESSION]);
         assert!(view.ended.is_none() && view.is_connecting());
         assert_ne!(view.session(), last);
         assert_eq!(text(&view, 0), "");
-        send(&mut view, M::Ended(last, "late".into()));
+        send(&mut view, M::Ended(last, End::Exited, "late".into()));
         assert!(view.ended.is_none());
 
         let pick = M::PickContainer("web".into());
         assert_eq!(send(&mut view, pick), [SESSION]);
         assert_eq!(view.container, "web");
+    }
+
+    #[test]
+    fn a_container_without_a_shell_is_known() {
+        let (mut view, _shell) = connected();
+        let ended = |view: &TerminalView, end| M::Ended(view.session(), end, "why".into());
+        let message = ended(&view, End::NoShell);
+        send(&mut view, message);
+        assert!(view.has_no_shell && view.can_restart());
+        send(&mut view, M::PickContainer("web".into()));
+        assert!(!view.has_no_shell);
+        let message = ended(&view, End::Lost);
+        send(&mut view, message);
+        assert!(!view.has_no_shell);
+    }
+
+    /// A terminal for a debug container that does not run yet.
+    fn debugging() -> (TerminalView, DebugContainer) {
+        let container = DebugContainer::new(&conn(), "shop", "web-1", "debug-abc");
+        let pause = session::RENDER_INTERVAL;
+        let mut view = TerminalView::in_debug_container(conn(), container.clone(), pause);
+        let mut cx = Cx::default();
+        view.start(&mut cx);
+        assert_eq!(cx.started(), [DEBUG_CONTAINER]);
+        (view, container)
+    }
+
+    #[test]
+    fn a_debug_container_says_why_it_does_not_start() {
+        let (mut view, container) = debugging();
+        assert_eq!(view.waiting_text().as_deref(), Some(STARTING_TEXT));
+        let delay = Some("ErrImagePull: not found".to_string());
+        send(&mut view, M::Debug(DebugState::Starting(delay)));
+        let text = view.waiting_text().unwrap();
+        assert!(text.ends_with("ErrImagePull: not found"), "{text}");
+        assert!(send(&mut view, M::Restart).is_empty());
+
+        // The shell starts when it runs.
+        assert_eq!(send(&mut view, M::Debug(DebugState::Running)), [SESSION]);
+        assert_eq!(view.waiting_text().as_deref(), Some(CONNECTING_TEXT));
+        assert_eq!(view.container, "debug-abc");
+        assert!(!container.is_ended());
+
+        let (mut view, container) = debugging();
+        send(
+            &mut view,
+            M::Debug(DebugState::Ended("The Pod is gone.".into())),
+        );
+        assert_eq!(view.ended.as_deref(), Some("The Pod is gone."));
+        assert!(container.is_ended() && view.waiting_text().is_none());
+    }
+
+    #[test]
+    fn a_debug_container_ends_with_its_shell_but_not_with_the_connection() {
+        let (mut view, container) = debugging();
+        send(&mut view, M::Debug(DebugState::Running));
+        let lost = M::Ended(view.session(), End::Lost, "Connection closed".into());
+        send(&mut view, lost);
+        assert!(!container.is_ended());
+        assert_eq!(send(&mut view, M::Restart), [SESSION]);
+
+        let exited = M::Ended(view.session(), End::Exited, "Process exited (0)".into());
+        send(&mut view, exited);
+        assert!(container.is_ended() && !view.can_restart());
+        assert!(send(&mut view, M::Restart).is_empty());
+        let text = view.ended.clone().unwrap();
+        assert!(text.starts_with("Process exited (0)."), "{text}");
     }
 
     #[test]

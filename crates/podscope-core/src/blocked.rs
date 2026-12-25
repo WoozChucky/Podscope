@@ -7,7 +7,7 @@
 
 use kube::core::GroupVersionKind;
 use kube::discovery::ApiResource;
-use podscope_kube::access::{action_needs, stream_needs, Need, On};
+use podscope_kube::access::{action_needs, debug_needs, stream_needs, Need, On};
 
 use crate::k8s::ClusterConn;
 use crate::object_menu::{Command, What};
@@ -41,7 +41,7 @@ impl Blocked {
 fn is_change(command: &Command) -> bool {
     match command {
         Command::Request(what) => match what {
-            What::Act(_) => true,
+            What::Act(_) | What::Debug => true,
             // Its review works without saving.
             What::EditYaml | What::ForwardPod | What::ForwardService(_) | What::Values => false,
         },
@@ -67,6 +67,7 @@ fn needs(command: &Command, resource: &ApiResource, version: Option<&str>) -> Ve
         Command::Request(what) => match what {
             What::Act(action) => action_needs(*action, resource),
             What::EditYaml => vec![object("update")],
+            What::Debug => debug_needs(version),
             What::Values => vec![object("get")],
             What::ForwardPod => stream_needs("portforward", On::Object, version),
             // To a pod that is not known yet.
@@ -131,7 +132,7 @@ pub(crate) fn all_needs(conn: &ClusterConn, group: &str, kind: &str) -> Vec<Need
         ("", "Pod") => {
             all.push(Need::of_pod("get", "log", On::Object));
             all.push(Need::of_pod("create", "eviction", On::Object));
-            all.extend(stream_needs("exec", On::Object, version));
+            all.extend(debug_needs(version));
             all.extend(stream_needs("portforward", On::Object, version));
         }
         ("", "Service") => all.extend(stream_needs("portforward", On::Namespace, version)),
@@ -242,7 +243,8 @@ mod tests {
         let delete = Command::Request(What::Act(Action::Delete));
         assert_eq!(blocked(&delete), None);
         locks().set(&conn.server, Lock::ReadOnly).unwrap();
-        for command in [&delete, &Command::Terminal(None)] {
+        let debug = Command::Request(What::Debug);
+        for command in [&delete, &Command::Terminal(None), &debug] {
             assert_eq!(blocked(command), Some(Blocked::ReadOnly));
         }
         for command in [

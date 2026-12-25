@@ -21,7 +21,7 @@ use podscope_core::k8s::ClusterConn;
 use podscope_core::model::Model;
 
 use crate::dialogs::{self, FocusBefore, Modal};
-use crate::form_fields::{below, facts, field_label, plain, tick_box, DropDown, TextField};
+use crate::form_fields::{below, facts, field_label, gives, plain, tick_box, DropDown, TextField};
 use crate::part::Part;
 use crate::theme::colors;
 use crate::widgets::{button, column, hint, row, unless, Secondary};
@@ -80,18 +80,6 @@ fn part<T: Model<Request = FormRequest>>(
 fn sends<T: Model>(form: &Entity<Part<T>>, message: impl Fn() -> T::Message + 'static) -> Click {
     let form = form.clone();
     Rc::new(move |cx| form.update(cx, |form, cx| form.send(message(), cx)))
-}
-
-/// Sends what is typed, chosen or ticked to a form.
-fn gives<T: Model, V>(
-    form: &Entity<Part<T>>,
-    message: fn(V) -> T::Message,
-) -> impl Fn(V, &mut App) + 'static
-where
-    V: 'static,
-{
-    let form = form.clone();
-    move |value, cx| form.update(cx, |form, cx| form.send(message(value), cx))
 }
 
 fn click(does: Click) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {

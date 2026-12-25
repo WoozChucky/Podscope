@@ -105,6 +105,16 @@ pub fn stream_needs(subresource: &'static str, on: On, version: Option<&str>) ->
     needs
 }
 
+/// What it takes to add a debug container to a Pod and to open its terminal.
+pub fn debug_needs(version: Option<&str>) -> Vec<Need> {
+    let mut needs = vec![
+        Need::of_pod("get", "", On::Object),
+        Need::of_pod("patch", "ephemeralcontainers", On::Object),
+    ];
+    needs.extend(stream_needs("exec", On::Object, version));
+    needs
+}
+
 /// The second number of a version such as `v1.37` or `v1.35+`.
 fn minor_of(version: &str) -> Option<u32> {
     let minor = version.trim_start_matches('v').split('.').nth(1)?;

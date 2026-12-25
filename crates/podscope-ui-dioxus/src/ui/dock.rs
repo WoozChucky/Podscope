@@ -245,6 +245,7 @@ mod tests {
                 kind_label: "Pod".into(),
                 pods: None,
                 container: None,
+                debug: None,
             });
             rsx! {
                 for tab in tabs {

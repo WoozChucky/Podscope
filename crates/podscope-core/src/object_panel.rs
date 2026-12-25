@@ -16,7 +16,7 @@ use crate::k8s::ClusterConn;
 use crate::model::{Context, Model};
 use crate::object_menu::{
     self, fetch_values, first_port, kind_of, local_port, service_forward, Command, DetailTab,
-    Entry, Jump, JumpTo, ObjectRequest, Place, ValueEntry, What,
+    Entry, Jump, JumpTo, ObjectRequest, Place, PodDialog, ValueEntry, What,
 };
 use crate::port_forward_view;
 use crate::review_dialog::{self, Asked, ReviewMessage, ReviewRequest, Reviewing};
@@ -142,6 +142,7 @@ pub enum PanelRequest {
     PickNamespaces(Vec<String>),
     Copy(String),
     OpenUrl(String),
+    OpenDialog(PodDialog),
     /// Something changed in the cluster, so that the table should be read again.
     Refresh,
 }
@@ -395,6 +396,11 @@ impl ObjectPanel {
                 let forward = service_forward(&client, &row, index).await;
                 out.send(PanelMessage::ForwardReady(forward));
             }),
+            What::Debug => cx.request(PanelRequest::OpenDialog(PodDialog::Debug {
+                namespace: row.namespace,
+                pod: row.name,
+                container: None,
+            })),
             What::EditYaml => self.load_editor(row, cx),
         }
     }

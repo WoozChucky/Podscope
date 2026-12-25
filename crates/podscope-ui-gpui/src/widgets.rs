@@ -184,7 +184,8 @@ pub fn loading<T: Into<SharedString>>(text: T, cx: &App) -> impl IntoElement + u
         .text_color(rgba(p.text_dimmed))
         .text_size(px(13.0))
         .child(Spinner::new().color(rgba(p.accent).into()))
-        .child(text)
+        // A long one goes on in the next line.
+        .child(div().min_w_0().child(text))
 }
 
 pub fn hint(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {

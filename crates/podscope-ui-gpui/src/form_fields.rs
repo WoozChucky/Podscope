@@ -8,7 +8,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::*;
+use podscope_core::model::Model;
 
+use crate::part::Part;
 use crate::theme::colors;
 use crate::widgets::{column, row};
 
@@ -180,6 +182,15 @@ pub fn field_label(label: &'static str, cx: &App) -> Div {
         .text_size(px(12.0))
         .text_color(rgba(colors(cx).text_secondary))
         .child(label)
+}
+
+/// Sends what is typed, chosen or ticked to a form.
+pub fn gives<T: Model, V: 'static>(
+    form: &Entity<Part<T>>,
+    message: fn(V) -> T::Message,
+) -> impl Fn(V, &mut App) + 'static {
+    let form = form.clone();
+    move |value, cx| form.update(cx, |form, cx| form.send(message(value), cx))
 }
 
 pub fn tick_box(

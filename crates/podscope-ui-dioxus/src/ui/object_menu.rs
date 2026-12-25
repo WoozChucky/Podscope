@@ -77,6 +77,8 @@ impl PanelHost {
             }
             PanelRequest::Copy(text) => copy(text, false)?,
             PanelRequest::OpenUrl(url) => open_in_browser(&url)?,
+            // The menus of the web view do not have these commands.
+            PanelRequest::OpenDialog(_) => {}
             // The table takes these itself.
             PanelRequest::Refresh => {}
         }

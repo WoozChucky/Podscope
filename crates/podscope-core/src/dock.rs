@@ -2,6 +2,8 @@
 
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 
+use crate::debug_container::DebugContainer;
+
 /// What a dock tab shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DockTabKind {
@@ -27,6 +29,8 @@ pub struct DockTab {
     pub pods: Option<LabelSelector>,
     /// The container that was picked, for Logs and Terminal tabs.
     pub container: Option<String>,
+    /// For a terminal in a debug container that was added for it.
+    pub debug: Option<DebugContainer>,
 }
 
 impl DockTabKind {
@@ -91,6 +95,8 @@ pub enum DockRequest {
         kind: String,
         name: String,
     },
+    /// A terminal in a debug container, which ends with it.
+    Debug(DebugContainer),
 }
 
 /// Instead of a tab whose cluster has no connection.
@@ -173,6 +179,12 @@ impl Dock {
         self.is_minimized = false;
     }
 
+    /// Closes what does not go on without the tab of its cluster.
+    pub fn leave(&mut self, context: &str) {
+        self.tabs
+            .retain(|tab| tab.debug.is_none() || tab.context != context);
+    }
+
     pub fn select(&mut self, id: u64) {
         self.active_id = Some(id);
     }
@@ -239,6 +251,10 @@ impl Dock {
 impl DockTab {
     fn new(context: &str, request: DockRequest) -> Self {
         let mut selector = None;
+        let debug = match &request {
+            DockRequest::Debug(container) => Some(container.clone()),
+            _ => None,
+        };
         let (kind, namespace, target, kind_label, container) = match request {
             DockRequest::Logs {
                 namespace,
@@ -267,6 +283,11 @@ impl DockTab {
                 kind,
                 name,
             } => (DockTabKind::Events, namespace, name, kind, None),
+            DockRequest::Debug(debug) => {
+                let (namespace, pod) = (debug.namespace().into(), debug.pod().into());
+                let name = Some(debug.name().to_string());
+                (DockTabKind::Terminal, namespace, pod, String::new(), name)
+            }
         };
         Self {
             id: 0,
@@ -277,6 +298,7 @@ impl DockTab {
             kind_label,
             pods: selector,
             container,
+            debug,
         }
     }
 }
@@ -331,6 +353,22 @@ mod tests {
         let tab = dock.active("home").unwrap();
         assert_eq!((tab.id, tab.kind), (2, DockTabKind::Logs));
         assert!(tab.pods.is_some() && dock.tabs[0].pods.is_none());
+    }
+
+    #[test]
+    fn a_debug_container_goes_with_its_tab_or_its_cluster() {
+        let conn = crate::test_support::conn();
+        let container = DebugContainer::new(&conn, "shop", "web", "debug-abc");
+        let mut dock = Dock::default();
+        dock.open("home", logs("a"));
+        dock.open("home", DockRequest::Debug(container.clone()));
+        let tab = dock.active("home").unwrap();
+        assert_eq!(tab.title_among(&dock.tabs), "web (debug-abc)");
+        assert_eq!(tab.kind, DockTabKind::Terminal);
+        dock.leave("work");
+        assert_eq!(ids(&dock), [1, 2]);
+        dock.leave("home");
+        assert_eq!(ids(&dock), [1]);
     }
 
     #[test]

@@ -4,8 +4,10 @@
 pub mod access;
 pub mod actions;
 pub mod cluster_issues;
+pub mod debug;
 pub mod deployment_status;
 pub mod discovery;
+pub mod exec;
 pub mod lock;
 pub mod manifest;
 pub mod portforward;

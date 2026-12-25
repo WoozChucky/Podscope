@@ -18,6 +18,7 @@ pub mod clusters;
 pub mod cost_page;
 pub mod cost_view;
 pub mod dashboard;
+pub mod debug_container;
 pub mod dock;
 pub mod eso_view;
 pub mod example;

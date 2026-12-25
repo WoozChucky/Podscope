@@ -360,6 +360,8 @@ struct Settings {
     /// files live in [`kubeconfigs_dir`]; filesystem picks stay in place).
     #[serde(default)]
     additional_kubeconfigs: Vec<String>,
+    /// The image of the last debug container.
+    debug_image: Option<String>,
 }
 
 fn settings_path() -> Option<PathBuf> {
@@ -529,6 +531,16 @@ pub fn load_cost() -> CostSettings {
 pub fn save_cost(cost: &CostSettings) {
     let mut s = load_settings();
     s.cost = cost.clone();
+    save_settings(&s);
+}
+
+pub fn load_debug_image() -> Option<String> {
+    load_settings().debug_image
+}
+
+pub fn save_debug_image(image: &str) {
+    let mut s = load_settings();
+    s.debug_image = Some(image.to_string());
     save_settings(&s);
 }
 
@@ -845,6 +857,19 @@ mod tests {
         assert!(!settings.web_notice_answered);
         let saved = serde_json::to_string(&settings).unwrap();
         assert_eq!(read(&saved).interface(), super::Interface::Web);
+    }
+
+    #[test]
+    fn the_debug_image_is_kept_and_older_files_have_none() {
+        let old: Settings = serde_json::from_str(r#"{"theme": "light"}"#).unwrap();
+        assert!(old.debug_image.is_none() && old.theme == super::Theme::Light);
+        let settings = Settings {
+            debug_image: Some("alpine:3".into()),
+            ..Default::default()
+        };
+        let text = serde_json::to_string(&settings).unwrap();
+        let read: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(read.debug_image.as_deref(), Some("alpine:3"));
     }
 
     #[test]
