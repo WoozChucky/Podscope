@@ -15,10 +15,12 @@ use podscope_core::object_menu::{kind_of, ValueEntry};
 use podscope_core::object_panel::{ObjectPanel, PanelMessage, Values};
 use podscope_core::port_forward_view::forward_request;
 use podscope_core::resource_table::{ResourceTable, TableMessage as M};
+use podscope_core::review_dialog::REVIEW;
 use podscope_core::rows::RowView;
 use podscope_kube::portforward::ForwardRequest;
 
 use crate::object_menu::{Owner, Table};
+use crate::review::{self, Access};
 use crate::theme::colors;
 use crate::widgets::{button, column, row, selectable};
 use crate::yaml;
@@ -68,8 +70,17 @@ pub fn draw(table: &Table, window: &mut Window, cx: &mut App) -> Vec<AnyElement>
         Rc::new(move |cx| table.update(cx, |table, cx| table.send(message(), cx)))
     };
     if let Some(creating) = creating {
-        let table = table.clone();
+        let (read, sent, table) = (table.clone(), table.clone(), table.clone());
+        let review = Access {
+            read: Rc::new(move |cx| read.read(cx).model().review.as_ref()),
+            send: Rc::new(move |message, cx| {
+                sent.update(cx, |table, cx| table.send(M::InReview(message), cx));
+            }),
+        };
         let form = YamlForm {
+            review,
+            number: 0,
+            busy_label: "Creating…",
             id: "create-yaml",
             title: "Create resource from YAML".into(),
             initial: String::new(),
@@ -109,15 +120,22 @@ pub fn draw_panel(owner: &Owner, window: &mut Window, cx: &mut App) -> Vec<AnyEl
         open.push(confirm(owner, cancel, &row, action, window, cx));
     }
     if let Some(editing) = editing {
-        let owner = owner.clone();
+        let (read, sent, owner) = (owner.clone(), owner.clone(), owner.clone());
+        let review = Access {
+            read: Rc::new(move |cx| read.panel(cx).review.as_ref()),
+            send: Rc::new(move |message, cx| sent.send(PanelMessage::InReview(message), cx)),
+        };
         let form = YamlForm {
+            review,
+            number: editing.number,
+            busy_label: "Loading…",
             id: "edit-yaml",
             title: editing.title(),
             initial: editing.initial,
             error: editing.error,
             busy: editing.busy,
             example: None,
-            apply_label: "Apply",
+            apply_label: REVIEW,
             apply: Rc::new(move |yaml, cx| owner.send(PanelMessage::ApplyEdit(yaml), cx)),
             cancel: sends(|| PanelMessage::CancelEdit),
         };
@@ -402,6 +420,10 @@ fn delete(
 
 struct YamlForm {
     id: &'static str,
+    /// The editor starts again with `initial` if this is another one.
+    number: u32,
+    /// Takes the place of the editor while it is shown.
+    review: Access,
     title: String,
     initial: String,
     /// What can be put in as long as there is no text.
@@ -409,6 +431,8 @@ struct YamlForm {
     error: Option<String>,
     busy: bool,
     apply_label: &'static str,
+    /// What is going on if it is not a review.
+    busy_label: &'static str,
     apply: Apply,
     cancel: Cancel,
 }
@@ -417,11 +441,19 @@ impl YamlForm {
     fn draw(self, window: &mut Window, cx: &mut App) -> AnyElement {
         let p = colors(cx);
         let initial = self.initial;
-        let editor =
-            window.use_keyed_state((ElementId::from(self.id), "text"), cx, |window, cx| {
-                yaml::editor(initial, false, window, cx)
-            });
+        let key = SharedString::from(format!("{}-{}", self.id, self.number));
+        // Below a review too, which keeps the text and the cursor in it.
+        let editor = window.use_keyed_state(key, cx, |window, cx| {
+            let editor = yaml::editor(initial, false, window, cx);
+            editor.focus_handle(cx).focus(window, cx);
+            editor
+        });
         let editor = editor.read(cx).clone();
+        if let Some(review) = review::draw(&self.review, &editor, window, cx) {
+            return review;
+        }
+        let review = (self.review.read)(cx);
+        let busy_label = review.map_or(self.busy_label, |review| review.busy_label());
         let cancel = self.cancel;
         let (apply, typed) = (self.apply, editor.clone());
         let go = move |cx: &mut App| {
@@ -429,7 +461,7 @@ impl YamlForm {
             apply(yaml, cx);
         };
         let label = if self.busy {
-            "Applying…"
+            busy_label
         } else {
             self.apply_label
         };

@@ -1,9 +1,13 @@
 //! What a page does with one object of its table: the details beside the table,
 //! the commands of the menu, and the dialogs they open.
 
+use std::sync::Arc;
+
 use anyhow::Result;
+use podscope_kube::manifest::Opened;
 use podscope_kube::portforward::ForwardRequest;
 use podscope_kube::{manifest, related};
+use serde_json::Value;
 
 use crate::actions::Action;
 use crate::blocked::{self, Blocked};
@@ -15,6 +19,7 @@ use crate::object_menu::{
     Entry, Jump, JumpTo, ObjectRequest, Place, ValueEntry, What,
 };
 use crate::port_forward_view;
+use crate::review_dialog::{self, Asked, ReviewMessage, ReviewRequest, Reviewing};
 use crate::rows::RowView;
 use crate::workspace::AskSeed;
 
@@ -28,6 +33,10 @@ pub struct Editing {
     /// The text the editor starts with: the whole object, not the one shown in
     /// the table.
     pub initial: String,
+    /// The object that this text was made from.
+    opened: Arc<Value>,
+    /// Another one for each text that was loaded.
+    pub number: u32,
     pub error: Option<String>,
     pub busy: bool,
 }
@@ -67,11 +76,14 @@ pub struct ObjectPanel {
     pub tab: DetailTab,
     pub confirming: Option<(RowView, Action)>,
     pub editing: Option<Editing>,
+    /// The review of what is in the editor. Without one, nothing is saved in
+    /// the native interface.
+    pub review: Option<Reviewing>,
     pub forwarding: Option<ForwardRequest>,
     pub values: Option<Values>,
     wanted: Option<Wanted>,
-    /// Counts the times the editor was asked for or cancelled, to tell the
-    /// outcome for the text in it from that for an earlier one.
+    /// Counts the times the editor or a review was asked for or cancelled, to
+    /// tell the outcome for the text in it from that for an earlier one.
     edit_session: u32,
     /// Counts the times values were asked for, so that late ones of another
     /// object are not shown.
@@ -99,8 +111,11 @@ pub enum PanelMessage {
     CancelConfirm,
     /// The change is done, or has failed.
     Changed(Result<String>),
-    EditorLoaded(u32, RowView, Result<String>),
+    EditorLoaded(u32, RowView, Result<Opened>),
+    /// Asks for a review in the native interface. The web view, which does not
+    /// have it, saves at once.
     ApplyEdit(String),
+    InReview(ReviewMessage),
     Edited(u32, Result<String>),
     CancelEdit,
     ForwardReady(Result<ForwardRequest>),
@@ -149,12 +164,18 @@ impl ObjectPanel {
             tab: DetailTab::default(),
             confirming: None,
             editing: None,
+            review: None,
             forwarding: None,
             values: None,
             wanted: None,
             edit_session: 0,
             values_session: 0,
         }
+    }
+
+    /// Whether a change of a whole object is reviewed before it is saved.
+    pub(crate) fn has_reviews(&self) -> bool {
+        self.place.native
     }
 
     /// The menu of an object.
@@ -360,13 +381,57 @@ impl ObjectPanel {
                 let forward = service_forward(&client, &row, index).await;
                 out.send(PanelMessage::ForwardReady(forward));
             }),
-            What::EditYaml => {
-                self.edit_session += 1;
-                let session = self.edit_session;
-                cx.start("yaml", move |out| async move {
-                    let yaml = manifest::fetch_yaml(&client, &row.object).await;
-                    out.send(PanelMessage::EditorLoaded(session, row, yaml));
-                });
+            What::EditYaml => self.load_editor(row, cx),
+        }
+    }
+
+    fn load_editor(&mut self, row: RowView, cx: &mut Context<Self>) {
+        self.edit_session += 1;
+        let session = self.edit_session;
+        let client = self.conn.client.clone();
+        cx.start("yaml", move |out| async move {
+            let opened = manifest::open(&client, &row.object).await;
+            out.send(PanelMessage::EditorLoaded(session, row, opened));
+        });
+    }
+
+    fn review(&mut self, yaml: String, cx: &mut Context<Self>) {
+        let Some(editing) = &mut self.editing else {
+            return;
+        };
+        editing.error = None;
+        editing.busy = true;
+        self.edit_session += 1;
+        let asked = Asked {
+            yaml,
+            namespace: None,
+            opened: Some(editing.opened.clone()),
+        };
+        let review = Reviewing::new(&self.conn, self.edit_session, asked);
+        self.review = review_dialog::open(review, PanelMessage::InReview, cx);
+    }
+
+    fn in_review(&mut self, message: ReviewMessage, cx: &mut Context<Self>) {
+        let is_open = self.review.is_some();
+        match review_dialog::pass(&mut self.review, message, PanelMessage::InReview, cx) {
+            None => {}
+            Some(ReviewRequest::Back(error)) => {
+                if let Some(editing) = &mut self.editing {
+                    editing.busy = false;
+                    editing.error = error;
+                }
+            }
+            Some(ReviewRequest::LoadAgain) => {
+                if let Some(editing) = &self.editing {
+                    self.load_editor(editing.row.clone(), cx);
+                }
+            }
+            Some(ReviewRequest::Over(ok, text)) => {
+                if is_open && self.review.is_none() {
+                    self.editing = None;
+                }
+                self.status = Some((ok, text));
+                cx.request(PanelRequest::Refresh);
             }
         }
     }
@@ -468,17 +533,29 @@ impl Model for ObjectPanel {
             }
             // Another object was chosen in the meantime.
             PanelMessage::EditorLoaded(session, ..) if session != self.edit_session => {}
-            PanelMessage::EditorLoaded(_, row, Ok(initial)) => {
+            PanelMessage::EditorLoaded(number, row, Ok(opened)) => {
                 self.editing = Some(Editing {
                     row,
-                    initial,
+                    initial: opened.yaml,
+                    opened: Arc::new(opened.object),
+                    number,
                     error: None,
                     busy: false,
                 });
             }
             PanelMessage::EditorLoaded(_, _, Err(e)) => {
-                self.status = Some((false, format!("Could not load the object: {e:#}")));
+                let text = format!("Could not load the object: {e:#}");
+                match &mut self.editing {
+                    // It was loaded again, and the text is still there.
+                    Some(editing) => {
+                        editing.busy = false;
+                        editing.error = Some(text);
+                    }
+                    None => self.status = Some((false, text)),
+                }
             }
+            PanelMessage::ApplyEdit(yaml) if self.has_reviews() => self.review(yaml, cx),
+            PanelMessage::InReview(message) => self.in_review(message, cx),
             PanelMessage::ApplyEdit(yaml) => {
                 let Some(editing) = &mut self.editing else {
                     return;
@@ -501,6 +578,7 @@ impl Model for ObjectPanel {
             PanelMessage::CancelEdit => {
                 self.edit_session += 1;
                 self.editing = None;
+                review_dialog::close(&mut self.review, cx);
             }
             PanelMessage::ForwardReady(Ok(forward)) => self.forwarding = Some(forward),
             PanelMessage::ForwardReady(Err(e)) => self.status = Some((false, format!("{e:#}"))),
@@ -529,7 +607,10 @@ impl Model for ObjectPanel {
 mod tests {
     use serde_json::json;
 
+    use podscope_kube::manifest::Saved;
+
     use super::*;
+    use crate::model::{Inbox, Runner};
     use crate::test_support::{conn, row};
 
     fn send(panel: &mut ObjectPanel, message: PanelMessage) -> Context<ObjectPanel> {
@@ -568,14 +649,23 @@ mod tests {
         assert!(matches!(cx.take_requests()[..], [PanelRequest::Refresh]));
     }
 
+    /// The outcome of [`manifest::open`].
+    fn opened(yaml: &str) -> Opened {
+        Opened {
+            yaml: yaml.into(),
+            object: serde_yaml_ng::from_str(yaml).unwrap(),
+        }
+    }
+
+    // The web view has no reviews.
     #[test]
     fn the_editor_ignores_what_belongs_to_an_earlier_text() {
-        let mut panel = ObjectPanel::new(conn(), Place::native(true));
+        let mut panel = ObjectPanel::new(conn(), Place::web(true));
         let edit = || Command::Request(What::EditYaml);
         assert_eq!(run(&mut panel, edit()).started(), ["yaml"]);
         run(&mut panel, edit());
         let loaded =
-            |session| PanelMessage::EditorLoaded(session, row("shop", "web"), Ok("a".into()));
+            |session| PanelMessage::EditorLoaded(session, row("shop", "web"), Ok(opened("a")));
         send(&mut panel, loaded(1));
         assert!(panel.editing.is_none());
         send(&mut panel, loaded(2));
@@ -597,6 +687,261 @@ mod tests {
         send(&mut panel, PanelMessage::Edited(2, failed()));
         assert_eq!(panel.status, Some((false, "no".into())));
         assert!(panel.editing.is_none());
+    }
+
+    const WEB: &str = "apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: shop
+  resourceVersion: '1'
+spec:
+  replicas: 2
+";
+
+    /// An API server with [`WEB`], which is open in the editor, and the messages
+    /// for the panel.
+    struct Edit {
+        panel: ObjectPanel,
+        cluster: Arc<std::sync::Mutex<crate::test_support::OneObject>>,
+        runner: Runner<PanelMessage>,
+        inbox: Inbox<PanelMessage>,
+    }
+
+    impl Edit {
+        fn new() -> Self {
+            let object = opened(WEB).object;
+            let (conn, cluster) = crate::test_support::conn_to_one(object);
+            let (runner, inbox) = Runner::new();
+            let mut edit = Self {
+                panel: ObjectPanel::new(conn, Place::native(true)),
+                cluster,
+                runner,
+                inbox,
+            };
+            edit.load();
+            edit
+        }
+
+        fn load(&mut self) {
+            let mut row = row("shop", "web");
+            row.object["apiVersion"] = "apps/v1".into();
+            row.object["kind"] = "Deployment".into();
+            self.send(PanelMessage::Run {
+                group: "apps".into(),
+                kind: "Deployment".into(),
+                row,
+                command: Command::Request(What::EditYaml),
+            });
+            self.wait();
+        }
+
+        fn send(&mut self, message: PanelMessage) {
+            self.runner.step(&mut self.panel, [message]);
+        }
+
+        fn in_review(&mut self, message: ReviewMessage) {
+            self.send(PanelMessage::InReview(message));
+        }
+
+        /// Takes what the work has to say next.
+        fn wait(&mut self) {
+            let batch = futures::executor::block_on(self.inbox.next_batch()).unwrap();
+            self.runner.step(&mut self.panel, batch);
+        }
+
+        fn review(&mut self, replicas: &str) {
+            let yaml = WEB.replace("replicas: 2", &format!("replicas: {replicas}"));
+            self.send(PanelMessage::ApplyEdit(yaml));
+            assert!(self.panel.editing.as_ref().unwrap().busy);
+            self.wait();
+        }
+
+        fn shown(&self) -> &review_dialog::Found {
+            let review = self.panel.review.as_ref();
+            review.and_then(Reviewing::shown).expect("a review")
+        }
+
+        /// Whether the text can be edited, and what is said about it.
+        fn editor(&self) -> (bool, Option<&str>) {
+            let editing = self.panel.editing.as_ref().unwrap();
+            (!editing.busy, editing.error.as_deref())
+        }
+
+        fn changes(&self) -> Vec<&'static str> {
+            std::mem::take(&mut self.cluster.lock().unwrap().changes)
+        }
+
+        fn change(&self, replicas: u32) {
+            let mut cluster = self.cluster.lock().unwrap();
+            cluster.object["spec"]["replicas"] = replicas.into();
+            cluster.touch();
+        }
+    }
+
+    #[test]
+    fn nothing_is_saved_before_a_review() {
+        let mut edit = Edit::new();
+        edit.review("5");
+        assert_eq!(edit.changes(), ["PUT dry run"]);
+        let shown = edit.shown();
+        assert_eq!(shown.title(), "Review Deployment web");
+        assert_eq!(shown.changes(), "1 change");
+        assert_eq!(shown.headings(), ["Now", "After saving"]);
+        let review = edit.panel.review.as_ref().unwrap();
+        assert!(review.can_save() && review.remarks().is_empty());
+
+        edit.in_review(ReviewMessage::Save);
+        assert!(!edit.panel.review.as_ref().unwrap().can_save());
+        // A second click changes nothing.
+        edit.in_review(ReviewMessage::Save);
+        edit.wait();
+        assert_eq!(edit.changes(), ["PUT"]);
+        assert!(edit.panel.editing.is_none() && edit.panel.review.is_none());
+        let status = Some((true, "Updated Deployment web".to_string()));
+        assert_eq!(edit.panel.status, status);
+        assert_eq!(edit.cluster.lock().unwrap().object["spec"]["replicas"], 5);
+    }
+
+    #[test]
+    fn without_a_change_there_is_nothing_to_save() {
+        let mut edit = Edit::new();
+        edit.review("2");
+        assert_eq!(edit.shown().changes(), "Nothing changes");
+        assert!(!edit.panel.review.as_ref().unwrap().can_save());
+        edit.in_review(ReviewMessage::Save);
+        assert_eq!(edit.changes(), ["PUT dry run"]);
+        edit.in_review(ReviewMessage::Back);
+        assert!(edit.panel.review.is_none());
+        assert_eq!(edit.editor(), (true, None));
+    }
+
+    #[test]
+    fn a_mistake_shows_up_in_the_editor() {
+        let mut edit = Edit::new();
+        let refusal = (422, "spec.replicas: Invalid value: -1");
+        edit.cluster.lock().unwrap().refusals.push_back(refusal);
+        edit.review("-1");
+        assert!(edit.panel.review.is_none());
+        assert_eq!(edit.editor(), (true, Some(refusal.1)));
+        edit.review("3");
+        assert_eq!(edit.editor(), (false, None));
+        assert_eq!(edit.shown().changes(), "1 change");
+    }
+
+    #[test]
+    fn what_somebody_else_changed_is_never_overwritten() {
+        let mut edit = Edit::new();
+        edit.change(7);
+        edit.review("5");
+        assert!(edit.shown().is_outdated());
+        assert_eq!(edit.shown().headings(), ["When you opened it", "Now"]);
+        let review = edit.panel.review.as_ref().unwrap();
+        assert!(!review.can_save());
+        assert!(review.remarks()[0].contains("Deployment web has changed"));
+        edit.in_review(ReviewMessage::Save);
+        assert_eq!(edit.changes().len(), 0);
+
+        // Loading it again starts from what they made of it.
+        let before = edit.panel.editing.as_ref().unwrap().number;
+        edit.in_review(ReviewMessage::LoadAgain);
+        assert!(edit.panel.review.is_none());
+        assert_eq!(edit.editor(), (false, None));
+        edit.wait();
+        let editing = edit.panel.editing.as_ref().unwrap();
+        assert!(editing.initial.contains("replicas: 7"));
+        assert!(editing.number != before && !editing.busy);
+        edit.review("5");
+        assert!(edit.panel.review.as_ref().unwrap().can_save());
+    }
+
+    #[test]
+    fn a_change_after_the_review_makes_a_new_one() {
+        let mut edit = Edit::new();
+        edit.review("5");
+        // Only its version is another one, as after a new status.
+        edit.cluster.lock().unwrap().touch();
+        edit.in_review(ReviewMessage::Save);
+        edit.wait();
+        // It stays on the screen until the new one is there.
+        assert_eq!(edit.shown().changes(), "1 change");
+        assert!(!edit.panel.review.as_ref().unwrap().can_save());
+        edit.wait();
+        let review = edit.panel.review.as_ref().unwrap();
+        assert!(review.can_save());
+        assert!(review.remarks()[0].contains("nothing was saved"));
+        assert_eq!(edit.changes(), ["PUT dry run", "PUT", "PUT dry run"]);
+
+        edit.change(7);
+        edit.in_review(ReviewMessage::Save);
+        edit.wait();
+        edit.wait();
+        assert!(edit.shown().is_outdated());
+        assert_eq!(edit.cluster.lock().unwrap().object["spec"]["replicas"], 7);
+    }
+
+    #[test]
+    fn saving_goes_on_when_the_review_is_left() {
+        let mut edit = Edit::new();
+        let refusal = (403, "exceeded quota");
+        edit.review("5");
+        edit.cluster.lock().unwrap().refusals.push_back(refusal);
+        edit.in_review(ReviewMessage::Save);
+        edit.in_review(ReviewMessage::Back);
+        let review = edit.panel.review.as_ref().unwrap();
+        assert!(review.shown().is_none());
+        assert_eq!(review.busy_label(), "Saving…");
+        edit.wait();
+        // The outcome comes to the editor.
+        assert!(edit.panel.review.is_none());
+        assert_eq!(edit.editor(), (true, Some(refusal.1)));
+    }
+
+    #[test]
+    fn the_outcome_of_a_closed_editor_goes_above_the_table() {
+        let mut panel = ObjectPanel::new(conn(), Place::native(true));
+        send(
+            &mut panel,
+            PanelMessage::EditorLoaded(0, row("shop", "web"), Ok(opened("a: 1"))),
+        );
+        let cx = send(&mut panel, PanelMessage::ApplyEdit("a: 2".into()));
+        assert_eq!((cx.started(), cx.changes()), (vec!["review"], 0));
+        send(&mut panel, PanelMessage::CancelEdit);
+        assert!(panel.review.is_none());
+
+        let saved = |saved| PanelMessage::InReview(ReviewMessage::Saved(1, Ok(saved)));
+        let text = "Updated Deployment web".to_string();
+        send(
+            &mut panel,
+            saved(Saved::Saved {
+                text: text.clone(),
+                as_reviewed: true,
+            }),
+        );
+        assert_eq!(panel.status, Some((true, text.clone())));
+        send(
+            &mut panel,
+            saved(Saved::Saved {
+                text: text.clone(),
+                as_reviewed: false,
+            }),
+        );
+        let (ok, said) = panel.status.clone().unwrap();
+        assert!(ok && said.contains("than the review showed"), "{said}");
+        send(&mut panel, saved(Saved::Outdated("Deployment web".into())));
+        let (ok, said) = panel.status.clone().unwrap();
+        assert!(!ok && said.contains("nothing was saved"), "{said}");
+    }
+
+    #[test]
+    fn a_text_stays_when_the_object_cannot_be_loaded_again() {
+        let mut panel = ObjectPanel::new(conn(), Place::native(true));
+        let loaded = |result| PanelMessage::EditorLoaded(0, row("shop", "web"), result);
+        send(&mut panel, loaded(Ok(opened("a: 1"))));
+        send(&mut panel, loaded(Err(anyhow::anyhow!("not found"))));
+        let editing = panel.editing.unwrap();
+        assert_eq!(editing.initial, "a: 1");
+        assert!(editing.error.unwrap().contains("not found"));
     }
 
     #[test]

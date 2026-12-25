@@ -54,6 +54,7 @@ pub mod rescue;
 pub mod resource_table;
 pub mod restart;
 pub mod review;
+pub mod review_dialog;
 pub mod rows;
 pub mod selection;
 pub mod symbols;

@@ -1,7 +1,8 @@
 //! What tests of several modules need.
 
 use std::collections::{HashMap, VecDeque};
-use std::net::{SocketAddr, TcpListener};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -59,6 +60,116 @@ pub fn conn_to(server: &str) -> ClusterConn {
         discovery: Default::default(),
         integration_versions: Default::default(),
         access: Default::default(),
+    }
+}
+
+/// An API server with one object, which can be read, replaced and tried.
+#[derive(Default)]
+pub struct OneObject {
+    pub object: Value,
+    /// What the next changes are answered with instead: code and message.
+    pub refusals: VecDeque<(u16, &'static str)>,
+    /// The requests that would change something, such as "PUT dry run".
+    pub changes: Vec<&'static str>,
+}
+
+/// A connection to a server that has only this object.
+pub fn conn_to_one(object: Value) -> (ClusterConn, Arc<Mutex<OneObject>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let state = Arc::new(Mutex::new(OneObject {
+        object,
+        ..OneObject::default()
+    }));
+    let shared = state.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            // A connection can be given up at any time.
+            let _ = serve(&stream, &shared);
+        }
+    });
+    (conn_to(&server), state)
+}
+
+fn serve(mut stream: &TcpStream, state: &Mutex<OneObject>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream);
+    let mut lines = Vec::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+            break;
+        }
+        lines.push(line.to_lowercase());
+    }
+    let length = lines.iter().find_map(|line| {
+        let length = line.strip_prefix("content-length:")?;
+        length.trim().parse().ok()
+    });
+    let mut body = vec![0; length.unwrap_or(0)];
+    reader.read_exact(&mut body)?;
+    let request = lines.first().map(String::as_str).unwrap_or_default();
+    let (code, answer) = state.lock().unwrap().answer(request, &body);
+    let answer = answer.to_string();
+    write!(
+        stream,
+        "HTTP/1.1 {code} x\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{answer}",
+        answer.len()
+    )
+}
+
+impl OneObject {
+    fn answer(&mut self, request: &str, body: &[u8]) -> (u16, Value) {
+        let kind = self.object["kind"].as_str().unwrap_or_default();
+        let plural = format!("{}s", kind.to_lowercase());
+        let failure = |code: u16, reason: &str, message: &str| {
+            let status = json!({
+                "kind": "Status", "apiVersion": "v1", "status": "Failure",
+                "code": code, "reason": reason, "message": message,
+            });
+            (code, status)
+        };
+        let (method, path) = request.split_once(' ').unwrap_or_default();
+        if method == "get" && !path.contains(&plural) {
+            let resource = |name: String| json!({"name": name, "singularName": "", "namespaced": true, "kind": kind, "verbs": []});
+            let resources = [
+                resource(plural.clone()),
+                resource(format!("{plural}/status")),
+            ];
+            let version = &self.object["apiVersion"];
+            let list =
+                json!({"kind": "APIResourceList", "groupVersion": version, "resources": resources});
+            return (200, list);
+        }
+        let is_dry_run = path.contains("dryrun=all");
+        match (method, is_dry_run) {
+            ("get", _) => return (200, self.object.clone()),
+            ("post", _) => {
+                self.changes.push("POST");
+                return failure(409, "AlreadyExists", "already exists");
+            }
+            (_, true) => self.changes.push("PUT dry run"),
+            _ => self.changes.push("PUT"),
+        }
+        if let Some((code, message)) = self.refusals.pop_front() {
+            return failure(code, "Refused", message);
+        }
+        let mut object: Value = serde_json::from_slice(body).unwrap();
+        if object["metadata"]["resourceVersion"] != self.object["metadata"]["resourceVersion"] {
+            return failure(409, "Conflict", "the object has been modified");
+        }
+        if !is_dry_run {
+            self.touch();
+            object["metadata"]["resourceVersion"] =
+                self.object["metadata"]["resourceVersion"].clone();
+            self.object = object.clone();
+        }
+        (200, object)
+    }
+
+    /// Gives the object a new version, as every change does.
+    pub fn touch(&mut self) {
+        let version = &mut self.object["metadata"]["resourceVersion"];
+        *version = format!("{}1", version.as_str().unwrap_or_default()).into();
     }
 }
 

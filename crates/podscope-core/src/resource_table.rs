@@ -27,6 +27,7 @@ use crate::model::{Context, Model, Out};
 use crate::object_menu::{JumpTo, Place};
 use crate::object_panel::{ObjectPanel, PanelMessage, PanelRequest};
 use crate::page::Page;
+use crate::review_dialog::{self, Asked, ReviewMessage, ReviewRequest, Reviewing};
 use crate::rows::{self, CellView, KindSpec, RowView};
 use crate::settings;
 use crate::watch::{self, RowDelta};
@@ -214,7 +215,11 @@ pub struct ResourceTable {
     pub asking_to_delete: bool,
     pub deleting: bool,
     pub creating: Option<Creating>,
-    /// Counts the times the editor was opened or cancelled, to tell the outcome
+    /// The review of a manifest that replaces an object. Without one, nothing
+    /// is replaced in the native interface.
+    pub review: Option<Reviewing>,
+    /// Counts the times the editor was opened or cancelled or a review asked
+    /// for, to tell the outcome
     /// for the text in it from that for an earlier one.
     create_session: u32,
     grid: Grid,
@@ -244,6 +249,7 @@ pub enum TableMessage {
     CancelCreate,
     Create(String),
     Created(u32, String, Result<Created>),
+    InReview(ReviewMessage),
 
     // From the work in the background.
     Rows(RowDelta),
@@ -299,6 +305,7 @@ impl ResourceTable {
             asking_to_delete: false,
             deleting: false,
             creating: None,
+            review: None,
             create_session: 0,
             grid,
         }
@@ -747,12 +754,7 @@ impl ResourceTable {
             busy: true,
             ..Creating::default()
         };
-        // A single selected namespace is the default for the object. Otherwise
-        // the manifest has to say.
-        let namespace = match &self.namespaces[..] {
-            [one] => Some(one.clone()),
-            _ => None,
-        };
+        let namespace = self.default_namespace();
         let client = self.conn.client.clone();
         let session = self.create_session;
         let text = yaml.clone();
@@ -770,6 +772,48 @@ impl ResourceTable {
             describe_creation,
             move |result| TableMessage::Created(session, text, result),
         );
+    }
+
+    /// A single selected namespace is the default for a new object. Otherwise
+    /// the manifest has to say.
+    fn default_namespace(&self) -> Option<String> {
+        match &self.namespaces[..] {
+            [one] => Some(one.clone()),
+            _ => None,
+        }
+    }
+
+    /// Shows what a manifest would do to the object that already has its name.
+    fn review_creation(&mut self, yaml: String, cx: &mut Context<Self>) {
+        self.create_session += 1;
+        let asked = Asked {
+            yaml,
+            namespace: self.default_namespace(),
+            opened: None,
+        };
+        let review = Reviewing::new(&self.conn, self.create_session, asked);
+        self.review = review_dialog::open(review, TableMessage::InReview, cx);
+    }
+
+    fn in_review(&mut self, message: ReviewMessage, cx: &mut Context<Self>) {
+        let is_open = self.review.is_some();
+        match review_dialog::pass(&mut self.review, message, TableMessage::InReview, cx) {
+            // Only what was opened from the cluster can be loaded again.
+            None | Some(ReviewRequest::LoadAgain) => {}
+            Some(ReviewRequest::Back(error)) => {
+                if let Some(creating) = &mut self.creating {
+                    creating.busy = false;
+                    creating.error = error;
+                }
+            }
+            Some(ReviewRequest::Over(ok, text)) => {
+                if is_open && self.review.is_none() {
+                    self.creating = None;
+                }
+                self.panel.status = Some((ok, text));
+                self.follow_rows(cx);
+            }
+        }
     }
 
     fn created(
@@ -791,6 +835,10 @@ impl ResourceTable {
                 self.creating = None;
                 self.panel.status = Some((true, message));
                 self.follow_rows(cx);
+            }
+            Ok(Created::Exists(_)) if self.panel.has_reviews() => {
+                creating.busy = true;
+                self.review_creation(text, cx);
             }
             Ok(Created::Exists(object)) => {
                 creating.error = Some(format!(
@@ -922,9 +970,11 @@ impl Model for ResourceTable {
             M::CancelCreate => {
                 self.create_session += 1;
                 self.creating = None;
+                review_dialog::close(&mut self.review, cx);
             }
             M::Create(yaml) => self.create(yaml, cx),
             M::Created(session, text, result) => self.created(session, text, result, cx),
+            M::InReview(message) => self.in_review(message, cx),
             M::Grid(message) => self.outdated |= self.grid.update(message, cx),
             M::Rows(delta) => self.take_rows(delta),
             M::RowsFailed(error) => {
@@ -1285,8 +1335,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::model::{Inbox, Runner};
     use crate::object_menu::{Command, DetailTab, What};
-    use crate::test_support::{conn, row};
+    use crate::test_support::{conn, conn_to_one, row};
 
     fn table(page: Page) -> ResourceTable {
         let conn = conn();
@@ -1550,8 +1601,9 @@ mod tests {
     }
 
     #[test]
-    fn creating_what_exists_offers_to_replace_the_same_text() {
+    fn creating_what_exists_offers_the_web_view_to_replace_it() {
         let mut table = pods();
+        table.panel = ObjectPanel::new(conn(), Place::web(true));
         send(&mut table, TableMessage::OpenCreate);
         assert_eq!(
             send(&mut table, TableMessage::Create("a: 1".into())).changes(),
@@ -1575,6 +1627,75 @@ mod tests {
         );
         assert_eq!(table.creating, Some(Creating::default()));
         assert!(!table.panel.status.as_ref().unwrap().0);
+    }
+
+    /// Does what the work says until something is so.
+    fn wait(
+        table: &mut ResourceTable,
+        runner: &mut Runner<TableMessage>,
+        inbox: &mut Inbox<TableMessage>,
+        until: fn(&ResourceTable) -> bool,
+    ) {
+        while !until(table) {
+            let batch = futures::executor::block_on(inbox.next_batch()).unwrap();
+            runner.step(table, batch);
+        }
+    }
+
+    #[test]
+    fn creating_what_exists_shows_what_replacing_it_would_do() {
+        let map = |value: &str| {
+            json!({
+                "apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "a", "namespace": "shop"},
+                "data": {"key": value},
+            })
+        };
+        let (conn, cluster) = conn_to_one(map("old"));
+        let spec = rows::kind_spec(&Page::ConfigMaps, &conn.discovery);
+        let grid = make_grid(
+            &Page::ConfigMaps,
+            &spec,
+            ("test", "test"),
+            None,
+            HashMap::new(),
+        );
+        let place = Place::native(true);
+        let mut table =
+            ResourceTable::with_grid(conn, Page::ConfigMaps, Vec::new(), place, spec, grid);
+        let (mut runner, mut inbox) = Runner::new();
+        let text = serde_yaml_ng::to_string(&map("new")).unwrap();
+        runner.step(
+            &mut table,
+            [TableMessage::OpenCreate, TableMessage::Create(text)],
+        );
+        let shown = |table: &ResourceTable| {
+            let review = table.review.as_ref();
+            review.is_some_and(|review| review.shown().is_some())
+        };
+        wait(&mut table, &mut runner, &mut inbox, shown);
+        let review = table.review.as_ref().unwrap();
+        assert!(review.can_save());
+        assert_eq!(review.shown().unwrap().changes(), "1 change");
+        let remark = &review.remarks()[0];
+        assert!(remark.contains("ConfigMap a exists already"), "{remark}");
+        assert_eq!(cluster.lock().unwrap().changes, ["POST", "PUT dry run"]);
+
+        let mut cx = Context::default();
+        table.update(TableMessage::InReview(ReviewMessage::Back), &mut cx);
+        assert!(table.review.is_none());
+        assert_eq!(table.creating, Some(Creating::default()));
+
+        let text = serde_yaml_ng::to_string(&map("new")).unwrap();
+        runner.step(&mut table, [TableMessage::Create(text)]);
+        wait(&mut table, &mut runner, &mut inbox, shown);
+        runner.step(&mut table, [TableMessage::InReview(ReviewMessage::Save)]);
+        wait(&mut table, &mut runner, &mut inbox, |table| {
+            table.creating.is_none()
+        });
+        let status = Some((true, "Updated ConfigMap a".to_string()));
+        assert_eq!(table.panel.status, status);
+        assert_eq!(cluster.lock().unwrap().object["data"]["key"], "new");
     }
 
     #[test]
