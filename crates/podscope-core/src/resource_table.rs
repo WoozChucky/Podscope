@@ -152,6 +152,11 @@ fn make_grid(
     )
 }
 
+/// As long as the usage of a Pod or node gets.
+const USAGE: &str = "0000Mi";
+/// As wide as that with the bar that nodes have before it, and the gap between.
+const USAGE_AND_BAR: &str = "0000000000000Mi";
+
 /// What is in a cell.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TableCell<'a> {
@@ -608,7 +613,10 @@ impl ResourceTable {
                 Some(Content::Namespace) => (row.namespace.as_str(), false),
                 Some(Content::Name) => (row.name.as_str(), false),
                 // The usage does not come with the row.
-                Some(Content::Cell("CPU" | "Memory", _)) if self.has_metrics() => ("0000Mi", false),
+                Some(Content::Cell("CPU" | "Memory", _)) if self.page == Page::Nodes => {
+                    (USAGE_AND_BAR, false)
+                }
+                Some(Content::Cell("CPU" | "Memory", _)) if self.has_metrics() => (USAGE, false),
                 Some(Content::Cell(_, index)) => row
                     .cells
                     .get(index)
@@ -1465,6 +1473,13 @@ mod tests {
             TableMessage::Rows(RowDelta::Replace(vec![wide])),
         );
         assert!(width(&table) > before + 100.0);
+    }
+
+    #[test]
+    fn the_usage_of_a_node_has_room_beside_its_bar() {
+        let (bar, gap) = (55.0, 7.0);
+        let width = |text| grid::text_width(text, false);
+        assert!(width(USAGE_AND_BAR) >= width(USAGE) + bar + gap);
     }
 
     #[test]

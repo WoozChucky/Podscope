@@ -1116,11 +1116,8 @@ pub fn pv_row(pv: &PersistentVolume) -> RowView {
         .map(|m| m.values().map(|q| q.0.clone()).collect())
         .unwrap_or_default();
     let modes: Vec<String> = spec
-        .and_then(|s| s.access_modes.as_deref())
-        .unwrap_or_default()
-        .iter()
-        .map(|m| format!("{m:?}"))
-        .collect();
+        .and_then(|s| s.access_modes.clone())
+        .unwrap_or_default();
     let phase = pv.status.as_ref().and_then(|s| s.phase.as_deref());
     let (dot, cls) = phase_dot(phase);
     let claim = spec
@@ -1162,9 +1159,14 @@ pub fn pvc_row(pvc: &PersistentVolumeClaim) -> RowView {
     let spec = pvc.spec.as_ref();
     let phase = pvc.status.as_ref().and_then(|s| s.phase.as_deref());
     let (dot, cls) = phase_dot(phase);
-    let capacity = spec
-        .and_then(|s| s.resources.as_ref())
-        .and_then(|r| r.requests.as_ref().or(r.limits.as_ref()))
+    // What it has, which can be more than what was asked for.
+    let has = pvc.status.as_ref().and_then(|s| s.capacity.as_ref());
+    let asked = || {
+        let resources = spec.and_then(|s| s.resources.as_ref())?;
+        resources.requests.as_ref().or(resources.limits.as_ref())
+    };
+    let capacity = has
+        .or_else(asked)
         .map(|m| {
             m.values()
                 .map(|q| q.0.clone())
@@ -1329,6 +1331,28 @@ mod node_status_tests {
         });
         let row = super::replica_set_row(&serde_json::from_value(set).unwrap());
         assert_eq!(row.cells[0].text, "0/1");
+    }
+
+    #[test]
+    fn volumes_show_their_modes_and_real_size() {
+        let volume = serde_json::json!({
+            "metadata": {"name": "v"},
+            "spec": {"accessModes": ["ReadWriteOnce", "ReadOnlyMany"]},
+        });
+        let row = super::pv_row(&serde_json::from_value(volume).unwrap());
+        assert_eq!(row.cells[1].text, "ReadWriteOnce, ReadOnlyMany");
+        let claim = |status| {
+            let claim = serde_json::json!({
+                "metadata": {"name": "c"},
+                "spec": {"resources": {"requests": {"storage": "1Gi"}}},
+                "status": status,
+            });
+            let row = super::pvc_row(&serde_json::from_value(claim).unwrap());
+            row.cells[2].text.clone()
+        };
+        assert_eq!(claim(serde_json::json!({"phase": "Pending"})), "1Gi");
+        let bound = serde_json::json!({"phase": "Bound", "capacity": {"storage": "2Gi"}});
+        assert_eq!(claim(bound), "2Gi");
     }
 
     #[test]

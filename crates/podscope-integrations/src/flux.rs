@@ -326,6 +326,18 @@ pub fn ready_state(obj: &DynamicObject) -> (&'static str, &'static str, &'static
     }
 }
 
+/// Whether Flux only reads this object and never gives it a status: alerts,
+/// providers and Helm repositories in an OCI registry. Earlier versions of Flux
+/// did, and what is there is shown.
+fn has_no_status(kind: FluxKind, obj: &DynamicObject) -> bool {
+    let is_static = match kind {
+        FluxKind::Alert | FluxKind::Provider => true,
+        FluxKind::HelmRepository => ptr(obj, &["spec", "type"]) == Some(&Value::from("oci")),
+        _ => false,
+    };
+    is_static && ready_condition(obj).is_none()
+}
+
 /// The Ready condition's message (shown under "Needs attention").
 pub fn ready_message(obj: &DynamicObject) -> String {
     ready_condition(obj)
@@ -375,8 +387,12 @@ pub fn rows_for(kind: FluxKind, objs: &[DynamicObject]) -> Vec<RowView> {
         .iter()
         .map(|obj| {
             let md = &obj.metadata;
-            let (dot, cls, label) = ready_state(obj);
-            let status = dot_cell(label, dot, cls);
+            let status = if has_no_status(kind, obj) {
+                cell("-", "dim")
+            } else {
+                let (dot, cls, label) = ready_state(obj);
+                dot_cell(label, dot, cls)
+            };
             let created = cell(
                 rows::format_age(md.creation_timestamp.as_ref().map(|t| t.0.as_second())),
                 "dim",
@@ -629,7 +645,7 @@ pub async fn snapshot(
             } else if kind == &FluxKind::HelmRelease {
                 snap.helm_releases.add(obj);
             }
-            if kind.is_source() {
+            if kind.is_source() && !has_no_status(*kind, obj) {
                 snap.sources.add(obj);
             }
             // "Needs attention" = a Ready condition that is not True. Objects
@@ -697,6 +713,26 @@ pub async fn snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_flux_never_gives_a_status_is_not_pending() {
+        let object = |spec: Value, status: Value| -> DynamicObject {
+            let object =
+                serde_json::json!({"metadata": {"name": "a"}, "spec": spec, "status": status});
+            serde_json::from_value(object).unwrap()
+        };
+        let shown = |kind, object| rows_for(kind, &[object])[0].cells[0].text.clone();
+        let none = || serde_json::json!({});
+        let oci = || serde_json::json!({"type": "oci"});
+        assert_eq!(shown(FluxKind::Alert, object(none(), none())), "-");
+        assert_eq!(shown(FluxKind::Provider, object(none(), none())), "-");
+        assert_eq!(shown(FluxKind::HelmRepository, object(oci(), none())), "-");
+        let waits = object(none(), none());
+        assert_eq!(shown(FluxKind::HelmRepository, waits), "Pending");
+        // As earlier versions of Flux did.
+        let ready = serde_json::json!({"conditions": [{"type": "Ready", "status": "True"}]});
+        assert_eq!(shown(FluxKind::Alert, object(none(), ready)), "Ready");
+    }
 
     #[test]
     fn suspended_resources_are_shown_as_such() {
