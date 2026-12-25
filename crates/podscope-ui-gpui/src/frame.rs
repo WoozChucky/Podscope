@@ -192,6 +192,7 @@ impl Frame {
         cx.observe(owner, follow).detach();
         cx.observe_release(owner, |_, _, cx| cx.notify()).detach();
         frame.owner = Some(owner.downgrade());
+        window.on_window_should_close(cx, may_close);
         frame.main_changed(frame.main.clone(), window, cx);
         frame
     }
@@ -297,11 +298,12 @@ impl Frame {
 
     /// Opens the pages that are to be seen now.
     fn main_changed(&mut self, main: Main, window: &mut Window, cx: &mut Context<Self>) {
-        let model = main.read(cx).model();
-        if model.is_done() {
+        // Without pages it still can have to tell how a change went.
+        if main.read(cx).model().is_done() && may_close(window, cx) {
             window.remove_window();
             return;
         }
+        let model = main.read(cx).model();
         let was_opened = model.ask.was_opened;
         window.set_window_title(&model.title());
         // The theme is that of all windows.
@@ -629,14 +631,15 @@ fn pick_kubeconfigs(cx: &mut Context<Part<MainWindow>>) {
     .detach();
 }
 
-/// Closing the window ends Podscope, and with it a change to a cluster that is
-/// not done yet.
+/// Podscope ends with its last window, and with it a change to a cluster that is
+/// not done yet. The window stays to tell how that went.
 pub fn may_close(window: &mut Window, cx: &mut App) -> bool {
-    let is_running = notice::is_running();
-    if is_running {
+    let is_last = cx.windows().len() <= 1;
+    let cuts_off = is_last && notice::is_running();
+    if cuts_off {
         window.push_notification(Notification::warning(notice::BUSY), cx);
     }
-    !is_running
+    !cuts_off
 }
 
 /// Tells the window something, which can be in the middle of telling the table

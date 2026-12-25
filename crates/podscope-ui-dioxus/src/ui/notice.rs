@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use dioxus::prelude::*;
 use futures::StreamExt;
-use podscope_core::notice::{is_running, subscribe, BUSY};
+use podscope_core::notice::{is_running, subscribe, windows, BUSY};
 use tokio::sync::Notify;
 
 #[derive(Clone, PartialEq)]
@@ -40,17 +40,17 @@ async fn hide_later(id: u64) {
     NOTICES.write().retain(|notice| notice.id != id);
 }
 
-/// The main window was to close, but it may not.
+/// The last window was to close, but it may not.
 static KEPT_OPEN: Notify = Notify::const_new();
 
-/// Whether the main window may close. That ends Podscope, and with it a change
-/// to a cluster that is not done yet, so the window says why if not.
+/// Whether a window may close. Podscope ends with the last one, and with it a
+/// change to a cluster that is not done yet, so that window says why if not.
 pub fn may_close() -> bool {
-    let is_running = is_running();
-    if is_running {
+    let cuts_off = windows() <= 1 && is_running();
+    if cuts_off {
         KEPT_OPEN.notify_one();
     }
-    !is_running
+    !cuts_off
 }
 
 /// Tells in this window why it did not close.

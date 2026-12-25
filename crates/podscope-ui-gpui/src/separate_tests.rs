@@ -3,10 +3,12 @@
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, App, AppContext, TestAppContext, VisualTestContext, Window};
 use podscope_core::main_window::WindowMessage as W;
+use podscope_core::notice::Running;
 use podscope_core::page::Page;
 use podscope_settings::Theme;
 
 use crate::chrome_tests::{keeps_press, Opened};
+use crate::frame::may_close;
 use crate::theme;
 
 /// The window that is not the main one.
@@ -127,5 +129,29 @@ fn a_split_goes_along(cx: &mut TestAppContext) {
     act(window, cx, |window, _| {
         assert!(window.try_find("split-divider").is_none());
         assert!(window.try_find("page-tab-Pods").is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn the_last_window_stays_during_a_change_to_a_cluster(cx: &mut TestAppContext) {
+    let (all, window) = take_out(cx);
+    let _running = Running::new();
+    // Podscope goes on in the other window.
+    assert!(all.act(cx, may_close));
+    assert!(act(window, cx, may_close));
+    let main_window = all.window;
+    drop(all);
+    cx.update_window(main_window.into(), |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert!(!act(window, cx, may_close));
+    // It also stays without its last tab.
+    for tab in ["page-tab-Pods", "page-tab-Secrets"] {
+        act(window, cx, |window, cx| {
+            window.within(tab).click("close", cx);
+        });
+    }
+    act(window, cx, |window, _| {
+        assert!(window.try_find("page-tab-Secrets").is_none());
     });
 }

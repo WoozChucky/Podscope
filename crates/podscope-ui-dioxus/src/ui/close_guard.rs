@@ -1,4 +1,4 @@
-//! Keeps the main window open while a cluster is being changed.
+//! Keeps the last window open while a cluster is being changed.
 //!
 //! Dioxus tells about a window that is to close, but it closes in any case. So
 //! the message from Windows is held back before Dioxus gets it.

@@ -124,6 +124,7 @@ pub fn run(start: Start) -> Result<(), String> {
         .detach();
     });
     rescue::closed();
+    notice::finish_changes();
     problem.take().map_or(Ok(()), Err)
 }
 

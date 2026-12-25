@@ -1,6 +1,7 @@
 //! Draws the main window and the windows with pages of their own.
 
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dioxus::prelude::*;
 use podscope_core::integration_table::Source;
@@ -422,6 +423,10 @@ fn DetachedViewPane(
     }
 }
 
+/// The main window can be closed before those with pages from it.
+static HAS_MAIN_WINDOW: AtomicBool = AtomicBool::new(false);
+const NO_MAIN_WINDOW: &str = "The main window is closed, so these tabs have nowhere to go back to.";
+
 /// A window for pages that were taken out of the main one.
 #[component]
 fn PageWindow(apart: SeparateWindow) -> Element {
@@ -443,14 +448,22 @@ fn PageWindow(apart: SeparateWindow) -> Element {
     let icon_style = pref.and_then(|pref| pref.color);
     let icon_style = icon_style.map_or(String::new(), |color| format!("color: {color};"));
 
+    use_hook(|| close_guard::guard_this_window(notice::may_close));
+    use_future(notice::tell_kept_open);
     let closing = desktop.clone();
     let close = use_callback(move |(right, page, action): (bool, Page, _)| {
-        if !views.write().close(right, &page, action) {
+        let mut rest = views.peek().clone();
+        if rest.close(right, &page, action) {
+            views.set(rest);
+        } else if notice::may_close() {
             closing.close();
         }
     });
     let source = apart.clone();
     let restore = move |_| {
+        if !HAS_MAIN_WINDOW.load(Ordering::Relaxed) {
+            return notice::problem(NO_MAIN_WINDOW.into());
+        }
         return_to_main_window(SeparateWindow {
             views: views(),
             ..source.clone()
@@ -486,7 +499,7 @@ fn PageWindow(apart: SeparateWindow) -> Element {
         div { class: "app-shell subwindow-shell", "data-theme": "{theme}",
             CaptionBar {
                 class: "subwindow-header",
-                may_close: |()| true,
+                may_close: |()| notice::may_close(),
                 span { class: "tab-icon", style: "{icon_style}", "⬢" }
                 span { class: "subwindow-title", title: "{context}", "{name}" }
                 CaptionSpace {}
@@ -845,6 +858,8 @@ pub fn App() -> Element {
     use_hook(|| main_window.set(Some(window)));
     use_hook(|| close_guard::guard_this_window(notice::may_close));
     use_future(notice::tell_kept_open);
+    use_hook(|| HAS_MAIN_WINDOW.store(true, Ordering::Relaxed));
+    use_drop(|| HAS_MAIN_WINDOW.store(false, Ordering::Relaxed));
     let rescued = start.rescued.clone();
     use_future(move || {
         let rescued = rescued.clone();

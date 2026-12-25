@@ -63,6 +63,7 @@ pub fn run(start: Start) {
         // The process ends right after this, without returning from here.
         if matches!(event, dioxus::desktop::tao::event::Event::LoopDestroyed) {
             rescue::closed();
+            podscope_core::notice::finish_changes();
         }
     });
     dioxus::LaunchBuilder::new()
