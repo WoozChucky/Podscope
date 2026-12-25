@@ -14,7 +14,7 @@ See what is wrong in a cluster, find out why, and fix it in the same window.
 
 [Download](#download) · [Features](#features) · [Ask AI](#ask-ai) · [Build it](#build-from-source) · [Contributing](CONTRIBUTING.md) · [Website](https://woozchucky.github.io/Podscope/)
 
-![A tour: from a warning on the Overview to the events, state and YAML of the pod, then the actions of a Deployment and the details of a Helm release](docs/images/tour.gif)
+![A tour: from a warning on the Overview to the events, state and YAML of the pod, then the review of a change to a Deployment, the logs of all its pods and the details of a Helm release](docs/images/tour.gif)
 
 </div>
 
@@ -46,6 +46,7 @@ has more, including how to turn off the update check and how to uninstall.
 |---|---|
 | ![Usage over time, and how much of the capacity is in use, requested and limited](docs/images/overview.png) **Overview** of a cluster | ![The details of a Deployment beside the list](docs/images/details.png) **Details** and actions of an object |
 | ![The details of a Helm release with its resources and their state](docs/images/helm.png) **Helm** releases and their resources | ![The context menu of a pod](docs/images/pod-menu.png) **What fits a pod**, in the light theme |
+| ![Old and new YAML of a Deployment side by side](docs/images/review.png) **Review** of a change before it is saved | ![The logs of all pods of a Deployment in one view](docs/images/logs.png) **Logs** of a whole Deployment |
 
 ## Features
 

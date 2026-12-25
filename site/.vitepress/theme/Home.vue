@@ -10,18 +10,18 @@ const steps = [
     image: 'step-events',
     title: 'What happened',
     text: 'The pod opens on its events, with the whole message and how often it came.',
-    alt: 'Events of the pod: Back-off restarting failed container, 147 times'
+    alt: 'Events of the pod: Back-off restarting failed container, and how often'
   },
   {
     image: 'step-summary',
     title: 'What state it is in',
-    text: 'Exit code 1, seven seconds ago, after 38 restarts. The state comes first, then the details.',
-    alt: 'Summary of the pod: Error, container worker, exit code 1, 7 seconds ago'
+    text: 'It ends with exit code 1, again and again. The state comes first, then the details.',
+    alt: 'Summary of the pod: Error, container worker, exit code 1'
   },
   {
     image: 'step-yaml',
     title: 'Why',
-    text: 'There it is: the command ends with exit 1. Change it in the Deployment and apply.',
+    text: 'There it is: the command ends with exit 1. Change it in the Deployment, and see old and new side by side before you save.',
     alt: 'YAML of the pod, with the command: echo starting; sleep 5; exit 1'
   }
 ]
@@ -29,7 +29,7 @@ const steps = [
 const more = [
   ['Helm', 'Releases with the health of everything they installed. Install, upgrade, roll back.'],
   ['Flux and External Secrets', 'Pages of their own when the cluster has them. Reconcile, suspend, resume, refresh.'],
-  ['Logs and terminal', 'Stream and search the logs of any container, or open a shell in it.'],
+  ['Logs, shells and files', 'The logs of all pods of a workload in one view. A shell for any container, also when its image has none. Files to and from it.'],
   ['Port forwards', 'Start one from a pod or a Service, open it in the browser, stop it from the status bar.'],
   ['Usage and cost', 'Charts from Prometheus or metrics-server. Costs from OpenCost, Kubecost or an estimate.'],
   ['Any resource', 'Live lists of built-in kinds and of every CRD, with YAML editing that rejects misspelt fields.']
@@ -59,8 +59,8 @@ const more = [
 
     <section class="trail">
       <h2>One click on the warning</h2>
-      <p class="lead">A container in <code>shop</code> keeps crashing. The Overview has it at the top of its warnings.</p>
-      <img class="frame" :src="img('step-warning')" width="1110" height="300" loading="lazy"
+      <p class="lead">A container in <code>shop</code> keeps crashing. The Overview has it among its warnings.</p>
+      <img class="frame" :src="img('step-warning')" width="1110" height="228" loading="lazy"
         alt="Warnings on the Overview: Back-off restarting failed container worker" />
       <ol class="steps">
         <li v-for="step in steps" :key="step.image">
@@ -82,9 +82,13 @@ const more = [
           Podscope says what else a deletion takes with it. If someone replaced the object while you were
           looking at it, it refuses to touch the new one.
         </p>
+        <p>
+          Lock a cluster, and Podscope changes nothing in it until you unlock it. What you are not allowed to do
+          is grey and says why.
+        </p>
       </div>
       <img class="frame" :src="img('menu')" width="800" height="640" loading="lazy"
-        alt="The context menu of a Deployment: logs, restart, scale, pause rollouts, roll back, show pods" />
+        alt="The context menu of a Deployment: logs of all pods, restart, scale, pause rollouts, roll back, show pods" />
     </section>
 
     <section class="more">
