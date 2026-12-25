@@ -148,8 +148,11 @@ impl Rows {
             let (menu, fill) = (menu.clone(), fill.clone());
             // A menu that was open sees the same click and closes first.
             window.defer(cx, move |window, cx| {
-                let filled =
-                    PopupMenu::build(window, cx, |menu, window, cx| fill(menu, window, cx));
+                // The kit lets a long menu scroll at half the height of the window.
+                let height = window.viewport_size().height - MENU_MARGIN * 2.0;
+                let filled = PopupMenu::build(window, cx, |menu, window, cx| {
+                    fill(menu.max_h(height), window, cx)
+                });
                 if !filled.read(cx).is_empty() {
                     menu.update(cx, |menu, cx| menu.open(filled, at, window, cx));
                 }
@@ -201,6 +204,9 @@ impl Rows {
         self.down.scroll_to_item(place, ScrollStrategy::Nearest);
     }
 }
+
+/// What stays free between a menu and the edge of the window.
+const MENU_MARGIN: Pixels = px(8.0);
 
 /// The open menu of a row. It belongs to the table, because the menu that GPUI
 /// gives an element is gone as soon as that moves, and rows do when others
@@ -259,7 +265,7 @@ impl Render for RowMenu {
         let menu = self.0.as_ref().map(|open| {
             let menu = anchored()
                 .position(open.at)
-                .snap_to_window_with_margin(px(8.0))
+                .snap_to_window_with_margin(MENU_MARGIN)
                 .child(open.menu.clone());
             deferred(
                 anchored()

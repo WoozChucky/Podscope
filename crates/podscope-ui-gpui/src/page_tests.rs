@@ -195,6 +195,26 @@ fn the_keys_walk_through_all_rows(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_long_menu_of_a_pod_shows_its_last_command(cx: &mut TestAppContext) {
+    let mut pod = row("shop", "web-000");
+    pod.object["metadata"]["ownerReferences"] = json!([
+        { "apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web", "uid": "1", "controller": true }
+    ]);
+    pod.object["spec"] = json!({
+        "nodeName": "node-1",
+        "containers": [{ "name": "web", "image": "web" }],
+    });
+    let (window, ..) = table(cx, Page::Pods, vec![pod]);
+    tab_to_rows(window, cx, "check-all");
+    act(window, cx, |window, cx| window.press("shift-f10", cx));
+    act(window, cx, |window, _| {
+        let menu = window.find("popup-menu").bounds();
+        let last = window.within("popup-menu").find_by_label("Ask AI").bounds();
+        assert!(last.bottom() <= menu.bottom(), "{last:?} in {menu:?}");
+    });
+}
+
+#[gpui_kit::test]
 fn a_menu_stays_open_when_its_row_moves(cx: &mut TestAppContext) {
     let (window, table, _) = table(cx, Page::Pods, many(5));
     tab_to_rows(window, cx, "check-all");
