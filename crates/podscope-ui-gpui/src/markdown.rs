@@ -1,5 +1,5 @@
 //! Draws Markdown such as the replies of the AI, as the core reads it. Nothing
-//! in it is fetched, and a link opens only with a click: what an AI writes is
+//! in it is fetched, and a link opens only when the user opens it: what an AI writes is
 //! not to be trusted.
 
 use std::ops::Range;
@@ -53,26 +53,26 @@ fn draw_block(id: ElementId, block: Block, window: &mut Window, cx: &mut App) ->
                 .line_height(relative(1.3))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgba(p.text_accent))
-                .child(spans(id, &text, p))
+                .child(spans(id, &text, window, cx))
                 .into_any_element()
         }
         Block::Code { lang, body } => code(id, lang, body, window, cx),
-        Block::List { ordered, items } => list(id, ordered, items, p).into_any_element(),
-        Block::Table { header, rows } => table(id, header, rows, p).into_any_element(),
+        Block::List { ordered, items } => list(id, ordered, items, window, cx).into_any_element(),
+        Block::Table { header, rows } => table(id, header, rows, window, cx).into_any_element(),
         Block::Quote(lines) => div()
             .px(px(10.0))
             .py(px(4.0))
             .border_l_3()
             .border_color(rgba(p.border_faint))
             .text_color(rgba(p.text_secondary))
-            .child(spans(id, &lines.join("\n"), p))
+            .child(spans(id, &lines.join("\n"), window, cx))
             .into_any_element(),
         Block::Rule => div()
             .my(px(4.0))
             .h(px(1.0))
             .bg(rgba(p.border))
             .into_any_element(),
-        Block::Para(text) => div().child(spans(id, &text, p)).into_any_element(),
+        Block::Para(text) => div().child(spans(id, &text, window, cx)).into_any_element(),
     }
 }
 
@@ -124,12 +124,32 @@ fn styled(text: &str, p: &Palette) -> Line {
     all
 }
 
-fn spans(id: ElementId, text: &str, p: &Palette) -> AnyElement {
+fn spans(id: ElementId, text: &str, window: &mut Window, cx: &mut App) -> AnyElement {
+    let p = colors(cx);
     let Line { text, looks, links } = styled(text, p);
-    let shown = selectable(id.clone(), text.clone()).highlights(looks.clone());
     if links.is_empty() {
-        return shown.into_any_element();
+        return selectable(id, text).highlights(looks).into_any_element();
     }
+    let mut lit = looks.clone();
+    let stops = links.iter().enumerate().map(|(place, (range, url))| {
+        let id = ElementId::from((id.clone(), format!("link-{place}")));
+        let focus = window.use_keyed_state((id.clone(), "focus"), cx, |_, cx| {
+            cx.focus_handle().tab_index(0).tab_stop(true)
+        });
+        let focus = focus.read(cx).clone();
+        if focus.is_focused(window) && window.last_input_was_keyboard() {
+            for (_, look) in lit
+                .iter_mut()
+                .filter(|(part, _)| part.start >= range.start && part.end <= range.end)
+            {
+                look.background_color = Some(rgba(p.accent).into());
+                look.color = Some(rgba(p.on_accent).into());
+            }
+        }
+        link_stop(id, &focus, &text[range.clone()], url)
+    });
+    let stops: Vec<_> = stops.collect();
+    let shown = selectable(id.clone(), text.clone()).highlights(lit);
     // Text that can be marked takes no clicks. The same text lies above it, not
     // to be seen, and takes those on the links.
     let shapes = looks.into_iter().map(|(range, look)| {
@@ -162,7 +182,25 @@ fn spans(id: ElementId, text: &str, p: &Palette) -> AnyElement {
                 .text_color(transparent_black())
                 .child(clicks),
         )
+        .children(stops)
         .into_any_element()
+}
+
+/// Where the Tab key stops for a link, which has no element of its own in the
+/// text. The text shows that it is there.
+fn link_stop(id: ElementId, focus: &FocusHandle, text: &str, url: &str) -> impl IntoElement {
+    let url = url.to_string();
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Link)
+        .aria_label(format!("{text}, {url}"))
+        .track_focus(focus)
+        .absolute()
+        .top_0()
+        .left_0()
+        .size(px(1.0))
+        .on_click(move |_, _, cx| cx.open_url(&url))
 }
 
 /// Lines that are too long scroll, so that they can be copied as they are.
@@ -207,7 +245,14 @@ fn code(
         .into_any_element()
 }
 
-fn list(id: ElementId, ordered: bool, items: Vec<ListItem>, p: &Palette) -> impl IntoElement {
+fn list(
+    id: ElementId,
+    ordered: bool,
+    items: Vec<ListItem>,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    let p = colors(cx);
     let items = items.into_iter().enumerate().map(|(place, item)| {
         let mark = match ordered {
             true => format!("{}.", place + 1),
@@ -218,7 +263,12 @@ fn list(id: ElementId, ordered: bool, items: Vec<ListItem>, p: &Palette) -> impl
             let mark = div().flex_none().child(todo_mark(checked));
             mark.text_color(rgba(color))
         });
-        let text = spans((id.clone(), place.to_string()).into(), &item.text, p);
+        let text = spans(
+            (id.clone(), place.to_string()).into(),
+            &item.text,
+            window,
+            cx,
+        );
         div()
             .flex()
             .gap(px(6.0))
@@ -226,6 +276,7 @@ fn list(id: ElementId, ordered: bool, items: Vec<ListItem>, p: &Palette) -> impl
             .children(todo)
             .child(div().flex_1().min_w_0().child(text))
     });
+    let items: Vec<_> = items.collect();
     column().pl(px(6.0)).gap(px(2.0)).children(items)
 }
 
@@ -250,10 +301,12 @@ fn table(
     id: ElementId,
     header: Vec<String>,
     rows: Vec<Vec<String>>,
-    p: &Palette,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement {
+    let p = colors(cx);
     let widths = widths(&header, &rows);
-    let line = |place: usize, cells: Vec<String>| {
+    let mut line = |place: usize, cells: Vec<String>| {
         let is_header = place == 0;
         let cells = widths.iter().enumerate().map(|(column, width)| {
             let text = cells.get(column).map(String::as_str).unwrap_or_default();
@@ -265,8 +318,9 @@ fn table(
                 .py(px(4.0))
                 .border_r_1()
                 .border_color(rgba(p.border))
-                .child(spans(id, text, p))
+                .child(spans(id, text, window, cx))
         });
+        let cells: Vec<_> = cells.collect();
         div()
             .flex()
             .border_b_1()
@@ -406,7 +460,28 @@ mod tests {
             cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
         };
         click(400.0);
+        assert_eq!(cx.opened_url(), None);
         click(10.0);
+        assert_eq!(cx.opened_url().as_deref(), Some("https://c.example/x"));
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_reaches_a_link(cx: &mut TestAppContext) {
+        crate::tests::init(cx);
+        let window = crate::tests::open_window(cx, size(px(600.0), px(200.0)), |window, cx| {
+            let reply = cx.new(|_| Reply);
+            Root::new(reply, window, cx)
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+        });
+        for key in ["tab", "enter"] {
+            cx.update(|window, cx| {
+                window.press(key, cx);
+                window.render_frame(cx);
+            });
+        }
         assert_eq!(cx.opened_url().as_deref(), Some("https://c.example/x"));
     }
 }
