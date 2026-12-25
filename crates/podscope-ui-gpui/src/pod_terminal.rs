@@ -61,13 +61,7 @@ impl PodTerminal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let model = TerminalView::new(
-            conn.client,
-            &tab.namespace,
-            &tab.target,
-            tab.container,
-            PAUSE,
-        );
+        let model = TerminalView::new(conn, &tab.namespace, &tab.target, tab.container, PAUSE);
         let terminal = cx.new(|cx| Part::new(model, |_, (), _| {}, cx));
         Self {
             _terminal: cx.observe_in(&terminal, window, |this, _, window, cx| {

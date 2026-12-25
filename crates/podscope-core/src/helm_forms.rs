@@ -8,6 +8,7 @@ use anyhow::Result;
 use podscope_integrations::helm::Release;
 use podscope_integrations::helm_cli::{self, ChartVersion, HistoryEntry, Repo};
 
+use crate::blocked;
 use crate::helm_view::{self, chart_defaults, user_values, ChartRequest};
 use crate::k8s::ClusterConn;
 use crate::model::{Context, Model};
@@ -185,6 +186,11 @@ pub enum ChartMessage {
 }
 
 impl ChartForm {
+    /// Why the change itself cannot be made, if so. A preview still works.
+    pub fn blocked(&self) -> Option<String> {
+        blocked::change(&self.conn).map(|blocked| blocked.reason())
+    }
+
     pub fn install(conn: ClusterConn, namespace: String) -> Self {
         Self::new(conn, None, String::new(), namespace)
     }
@@ -572,6 +578,11 @@ pub enum RollbackMessage {
 }
 
 impl RollbackForm {
+    /// Why the change itself cannot be made, if so. A preview still works.
+    pub fn blocked(&self) -> Option<String> {
+        blocked::change(&self.conn).map(|blocked| blocked.reason())
+    }
+
     pub fn new(conn: ClusterConn, release: Release) -> Self {
         Self {
             conn,
@@ -711,6 +722,11 @@ pub enum UninstallMessage {
 }
 
 impl UninstallForm {
+    /// Why the change itself cannot be made, if so. A preview still works.
+    pub fn blocked(&self) -> Option<String> {
+        blocked::change(&self.conn).map(|blocked| blocked.reason())
+    }
+
     pub fn new(conn: ClusterConn, release: Release) -> Self {
         Self {
             conn,

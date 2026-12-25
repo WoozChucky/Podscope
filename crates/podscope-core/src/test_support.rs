@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use futures::future::BoxFuture;
-use kube::{Client, Config};
+use kube::Config;
 use podscope_ai::{AiEvent, WireMessage};
 use podscope_integrations::helm::Release;
 use podscope_observability::cost::{Allocation, NamespaceCost, Trend, TrendBucket, IDLE};
@@ -45,7 +45,7 @@ pub fn conn_to(server: &str) -> ClusterConn {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let _runtime = crate::model::handle().enter();
     ClusterConn {
-        client: Client::try_from(Config::new(server.parse().unwrap())).unwrap(),
+        client: podscope_kube::client_for(Config::new(server.parse().unwrap())).unwrap(),
         context: Arc::new(ContextInfo {
             name: "dev".into(),
             namespace: None,
@@ -58,6 +58,7 @@ pub fn conn_to(server: &str) -> ClusterConn {
         cache: Default::default(),
         discovery: Default::default(),
         integration_versions: Default::default(),
+        access: Default::default(),
     }
 }
 

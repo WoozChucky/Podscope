@@ -11,7 +11,7 @@ use podscope_core::workspace::{window_problem, SeparateWindow, Tab, RESTORE, RES
 use crate::frame::{Frame, Main};
 use crate::part::Part;
 use crate::theme::colors;
-use crate::widgets::{button, hint, keep_press, row, Secondary};
+use crate::widgets::{button, hint, keep_press, lock_sign, row, Secondary};
 
 /// What the main window shows. It goes away when that is closed.
 pub type Owner = WeakEntity<Part<MainWindow>>;
@@ -50,6 +50,7 @@ pub fn header(main: &Main, owner: &Owner, cx: &App) -> impl IntoElement {
     let cluster = main.read(cx).model().tab_views().into_iter().next();
     let cluster = cluster.map(|tab| {
         let color = tab.color.and_then(|c| Rgba::try_from(c.as_str()).ok());
+        let is_read_only = main.read(cx).model().is_read_only(&tab.context);
         row()
             .id("cluster")
             .test_support()
@@ -65,6 +66,7 @@ pub fn header(main: &Main, owner: &Owner, cx: &App) -> impl IntoElement {
                     .when_some(color, |this, color| this.text_color(color)),
             )
             .child(div().truncate().child(tab.display))
+            .children(is_read_only.then(|| lock_sign(cx)))
     });
     let (main, owner) = (main.clone(), owner.clone());
     let restore = button("restore", RESTORE)

@@ -41,7 +41,8 @@ pub fn fill(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let entries = cluster_menu(tab).into_iter();
+    let lock = main.read(cx).model().lock(context);
+    let entries = cluster_menu(tab, lock).into_iter();
     entries.fold(menu.min_w(px(200.0)), |menu, entry| match entry {
         ClusterEntry::Item(label, what) => command(menu, main, context, (label, what)),
         ClusterEntry::Separator => menu.separator(),

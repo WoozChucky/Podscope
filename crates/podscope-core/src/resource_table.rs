@@ -18,6 +18,7 @@ use podscope_observability::metrics::{self, Usage};
 use serde_json::Value;
 
 use crate::actions::{self, Action};
+use crate::blocked::{self, Blocked};
 use crate::cluster_issues;
 use crate::discovery::DiscoveryCache;
 use crate::grid::{self, count_text, Column, Grid, GridMessage};
@@ -29,6 +30,9 @@ use crate::page::Page;
 use crate::rows::{self, CellView, KindSpec, RowView};
 use crate::settings;
 use crate::watch::{self, RowDelta};
+
+/// With more ticked rows than this, it is not asked whether each may be deleted.
+const MOST_ASKED: usize = 50;
 
 /// Namespace and name of a row.
 pub type Key = (String, String);
@@ -682,6 +686,47 @@ impl ResourceTable {
         );
     }
 
+    /// Why the ticked rows cannot be deleted, if that is known.
+    pub fn delete_blocked(&self) -> Option<String> {
+        if let Some(blocked) = blocked::change(&self.conn) {
+            return Some(blocked.reason());
+        }
+        let need = blocked::delete_need(&self.conn, &self.group, &self.kind);
+        let rows = self.checked_rows();
+        let refused = |row: &&&RowView| self.conn.access.refuses(&need, &row.namespace, &row.name);
+        let row = rows.iter().find(refused)?;
+        let reason = Blocked::NotAllowed(need.clone()).reason();
+        Some(match row.namespace.as_str() {
+            "" => format!("{reason}: {}", row.name),
+            namespace => format!("{reason}: {namespace}/{}", row.name),
+        })
+    }
+
+    /// Why nothing can be created, if so.
+    pub fn create_blocked(&self) -> Option<String> {
+        blocked::change(&self.conn).map(|blocked| blocked.reason())
+    }
+
+    /// Finds out what the user may do with the ticked rows. With many of them,
+    /// the cluster tells when they are deleted.
+    fn ask_about_checked(&self, cx: &mut Context<Self>) {
+        let objects: Vec<(String, String)> = self.checked_rows().into_iter().map(key_of).collect();
+        if !(1..=MOST_ASKED).contains(&objects.len()) {
+            return;
+        }
+        let need = blocked::delete_need(&self.conn, &self.group, &self.kind);
+        let conn = self.conn.clone();
+        cx.start("access of ticked rows", move |out| async move {
+            for (namespace, name) in objects {
+                let needs = std::slice::from_ref(&need);
+                conn.access
+                    .ask(&conn.client, needs, &namespace, &name)
+                    .await;
+            }
+            out.send(TableMessage::Panel(PanelMessage::AccessKnown));
+        });
+    }
+
     /// A manifest to start a new object of this page from.
     pub fn example(&self) -> Option<String> {
         let kind = crate::actions::gvk_for(&self.page)?;
@@ -779,6 +824,16 @@ impl Model for ResourceTable {
 
     fn start(&mut self, cx: &mut Context<Self>) {
         self.follow_rows(cx);
+        let (group, kind) = (&self.group, &self.kind);
+        cx.part(
+            TableMessage::Panel,
+            |request| request,
+            // For all objects of the page at once.
+            |inner| {
+                self.panel
+                    .ask_access(group, kind, vec![Key::default()], inner)
+            },
+        );
         let client = self.conn.client.clone();
         // The watch of the Deployments does not cover their events.
         if self.page == Page::Deployments {
@@ -828,6 +883,7 @@ impl Model for ResourceTable {
             M::Check(..) | M::CheckAll(_) | M::ClearChecked if self.deleting => {}
             M::Check(key, true) => {
                 self.checked.insert(key);
+                self.ask_about_checked(cx);
             }
             M::Check(key, false) => {
                 self.checked.remove(&key);
@@ -836,6 +892,7 @@ impl Model for ResourceTable {
                 let keys: Vec<Key> = self.shown_rows().map(key_of).collect();
                 if on {
                     self.checked.extend(keys);
+                    self.ask_about_checked(cx);
                 } else {
                     self.checked.retain(|key| !keys.contains(key));
                 }
@@ -845,6 +902,9 @@ impl Model for ResourceTable {
             M::CancelDelete => self.asking_to_delete = false,
             M::DeleteChecked => self.delete_checked(cx),
             M::Deleted(keys, result) => {
+                if result.as_ref().map_or(true, |failed| !failed.is_empty()) {
+                    self.conn.access.forget();
+                }
                 let status = describe_deletion(&self.kind, keys.len(), &result);
                 self.panel.status = Some(status);
                 let failed = result.unwrap_or_default();
@@ -1304,9 +1364,9 @@ mod tests {
             table(page).start(&mut cx);
             cx.started()
         };
-        assert_eq!(started(Page::Pods), ["rows", "metrics"]);
-        assert_eq!(started(Page::Deployments), ["rows", "warnings"]);
-        assert_eq!(started(Page::ConfigMaps), ["rows"]);
+        assert_eq!(started(Page::Pods), ["rows", "access", "metrics"]);
+        assert_eq!(started(Page::Deployments), ["rows", "access", "warnings"]);
+        assert_eq!(started(Page::ConfigMaps), ["rows", "access"]);
     }
 
     #[test]

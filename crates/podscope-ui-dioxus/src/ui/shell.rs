@@ -49,7 +49,7 @@ fn cluster_menu_items(
             MenuItem::submenu(label, items.collect())
         }
     };
-    cluster_menu(tab).into_iter().map(entry).collect()
+    cluster_menu(tab, None).into_iter().map(entry).collect()
 }
 
 /// Top bar: hotbar, cluster tab strip and window controls. The cluster and the

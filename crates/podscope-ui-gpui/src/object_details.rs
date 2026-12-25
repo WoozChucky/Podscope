@@ -38,6 +38,8 @@ pub struct ObjectDetails {
     node_pods: Option<Entity<Part<NodePods>>>,
     show_annotations: bool,
     side: Entity<SidePanel>,
+    /// The object that it is known of what the user may do with it.
+    asked: Option<(String, String)>,
     _owner: Subscription,
     _ages: Task<()>,
 }
@@ -70,6 +72,7 @@ impl ObjectDetails {
             node_pods: None,
             show_annotations: false,
             side: SidePanel::new(cx),
+            asked: None,
             _owner,
             // Ages go on while nothing else changes.
             _ages: cx.spawn(async move |this, cx| loop {
@@ -677,6 +680,12 @@ impl Render for ObjectDetails {
                 .child(selectable("details-status", text))
         });
         let target = Target::new(&self.owner, row.clone(), cx);
+        let shown = Some((row.namespace.clone(), row.name.clone()));
+        if self.asked != shown {
+            self.asked = shown;
+            let target = target.clone();
+            cx.defer(move |cx| target.ask_access(cx));
+        }
         // What a tab reads is read again when it is opened again.
         if tab != DetailTab::Events {
             self.events = None;

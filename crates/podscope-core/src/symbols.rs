@@ -5,6 +5,10 @@
 const CIRCLE: &str = "M12 3.5a8.5 8.5 0 1 0 0 17 8.5 8.5 0 0 0 0-17z";
 const CUBE: &str = "M12 3l8 4.5v9L12 21l-8-4.5v-9z";
 
+/// A lock, for clusters that are read-only.
+pub const LOCK: &[&str] = &["M6 11h12v9H6z", "M8.5 11V8a3.5 3.5 0 0 1 7 0v3"];
+pub const OPEN_LOCK: &[&str] = &["M6 11h12v9H6z", "M8.5 11V7a3.5 3.5 0 0 1 6.9-.8"];
+
 /// Strokes on a 24 by 24 grid. A plugin can have a symbol that is not known
 /// here, which is then shown as the text that it is.
 pub fn strokes(symbol: &str) -> Option<&'static [&'static str]> {

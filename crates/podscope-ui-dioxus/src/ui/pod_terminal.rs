@@ -28,10 +28,7 @@ pub fn TerminalPane(
     shown: bool,
 ) -> Element {
     let terminal = use_part(
-        || {
-            let client = conn.client.clone();
-            TerminalView::new(client, &namespace, &pod, initial_container, RENDER_INTERVAL)
-        },
+        || TerminalView::new(conn, &namespace, &pod, initial_container, RENDER_INTERVAL),
         |_, ()| {},
     );
     let model = terminal.read();

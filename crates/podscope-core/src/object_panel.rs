@@ -6,6 +6,7 @@ use podscope_kube::portforward::ForwardRequest;
 use podscope_kube::{manifest, related};
 
 use crate::actions::Action;
+use crate::blocked::{self, Blocked};
 use crate::dock::DockRequest;
 use crate::k8s::ClusterConn;
 use crate::model::{Context, Model};
@@ -107,6 +108,14 @@ pub enum PanelMessage {
     CancelForward,
     ValuesLoaded(u32, Result<Vec<ValueEntry>, String>),
     CloseValues,
+    /// The menu or the details of an object opened. Finds out what the user may do with it.
+    MenuOpened {
+        group: String,
+        kind: String,
+        row: RowView,
+    },
+    /// Something is known now about what the user may do.
+    AccessKnown,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +167,46 @@ impl ObjectPanel {
             row,
             self.place,
         )
+    }
+
+    /// Why a command of the menu cannot be used now, if so.
+    pub fn blocked(
+        &self,
+        group: &str,
+        kind: &str,
+        row: &RowView,
+        command: &Command,
+    ) -> Option<Blocked> {
+        blocked::command(&self.conn, group, kind, row, command)
+    }
+
+    /// Asks the cluster what the user may do with these objects.
+    pub(crate) fn ask_access(
+        &self,
+        group: &str,
+        kind: &str,
+        objects: Vec<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.place.native {
+            return;
+        }
+        let conn = self.conn.clone();
+        let needs = blocked::all_needs(&conn, group, kind);
+        cx.start("access", move |out| async move {
+            for (namespace, name) in objects {
+                let asked = conn.access.ask(&conn.client, &needs, &namespace, &name);
+                asked.await;
+                out.send(PanelMessage::AccessKnown);
+            }
+        });
+    }
+
+    /// The cluster may have refused a change because permissions are others now.
+    fn note_failure<T>(&self, result: &Result<T>) {
+        if result.is_err() {
+            self.conn.access.forget();
+        }
     }
 
     /// Keeps in mind which object the user came for.
@@ -413,6 +462,7 @@ impl Model for ObjectPanel {
             PanelMessage::Confirm(action) => self.confirm(action, cx),
             PanelMessage::CancelConfirm => self.confirming = None,
             PanelMessage::Changed(result) => {
+                self.note_failure(&result);
                 self.status = Some(describe(&result));
                 cx.request(PanelRequest::Refresh);
             }
@@ -444,7 +494,10 @@ impl Model for ObjectPanel {
                     move |result| PanelMessage::Edited(session, result),
                 );
             }
-            PanelMessage::Edited(session, result) => self.edited(session, result, cx),
+            PanelMessage::Edited(session, result) => {
+                self.note_failure(&result);
+                self.edited(session, result, cx);
+            }
             PanelMessage::CancelEdit => {
                 self.edit_session += 1;
                 self.editing = None;
@@ -459,6 +512,11 @@ impl Model for ObjectPanel {
                     values.entries = Some(entries);
                 }
             }
+            PanelMessage::MenuOpened { group, kind, row } => {
+                self.ask_access(&group, &kind, vec![(row.namespace, row.name)], cx);
+            }
+            // It is read when the menu or the buttons are drawn.
+            PanelMessage::AccessKnown => {}
             PanelMessage::CloseValues => {
                 self.values = None;
                 cx.stop("values");

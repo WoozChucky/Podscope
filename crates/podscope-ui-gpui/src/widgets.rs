@@ -10,6 +10,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable};
 use gpui_kit::*;
 use podscope_core::main_window::WindowMessage;
+use podscope_core::read_only;
+use podscope_core::symbols::LOCK;
 use podscope_core::theme::Palette;
 
 use crate::frame::Main;
@@ -40,6 +42,14 @@ impl Secondary for Button {
             true => self.secondary(),
             false => self.disabled(true),
         }
+    }
+}
+
+/// A button that is off if there is a reason for it, and then says that.
+pub fn unless(button: Button, blocked: Option<String>) -> Button {
+    match blocked {
+        Some(reason) => button.disabled(true).tooltip(reason),
+        None => button,
     }
 }
 
@@ -87,6 +97,19 @@ pub fn symbol(symbol: &str, size: f32) -> Div {
             .text_size(px(size - 2.0))
             .child(SharedString::from(symbol.to_string())),
     }
+}
+
+/// Says that a cluster is read-only, beside its name.
+pub fn lock_sign(cx: &App) -> impl IntoElement {
+    div()
+        .id("lock-sign")
+        .test_support()
+        .role(Role::Image)
+        .aria_label(read_only::SIGN_TIP)
+        .flex_none()
+        .text_color(rgba(colors(cx).warning))
+        .tooltip(hint(read_only::SIGN_TIP))
+        .child(icon(LOCK).size(px(13.0)))
 }
 
 /// The line around what has the focus. Unlike a border it moves nothing.

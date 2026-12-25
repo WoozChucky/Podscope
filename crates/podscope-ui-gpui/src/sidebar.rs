@@ -19,7 +19,7 @@ use podscope_settings::{load_panel_width, save_panel_width, PanelKind};
 
 use crate::frame::Main;
 use crate::theme::colors;
-use crate::widgets::{button, column, dot, focus_line, hint, row, sends, symbol};
+use crate::widgets::{button, column, dot, focus_line, hint, lock_sign, row, sends, symbol};
 use crate::{cluster_menu, hotbar};
 
 /// The title of the first part.
@@ -138,6 +138,7 @@ impl Sidebar {
         let id = format!("cluster-{}", cluster.context);
         let context = cluster.context;
         let (main, menu_context) = (self.main.clone(), context.clone());
+        let is_read_only = main.read(cx).model().is_read_only(&context);
         self.entry(id, &cluster.name, cluster.is_active, cx)
             .test_support()
             .when(!cluster.server.is_empty(), |this| {
@@ -151,6 +152,7 @@ impl Sidebar {
                     .when_some(color, |this, color| this.text_color(color)),
             )
             .child(div().flex_1().truncate().child(cluster.name))
+            .children(is_read_only.then(|| lock_sign(cx)))
             .context_menu(move |menu, window, cx| {
                 cluster_menu::fill(&main, &menu_context, None, menu, window, cx)
             })

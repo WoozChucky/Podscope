@@ -99,6 +99,14 @@ impl DiscoveryCache {
             .collect()
     }
 
+    /// The entry of a kind, without copying all of them.
+    pub fn find(&self, group: &str, kind: &str) -> Option<NavEntry> {
+        let all = self.0.read().expect("discovery cache poisoned");
+        let mut all = all.values();
+        all.find(|entry| entry.group == group && entry.kind == kind)
+            .cloned()
+    }
+
     pub fn api_resource_for_id(&self, id: &str) -> Option<ApiResource> {
         self.entry_for_id(id).map(|entry| entry.api_resource())
     }

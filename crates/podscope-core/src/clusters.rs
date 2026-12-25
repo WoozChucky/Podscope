@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::k8s::{self, ContextInfo};
+use crate::read_only;
+use crate::settings::locks::Lock;
 use crate::settings::{self, ClusterPref};
 use crate::workspace::ViewCloseAction;
 
@@ -182,6 +184,8 @@ pub const FORGET_FILE_TIP: &str = "Stop using this kubeconfig file. It stays on 
 pub enum ClusterCommand {
     /// Its name and color.
     Settings,
+    /// Make it read-only, or allow changes again.
+    Lock,
     Remove,
     PickColor,
     ResetColor,
@@ -198,8 +202,8 @@ pub enum ClusterEntry {
 }
 
 /// The menu of a cluster. With `tab`, the id of its tab, it is the menu of that
-/// tab and can close it.
-pub fn cluster_menu(tab: Option<u64>) -> Vec<ClusterEntry> {
+/// tab and can close it. Without a `lock`, that cannot be changed.
+pub fn cluster_menu(tab: Option<u64>, lock: Option<Lock>) -> Vec<ClusterEntry> {
     use ClusterCommand::*;
     use ClusterEntry::*;
     let mut menu = vec![
@@ -214,6 +218,13 @@ pub fn cluster_menu(tab: Option<u64>) -> Vec<ClusterEntry> {
             ],
         ),
     ];
+    if let Some(lock) = lock {
+        let label = match lock.is_read_only() {
+            true => read_only::ALLOW_LABEL,
+            false => read_only::LOCK_LABEL,
+        };
+        menu.insert(1, Item(label, ClusterCommand::Lock));
+    }
     if let Some(id) = tab {
         menu.extend([
             Separator,
@@ -339,7 +350,8 @@ mod tests {
         };
         let count =
             |menu: Vec<ClusterEntry>| (menu.len(), menu.iter().filter(|e| closes(e)).count());
-        assert_eq!(count(cluster_menu(None)), (4, 0));
-        assert_eq!(count(cluster_menu(Some(7))), (10, 5));
+        assert_eq!(count(cluster_menu(None, None)), (4, 0));
+        assert_eq!(count(cluster_menu(Some(7), None)), (10, 5));
+        assert_eq!(count(cluster_menu(None, Some(Lock::Open))), (5, 0));
     }
 }

@@ -5,7 +5,9 @@ use std::rc::Rc;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::ActiveTheme;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use podscope_core::blocked::Blocked;
 use podscope_core::integration_table::{IntegrationMessage, IntegrationTable};
 use podscope_core::object_menu::{tool_buttons, Command, Entry, ToolAction, ToolButton, ToolIcon};
 use podscope_core::object_panel::{ObjectPanel, PanelMessage};
@@ -14,7 +16,7 @@ use podscope_core::rows::RowView;
 
 use crate::part::Part;
 use crate::theme::colors;
-use crate::widgets::{icon, row};
+use crate::widgets::{icon, row, unless};
 
 pub type Table = Entity<Part<ResourceTable>>;
 
@@ -122,7 +124,27 @@ impl Target {
         }
     }
 
+    fn blocked(&self, command: &Command, cx: &App) -> Option<Blocked> {
+        let panel = self.owner.panel(cx);
+        panel.blocked(&self.group, &self.kind, &self.row, command)
+    }
+
+    /// Finds out what the user may do with the object, for the menu or the
+    /// buttons.
+    pub fn ask_access(&self, cx: &mut App) {
+        let message = PanelMessage::MenuOpened {
+            group: self.group.clone(),
+            kind: self.kind.clone(),
+            row: (*self.row).clone(),
+        };
+        self.owner.send(message, cx);
+    }
+
     fn run(&self, command: Command, cx: &mut App) {
+        if let Some(blocked) = self.blocked(&command, cx) {
+            let status = PanelMessage::Status(Some((false, blocked.reason())));
+            return self.owner.send(status, cx);
+        }
         let message = PanelMessage::Run {
             group: self.group.clone(),
             kind: self.kind.clone(),
@@ -132,10 +154,35 @@ impl Target {
         self.owner.send(message, cx);
     }
 
-    fn items(&self, menu: PopupMenu, items: &[(String, Command)]) -> PopupMenu {
+    /// An entry of the menu. It turns grey while the menu is open if the answer
+    /// of the cluster arrives by then, and says why when it is chosen.
+    fn item(&self, label: &str, command: &Command, cx: &App) -> PopupMenuItem {
+        let name = match self.blocked(command, cx) {
+            Some(blocked) => format!("{label}, {}", blocked.label()),
+            None => label.to_string(),
+        };
+        let (target, command) = (self.clone(), command.clone());
+        let label = SharedString::from(label.to_string());
+        let draw = move |_: &mut Window, cx: &mut App| {
+            let blocked = target.blocked(&command, cx);
+            let dimmed = rgba(colors(cx).text_dimmed);
+            row()
+                .flex_1()
+                .justify_between()
+                .gap(px(16.0))
+                .child(div().child(label.clone()))
+                .when_some(blocked, |this, blocked| {
+                    let why = div().flex_none().text_size(px(11.0));
+                    this.text_color(dimmed).child(why.child(blocked.label()))
+                })
+        };
+        PopupMenuItem::element(draw).accessibility_label(name)
+    }
+
+    fn items(&self, menu: PopupMenu, items: &[(String, Command)], cx: &App) -> PopupMenu {
         let add = |menu: PopupMenu, (label, command): &(String, Command)| {
             let (target, command) = (self.clone(), command.clone());
-            let item = PopupMenuItem::new(label.clone());
+            let item = self.item(label, &command, cx);
             menu.item(item.on_click(move |_, _, cx| target.run(command.clone(), cx)))
         };
         items.iter().fold(menu, add)
@@ -149,14 +196,17 @@ impl Target {
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
         let menu = menu.min_w(px(200.0)).max_w(px(320.0));
+        let target = self.clone();
+        // The table is being read right now.
+        cx.defer(move |cx| target.ask_access(cx));
         let entries = self.entries(cx).into_iter();
         entries.fold(menu, |menu, entry| match entry {
-            Entry::Item(label, command) => self.items(menu, &[(label, command)]),
+            Entry::Item(label, command) => self.items(menu, &[(label, command)], cx),
             Entry::Separator => menu.separator(),
             Entry::Submenu(label, items) => {
                 let target = self.clone();
-                menu.submenu(label, window, cx, move |menu, _, _| {
-                    target.items(menu, &items)
+                menu.submenu(label, window, cx, move |menu, _, cx| {
+                    target.items(menu, &items, cx)
                 })
             }
         })
@@ -172,12 +222,15 @@ impl Target {
         let button = tool_button(tool.icon, tool.label, tool.tip, tool.danger, cx);
         let target = self.clone();
         match tool.action {
-            ToolAction::Run(command) => button
-                .on_click(move |_, _, cx| target.run(command.clone(), cx))
-                .into_any_element(),
+            ToolAction::Run(command) => {
+                let blocked = self.blocked(&command, cx).map(|blocked| blocked.reason());
+                unless(button, blocked)
+                    .on_click(move |_, _, cx| target.run(command.clone(), cx))
+                    .into_any_element()
+            }
             ToolAction::Choose(items) => button
                 .child(more_mark(cx))
-                .dropdown_menu(move |menu, _, _| target.items(menu, &items))
+                .dropdown_menu(move |menu, _, cx| target.items(menu, &items, cx))
                 .into_any_element(),
         }
     }

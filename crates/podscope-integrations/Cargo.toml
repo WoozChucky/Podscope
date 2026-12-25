@@ -8,10 +8,11 @@ publish = false
 
 [features]
 # Lets tests go without the helm CLI, see `helm_cli::pretend`.
-test-support = []
+test-support = ["podscope-settings/test-support"]
 
 [dependencies]
 podscope-kube = { path = "../podscope-kube" }
+podscope-settings = { path = "../podscope-settings" }
 anyhow = "1"
 base64 = "0.23"
 flate2 = "1"
@@ -24,6 +25,7 @@ serde_yaml_ng = "0.10"
 tokio = { version = "1", features = ["process"] }
 
 [dev-dependencies]
+podscope-settings = { path = "../podscope-settings", features = ["test-support"] }
 http = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tower = { version = "0.5", features = ["util"] }

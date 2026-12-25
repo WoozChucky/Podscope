@@ -21,7 +21,7 @@ use crate::object_details::ObjectDetails;
 use crate::object_menu::{Owner, Table, Target};
 use crate::table::{self, Rows};
 use crate::theme::colors;
-use crate::widgets::{button, column, hint, loading, meta, outcome, row, title, toolbar};
+use crate::widgets::{button, column, hint, loading, meta, outcome, row, title, toolbar, unless};
 
 const CHECK_WIDTH: Pixels = px(34.0);
 
@@ -121,13 +121,14 @@ impl ResourceList {
                 row()
                     .gap(px(12.0))
                     .child(meta(text, cx).text_color(rgba(p.accent)))
-                    .child(
+                    .child(unless(
                         button("delete-checked", label)
                             .danger()
                             .outline()
                             .disabled(deleting)
                             .on_click(self.sends(|_| M::AskToDelete)),
-                    )
+                        model.delete_blocked(),
+                    ))
                     .child(
                         button("clear-checked", "Clear")
                             .link()
@@ -149,12 +150,13 @@ impl ResourceList {
                     .columns
                     .chooser("columns", self.reads(|table| table.grid().choices())),
             )
-            .child(
+            .child(unless(
                 button("create", "+ Create")
                     .primary()
                     .tooltip("Create a resource from a YAML manifest")
                     .on_click(self.sends(|_| M::OpenCreate)),
-            )
+                model.create_blocked(),
+            ))
     }
 
     /// Reads something of the table later.

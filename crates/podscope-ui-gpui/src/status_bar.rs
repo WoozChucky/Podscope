@@ -2,15 +2,18 @@
 //! version.
 
 use gpui_kit::base::TestSupportExt;
-use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::*;
+use podscope_core::clusters::ClusterCommand;
 use podscope_core::main_window::WindowMessage as W;
 use podscope_core::navigation::{
     connection_label, namespace_scope_label, toggle_namespace, ProcessRow,
 };
 use podscope_core::processes::{self, ProcessKind, ProcessMessage, Processes};
+use podscope_core::read_only::{self, ALLOW_LABEL, LOCK_LABEL};
+use podscope_core::symbols::{LOCK, OPEN_LOCK};
 use podscope_core::update_view::{UpdateMessage, ABOUT_TIP};
 use podscope_core::workspace::{ConnState, Tab};
 
@@ -18,7 +21,7 @@ use crate::about::Update;
 use crate::frame::Main;
 use crate::part::Part;
 use crate::theme::colors;
-use crate::widgets::{button, class_color, column, cover, dot, over_all, row};
+use crate::widgets::{button, class_color, column, cover, dot, icon, over_all, row, sends};
 
 pub struct StatusBar {
     main: Main,
@@ -91,6 +94,37 @@ impl StatusBar {
             .child(dot(class_of(conn_of(tab)), p))
             .child(name)
             .children(version.map(|v| div().text_color(rgba(p.text_dimmed)).child(v)))
+            .children(tab.and_then(|tab| self.lock(&tab.context, cx)))
+    }
+
+    /// Whether the cluster can be changed, and the button to change that.
+    fn lock(&self, context: &str, cx: &App) -> Option<impl IntoElement> {
+        let is_read_only = self.main.read(cx).model().lock(context)?.is_read_only();
+        let (strokes, tip) = match is_read_only {
+            true => (LOCK, ALLOW_LABEL),
+            false => (OPEN_LOCK, LOCK_LABEL),
+        };
+        let context = context.to_string();
+        let ask = move || W::Cluster(context.clone(), ClusterCommand::Lock);
+        let color = match is_read_only {
+            true => colors(cx).warning,
+            false => colors(cx).text_dimmed,
+        };
+        let label = is_read_only.then(|| div().text_size(px(12.0)).child(read_only::LABEL));
+        let sign = row()
+            .gap(px(4.0))
+            .text_color(rgba(color))
+            .child(icon(strokes).size(px(13.0)))
+            .children(label);
+        Some(
+            Button::new("lock")
+                .ghost()
+                .xsmall()
+                .accessibility_label(tip.trim_end_matches('…'))
+                .tooltip(tip)
+                .child(sign)
+                .on_click(sends(&self.main, ask)),
+        )
     }
 
     fn processes_button(&self, cx: &App) -> impl IntoElement {

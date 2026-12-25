@@ -14,6 +14,7 @@ use podscope_core::clusters::{
     RESET_COLOR_TIP,
 };
 use podscope_core::main_window::{Dialog, WindowMessage as W};
+use podscope_core::read_only::{LockDialog, WAITING};
 
 use crate::dialogs::{cancel_button, error, text, Modal};
 use crate::frame::Main;
@@ -42,6 +43,7 @@ pub fn draw(main: &Main, window: &mut Window, cx: &mut App) -> Option<AnyElement
             Some(settings(main, context, name, window, cx))
         }
         Dialog::IconColor(context) => Some(icon_color(main, context, window, cx)),
+        Dialog::Lock(dialog) => Some(lock(main, dialog, window, cx)),
         Dialog::BackgroundPrompts {
             shortcuts,
             has_provider,
@@ -175,6 +177,39 @@ fn remove(
         id: "remove-dialog",
         title: REMOVE_TITLE.into(),
         width: 420.0,
+        cancel,
+        focus: None,
+    };
+    modal.draw(body, buttons, window, cx)
+}
+
+/// Asks before a cluster becomes read-only, and before it is not any more.
+fn lock(main: &Main, dialog: LockDialog, window: &mut Window, cx: &mut App) -> AnyElement {
+    let lines = dialog.text().into_iter().map(|line| text(line, cx));
+    let waiting = dialog.is_busy.then(|| text(WAITING, cx));
+    let body = column()
+        .gap(px(8.0))
+        .children(lines)
+        .children(waiting)
+        .children(dialog.error.as_ref().map(|e| error(e.clone(), cx)));
+    let cancel = closes(main);
+    let mut buttons = vec![cancel_button(&cancel)];
+    let answers = dialog.answers();
+    for (place, (label, lock)) in answers.iter().enumerate() {
+        let lock = *lock;
+        let is_usual = place + 1 == answers.len();
+        let answer = button(*label, *label).disabled(dialog.is_busy);
+        let answer = match is_usual {
+            true => answer.primary(),
+            false => answer.secondary(),
+        };
+        let answer = answer.on_click(sends(main, move || W::Lock(lock)));
+        buttons.push(answer.into_any_element());
+    }
+    let modal = Modal {
+        id: "lock-dialog",
+        title: dialog.title().into(),
+        width: 460.0,
         cancel,
         focus: None,
     };

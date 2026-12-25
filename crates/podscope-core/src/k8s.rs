@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use kube::Client;
+use podscope_kube::access::Access;
+use podscope_settings::locks::locks;
 
 pub use podscope_kube::{
     file_current_context, remove_context_from_kubeconfig, ContextInfo, Contexts, Problem,
@@ -22,6 +24,16 @@ pub struct ClusterConn {
     pub cache: crate::view_cache::ViewCache,
     pub discovery: podscope_kube::discovery::DiscoveryCache,
     pub integration_versions: podscope_integrations::VersionCache,
+    /// What the user may do there.
+    pub access: Access,
+}
+
+impl ClusterConn {
+    /// Whether Podscope keeps the cluster from being changed. For drawing: a
+    /// change is checked again when it is made.
+    pub fn is_read_only(&self) -> bool {
+        locks().drawn(&self.server).is_read_only()
+    }
 }
 
 impl PartialEq for ClusterConn {
@@ -44,5 +56,6 @@ pub async fn connect(context: &ContextInfo) -> Result<ClusterConn> {
         cache: crate::view_cache::ViewCache::default(),
         discovery: podscope_kube::discovery::DiscoveryCache::default(),
         integration_versions: podscope_integrations::VersionCache::default(),
+        access: Access::default(),
     })
 }

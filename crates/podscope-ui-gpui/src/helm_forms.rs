@@ -24,7 +24,7 @@ use crate::dialogs::{self, FocusBefore, Modal};
 use crate::form_fields::{below, facts, field_label, plain, tick_box, DropDown, TextField};
 use crate::part::Part;
 use crate::theme::colors;
-use crate::widgets::{button, column, hint, row, Secondary};
+use crate::widgets::{button, column, hint, row, unless, Secondary};
 use crate::yaml;
 
 type Releases = Entity<Part<HelmReleases>>;
@@ -107,12 +107,17 @@ fn cancel_button(cancel: &Click, disabled: bool) -> AnyElement {
 }
 
 /// The last button, which does what the dialog is for.
-fn apply_button(label: &'static str, enabled: bool, apply: Click) -> AnyElement {
-    button("apply", label)
+fn apply_button(
+    label: &'static str,
+    enabled: bool,
+    blocked: Option<String>,
+    apply: Click,
+) -> AnyElement {
+    let button = button("apply", label)
         .primary()
         .disabled(!enabled)
-        .on_click(click(apply))
-        .into_any_element()
+        .on_click(click(apply));
+    unless(button, blocked).into_any_element()
 }
 
 // ------------------------------------------------ install and upgrade ---
@@ -362,7 +367,12 @@ impl ChartDialog {
         buttons.push(cancel_button(cancel, form.applying));
         buttons.push(preview.into_any_element());
         let apply = sends(&self.form, || C::Apply);
-        buttons.push(apply_button(form.apply_label(), form.can_apply(), apply));
+        buttons.push(apply_button(
+            form.apply_label(),
+            form.can_apply(),
+            form.blocked(),
+            apply,
+        ));
         buttons
     }
 }
@@ -578,7 +588,7 @@ impl Render for RollbackDialog {
         let apply = sends(&self.form, || RollbackMessage::Apply);
         let buttons = vec![
             cancel_button(&cancel, form.busy),
-            apply_button(form.apply_label(), form.can_apply(), apply),
+            apply_button(form.apply_label(), form.can_apply(), form.blocked(), apply),
         ];
         let modal = Modal {
             id: "rollback-dialog",
@@ -650,12 +660,15 @@ impl Render for UninstallDialog {
         let apply = sends(&self.form, || UninstallMessage::Apply);
         let buttons = vec![
             cancel_button(&cancel, form.busy),
-            button("apply", form.apply_label())
-                .danger()
-                .outline()
-                .disabled(form.busy)
-                .on_click(click(apply))
-                .into_any_element(),
+            unless(
+                button("apply", form.apply_label())
+                    .danger()
+                    .outline()
+                    .disabled(form.busy)
+                    .on_click(click(apply)),
+                form.blocked(),
+            )
+            .into_any_element(),
         ];
         let modal = Modal {
             id: "uninstall-dialog",

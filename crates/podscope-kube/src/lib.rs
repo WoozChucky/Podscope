@@ -1,10 +1,12 @@
 //! Kubernetes connectivity: kubeconfig discovery, client construction and
 //! resource listing helpers shared by the UI.
 
+pub mod access;
 pub mod actions;
 pub mod cluster_issues;
 pub mod deployment_status;
 pub mod discovery;
+pub mod lock;
 pub mod manifest;
 pub mod portforward;
 pub mod related;
@@ -212,6 +214,20 @@ fn kubeconfig_of(
     }
 }
 
+/// A client that repeats what is safe to repeat, and that does not change a
+/// cluster that is read-only in Podscope.
+pub fn client_for(mut config: kube::Config) -> Result<Client, kube::Error> {
+    let server = config.cluster_url.to_string();
+    config.default_retry = false;
+    Ok(ClientBuilder::try_from(config)?
+        // Inside of the retries, so that each try is checked.
+        .with_layer(&lock::LockLayer::new(server))
+        // A request can only be repeated by a service that can be cloned.
+        .with_layer(&BufferLayer::new(1024))
+        .with_layer(&RetryLayer::new(retry::RetryWhenSafe::default()))
+        .build())
+}
+
 /// Build a client for one context; also returns the API server version.
 ///
 /// Only the kubeconfig the context came from is used. Entries of the same
@@ -223,14 +239,9 @@ pub async fn connect(context: &ContextInfo) -> Result<(Connection, Option<String
         context: Some(context.name.clone()),
         ..Default::default()
     };
-    let mut config = kube::config::Config::from_custom_kubeconfig(kubeconfig, &opts).await?;
+    let config = kube::config::Config::from_custom_kubeconfig(kubeconfig, &opts).await?;
     let server = config.cluster_url.to_string();
-    config.default_retry = false;
-    let client = ClientBuilder::try_from(config)?
-        // A request can only be repeated by a service that can be cloned.
-        .with_layer(&BufferLayer::new(1024))
-        .with_layer(&RetryLayer::new(retry::RetryWhenSafe::default()))
-        .build();
+    let client = client_for(config)?;
     let version = match client.apiserver_version().await {
         Ok(v) => Some(format!("v{}.{}", v.major, v.minor)),
         // The server is there, but does not tell its version to this user.

@@ -163,8 +163,18 @@ fn cluster_options(context: &ContextInfo) -> Vec<String> {
     options
 }
 
-/// Run a helm command that talks to a cluster.
+/// Whether a command can change the cluster. Those that are not known count as
+/// changes.
+fn is_change(args: &[&str]) -> bool {
+    !matches!(args.first(), Some(&("get" | "history"))) && !args.contains(&"--dry-run")
+}
+
+/// Run a helm command that talks to a cluster. Nothing is changed in one that is
+/// read-only in Podscope.
 async fn run_on(context: &ContextInfo, args: &[&str]) -> Result<String> {
+    if is_change(args) {
+        podscope_kube::lock::check(context.server.as_deref().unwrap_or_default())?;
+    }
     let options = cluster_options(context);
     let all: Vec<&str> = args
         .iter()
@@ -417,7 +427,46 @@ impl Drop for ValuesFile {
 
 #[cfg(test)]
 mod tests {
+    use podscope_settings::locks::{locks, Lock};
+
     use super::*;
+
+    /// Needs no Helm: these are refused before it would start.
+    #[tokio::test]
+    async fn no_command_changes_a_read_only_cluster() {
+        let server = "https://helm.example:6443";
+        locks().set(server, Lock::ReadOnly).unwrap();
+        let context = ContextInfo {
+            name: "dev".into(),
+            namespace: None,
+            server: Some(server.into()),
+            source: None,
+            file: Default::default(),
+        };
+        let options = OpOptions {
+            namespace: "shop".into(),
+            values: String::new(),
+            wait: false,
+            rollback_on_failure: false,
+        };
+        let results = [
+            install(&context, "web", "a/b", None, &options, false)
+                .await
+                .map(drop),
+            upgrade(&context, "web", "a/b", None, &options, false)
+                .await
+                .map(drop),
+            rollback(&context, "web", "shop", 1, true).await,
+            uninstall(&context, "web", "shop").await,
+        ];
+        for result in results {
+            let refusal = format!("{:#}", result.unwrap_err());
+            assert!(refusal.contains("read-only in Podscope"), "{refusal}");
+        }
+        assert!(!is_change(&["get", "values", "web"]));
+        assert!(!is_change(&["history", "web"]));
+        assert!(!is_change(&["upgrade", "web", "a/b", "--dry-run"]));
+    }
 
     #[test]
     fn parses_repo_list() {

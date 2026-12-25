@@ -21,7 +21,7 @@ use podscope_settings::Theme;
 
 use crate::frame::{close_button, Main};
 use crate::theme::colors;
-use crate::widgets::{focus_line, hint, icon, keep_press, key, row, sends};
+use crate::widgets::{focus_line, hint, icon, keep_press, key, lock_sign, row, sends};
 use crate::{cluster_menu, hotbar};
 
 pub struct TopBar {
@@ -93,6 +93,7 @@ impl TopBar {
             false => (p.text_dimmed, p.bg_primary, p.border_faint),
         };
         let (main, context) = (self.main.clone(), tab.context.clone());
+        let is_read_only = main.read(cx).model().is_read_only(&context);
         row()
             .id(SharedString::from(format!("cluster-tab-{id}")))
             .test_support()
@@ -123,6 +124,7 @@ impl TopBar {
                     .when_some(color, |this, color| this.text_color(color)),
             )
             .child(div().max_w(px(240.0)).truncate().child(tab.display))
+            .children(is_read_only.then(|| lock_sign(cx)))
             .child(close_button(&self.main, CLOSE_CLUSTER_TAB, move || {
                 W::CloseCluster(id)
             }))

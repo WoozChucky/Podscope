@@ -7,6 +7,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
+podscope-settings = { path = "../podscope-settings" }
 anyhow = "1"
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
@@ -19,6 +20,7 @@ tower = { version = "0.5", features = ["buffer", "retry", "util"] }
 serde_yaml_ng = "0.10"
 
 [dev-dependencies]
+podscope-settings = { path = "../podscope-settings", features = ["test-support"] }
 # Live discovery tests initialize the same TLS provider as the desktop.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }

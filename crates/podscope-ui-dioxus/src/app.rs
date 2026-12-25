@@ -776,6 +776,7 @@ fn ClusterDialog(window: Part<MainWindow>, dialog: Dialog) -> Element {
                 IconColorDialog { window, context, color }
             }
         }
+        Dialog::Lock(_) => rsx! {},
         Dialog::BackgroundPrompts {
             shortcuts,
             has_provider,
@@ -853,7 +854,9 @@ pub fn App() -> Element {
         }
         WindowRequest::OpenWindow(apart) => open_page_window(window, *apart),
         WindowRequest::PickKubeconfigs => pick_kubeconfigs(window),
-        // This front end has everything.
+        // The lock can only be changed in the native interface, and the web view
+        // does not show it.
+        WindowRequest::LocksChanged => {}
     });
     use_hook(|| main_window.set(Some(window)));
     use_hook(|| close_guard::guard_this_window(notice::may_close));

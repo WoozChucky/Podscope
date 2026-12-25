@@ -95,7 +95,7 @@ pub fn gvk_for(page: &ResourceKind) -> GroupVersionKind {
 /// The exact [`ApiResource`] (server plural included) for REST calls.
 /// Generic kinds must use the discovered plural — CRD plurals are often
 /// irregular and `from_gvk`'s pluralization would 404.
-fn resource_for(
+pub fn resource_for(
     page: &ResourceKind,
     discovery: &crate::discovery::DiscoveryCache,
 ) -> Result<ApiResource> {

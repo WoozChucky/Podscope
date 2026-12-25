@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer, Serialize};
 
 mod key_store;
+pub mod locks;
 
 use key_store::{CredentialManager, KeyStore};
 

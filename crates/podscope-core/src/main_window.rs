@@ -12,17 +12,20 @@ use crate::ask_ai::Around;
 use crate::background_prompts::{PromptForm, PromptFormMessage};
 use crate::clusters::{self, AddKubeconfig, ClusterCommand, RemoveTarget};
 use crate::discovery::{self, NavEntry};
-use crate::dock::{Dock, DockMenuAction, DockRequest, DockTab};
+use crate::dock::{Dock, DockMenuAction, DockRequest, DockTab, DockTabKind};
 use crate::interface::{Interface, Start};
 use crate::k8s::{self, ClusterConn, ContextInfo, Contexts, Problem};
 use crate::links;
 use crate::model::{Context, Model};
 use crate::navigation::{self, HotbarCommand, TabView};
+use crate::notice;
 use crate::page::Page;
 use crate::palette::{
     self, BuiltInShortcut, Item, ItemKind, Palette, PaletteMessage, PaletteRow, ShortcutEdit,
 };
+use crate::read_only::LockDialog;
 use crate::rows;
+use crate::settings::locks::{is_same_server, locks, Lock};
 use crate::settings::{self, AiSettings, BackgroundPrompt, ClusterPref, PromptShortcut, Theme};
 use crate::workspace::{
     restore_views, returned_windows, AskAiRequest, AskSeed, ConnState, DetachedViewState,
@@ -31,6 +34,9 @@ use crate::workspace::{
 
 /// How many places one page of the hotbar has.
 pub const HOTBAR_BANK: usize = 8;
+
+/// The work of changing a lock.
+const LOCK: &str = "lock";
 
 /// A dialog of the window. At most one is open.
 #[derive(Clone, PartialEq)]
@@ -53,6 +59,7 @@ pub enum Dialog {
         name: String,
     },
     IconColor(String),
+    Lock(LockDialog),
     BackgroundPrompts {
         shortcuts: Vec<PromptShortcut>,
         has_provider: bool,
@@ -161,6 +168,13 @@ pub enum WindowMessage {
     SaveName,
     Rename(String, String),
     Color(String, Option<String>),
+    /// Asks whether this cluster is to be read-only, or is not to be any more.
+    AskToLock(String),
+    /// The answer.
+    Lock(Lock),
+    LockSaved(Result<(), String>),
+    /// Another cluster is read-only now, or one is not any more.
+    LocksChanged,
     /// Runs a command of the menu of this cluster.
     Cluster(String, ClusterCommand),
     CloseDialog,
@@ -247,6 +261,8 @@ pub enum WindowRequest {
     ChooseInterface(Interface),
     /// Lets the user choose kubeconfigs, for [`WindowMessage::AddFiles`].
     PickKubeconfigs,
+    /// What is shown of any cluster in any window may be out of date.
+    LocksChanged,
 }
 
 type Cx = Context<MainWindow>;
@@ -750,6 +766,7 @@ impl MainWindow {
     fn run_cluster_command(&mut self, context: String, command: ClusterCommand, cx: &mut Cx) {
         let message = match command {
             ClusterCommand::Settings => M::EditCluster(context),
+            ClusterCommand::Lock => M::AskToLock(context),
             ClusterCommand::Remove => M::AskToRemove(context),
             ClusterCommand::PickColor => M::PickColor(context),
             ClusterCommand::ResetColor => M::Color(context, None),
@@ -757,6 +774,74 @@ impl MainWindow {
             ClusterCommand::CloseTabs(id, action) => M::CloseClusters(id, action),
         };
         self.update(message, cx);
+    }
+
+    /// The address of the API server of a context, if it is known.
+    fn server(&self, context: &str) -> Option<&str> {
+        let mut tabs = self.tabs.iter().filter(|tab| tab.context == context);
+        let connected = tabs.find_map(Tab::connection);
+        connected.map(|conn| conn.server.as_str()).or_else(|| {
+            let known = self.contexts.iter().find(|known| known.name == context)?;
+            known.server.as_deref()
+        })
+    }
+
+    /// Whether the cluster can be changed. Without a known address, it cannot
+    /// be locked either.
+    pub fn lock(&self, context: &str) -> Option<Lock> {
+        Some(locks().drawn(self.server(context)?))
+    }
+
+    pub fn is_read_only(&self, context: &str) -> bool {
+        self.lock(context).is_some_and(Lock::is_read_only)
+    }
+
+    fn ask_to_lock(&mut self, context: &str) {
+        let Some(server) = self.server(context).map(str::to_string) else {
+            return;
+        };
+        let is_same = |other: &str| {
+            let other = self.server(other);
+            other.is_some_and(|other| is_same_server(other, &server))
+        };
+        let others = self.contexts.iter().map(|other| other.name.as_str());
+        let others = others.filter(|other| *other != context && is_same(other));
+        let locks_it = !locks().of(&server).is_read_only();
+        let shells = self.dock.tabs.iter();
+        let shells = shells.filter(|tab| tab.kind == DockTabKind::Terminal);
+        let shells = shells.filter(|tab| is_same(&tab.context)).count();
+        self.dialog = Some(Dialog::Lock(LockDialog {
+            name: self.cluster_name(context),
+            others: others.map(|other| self.cluster_name(other)).collect(),
+            locks: locks_it,
+            shells: if locks_it { shells } else { 0 },
+            unreadable: locks().problem(),
+            server,
+            error: None,
+            is_busy: false,
+        }));
+    }
+
+    fn set_lock(&mut self, lock: Lock, cx: &mut Cx) {
+        let Some(Dialog::Lock(dialog)) = &mut self.dialog else {
+            return;
+        };
+        if dialog.is_busy {
+            return;
+        }
+        (dialog.error, dialog.is_busy) = (None, true);
+        let server = dialog.server.clone();
+        cx.start(LOCK, move |out| async move {
+            // Half of a change can be worse than all of it.
+            while lock.is_read_only() && notice::is_running() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let saved = blocking(move || locks().set(&server, lock)).await;
+            out.send(M::LockSaved(match saved {
+                Some(saved) => saved.map_err(|e| format!("This could not be saved: {e}")),
+                None => Err(FAILED.into()),
+            }));
+        });
     }
 
     fn edit_cluster(&mut self, context: String) {
@@ -944,6 +1029,18 @@ impl Model for MainWindow {
         cx.start("returned windows", |out| async move {
             while out.send(M::Returned(returned_windows().await)) {}
         });
+        // Another Podscope can change them too.
+        cx.start("locks", |out| async move {
+            let mut known = None;
+            loop {
+                let now = blocking(|| locks().known()).await;
+                if known.is_some() && now != known && !out.send(M::LocksChanged) {
+                    return;
+                }
+                known = now;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
         cx.start("ai runs", |out| async move {
             let mut last = 0;
             loop {
@@ -1052,7 +1149,25 @@ impl Model for MainWindow {
                 pref.display_name = Some(display).filter(|display| !display.is_empty());
             }),
             M::Color(name, color) => self.change_pref(name, cx, |pref| pref.color = color),
-            M::CloseDialog => self.dialog = None,
+            M::AskToLock(name) => self.ask_to_lock(&name),
+            M::Lock(lock) => self.set_lock(lock, cx),
+            M::LockSaved(saved) => {
+                if let Some(Dialog::Lock(dialog)) = &mut self.dialog {
+                    dialog.is_busy = false;
+                    dialog.error = saved.err();
+                    if dialog.error.is_none() {
+                        self.dialog = None;
+                    }
+                }
+                cx.request(WindowRequest::LocksChanged);
+            }
+            M::LocksChanged => cx.request(WindowRequest::LocksChanged),
+            M::CloseDialog => {
+                if matches!(self.dialog, Some(Dialog::Lock(_))) {
+                    cx.stop(LOCK);
+                }
+                self.dialog = None;
+            }
 
             M::ShowPage(page) => {
                 if let Some(tab) = self.tab_mut() {
@@ -1299,6 +1414,77 @@ mod tests {
         let mut cx = Cx::default();
         window.update(message, &mut cx);
         cx
+    }
+
+    #[test]
+    fn locking_a_cluster_asks_and_counts_for_all_its_contexts() {
+        let servers = [("dev", 1), ("dev-admin", 1), ("prod", 2)];
+        let known = servers.map(|(name, port)| ContextInfo {
+            name: name.into(),
+            namespace: None,
+            server: Some(format!("https://lock.example:{port}")),
+            source: None,
+            file: PathBuf::new(),
+        });
+        let mut window = MainWindow {
+            contexts: known.to_vec(),
+            ..Default::default()
+        };
+        for context in ["dev-admin", "prod"] {
+            window.tabs.push(Tab::new(context.to_string()));
+            window.dock.open(
+                context,
+                DockRequest::Terminal {
+                    namespace: "shop".into(),
+                    pod: "web".into(),
+                    container: None,
+                },
+            );
+        }
+        let ask = M::Cluster("dev".into(), ClusterCommand::Lock);
+        send(&mut window, ask);
+        let Some(Dialog::Lock(dialog)) = &window.dialog else {
+            panic!("no question");
+        };
+        assert_eq!(dialog.title(), "Make dev read-only?");
+        let text = dialog.text().join("\n");
+        assert!(text.contains("for them too: dev-admin"), "{text}");
+        assert!(text.contains("ends 1 open shell."), "{text}");
+        assert_eq!(dialog.answers().len(), 1);
+        assert_eq!(
+            send(&mut window, M::Lock(Lock::ReadOnly)).started(),
+            ["lock"]
+        );
+        // Only once, however often it is answered.
+        assert!(send(&mut window, M::Lock(Lock::ReadOnly))
+            .started()
+            .is_empty());
+
+        locks()
+            .set("https://lock.example:1", Lock::ReadOnly)
+            .unwrap();
+        let mut cx = send(&mut window, M::LockSaved(Ok(())));
+        assert!(window.dialog.is_none());
+        assert!(matches!(
+            cx.take_requests()[..],
+            [WindowRequest::LocksChanged]
+        ));
+        let locked = ["dev", "dev-admin", "prod"].map(|context| window.is_read_only(context));
+        assert_eq!(locked, [true, true, false]);
+
+        send(
+            &mut window,
+            M::Cluster("dev-admin".into(), ClusterCommand::Lock),
+        );
+        let Some(Dialog::Lock(dialog)) = &window.dialog else {
+            panic!("no question");
+        };
+        assert_eq!(dialog.title(), "Allow changes to dev-admin?");
+        assert_eq!(dialog.answers().len(), 2);
+        // A failure stays to be seen, and the lock as it is.
+        send(&mut window, M::LockSaved(Err("disk full".into())));
+        assert!(matches!(&window.dialog, Some(Dialog::Lock(d)) if d.error.is_some()));
+        assert_eq!(window.lock("unknown"), None);
     }
 
     fn names(window: &MainWindow) -> Vec<&str> {

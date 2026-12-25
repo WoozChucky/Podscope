@@ -9,12 +9,13 @@ use std::time::Duration;
 
 use futures::channel::mpsc::{self, UnboundedSender};
 use keyboard_types::{Code, Key, Modifiers};
-use kube::Client;
 
+use crate::k8s::ClusterConn;
 use crate::logs::pick_container;
 use crate::model::{Context, Model, Out};
 use crate::palette;
 use crate::selection::{Place, Selection};
+use crate::settings::locks::locks;
 use crate::terminal::key_bytes;
 use crate::terminal_session::{
     self as session, exit_message, fetch_containers, open_shell, TermState, TermView, ToShell,
@@ -24,13 +25,15 @@ pub const LOADING_TEXT: &str = "Loading containers…";
 pub const CONNECTING_TEXT: &str = "Connecting terminal…";
 pub const HISTORY_TEXT: &str = "Viewing history — scroll down to follow output";
 pub const RESTART_HINT: &str = "Restart the shell session";
+/// Why a shell ended that could have changed the cluster.
+pub const LOCKED_TEXT: &str = "The shell has ended because the cluster is read-only in Podscope.";
 
 // The names of the work.
 const CONTAINERS: &str = "containers";
 const SESSION: &str = "session";
 
 pub struct TerminalView {
-    client: Client,
+    conn: ClusterConn,
     namespace: String,
     pod: String,
     /// The container to start in, when the caller knows it.
@@ -85,14 +88,14 @@ use TerminalMessage as M;
 impl TerminalView {
     /// New output is drawn at most once in `pause`.
     pub fn new(
-        client: Client,
+        conn: ClusterConn,
         namespace: &str,
         pod: &str,
         initial: Option<String>,
         pause: Duration,
     ) -> Self {
         Self {
-            client,
+            conn,
             namespace: namespace.to_string(),
             pod: pod.to_string(),
             initial,
@@ -175,12 +178,21 @@ impl TerminalView {
         screen.resize(self.size.0, self.size.1);
         self.screen = Arc::new(Mutex::new(screen));
 
-        let (client, container) = (self.client.clone(), self.container.clone());
+        let (client, container) = (self.conn.client.clone(), self.container.clone());
+        let server = self.conn.server.clone();
         let (namespace, pod) = (self.namespace.clone(), self.pod.clone());
         let (screen, pause, id) = (self.screen.clone(), self.pause, self.session);
         cx.start(SESSION, move |out| async move {
             match open_shell(client, &namespace, &pod, container).await {
-                Ok(shell) => run_shell(shell, screen, pause, id, out).await,
+                Ok(shell) => {
+                    let run = run_shell(shell, screen, pause, id, out.clone());
+                    tokio::select! {
+                        () = run => {}
+                        () = until_read_only(&server) => {
+                            out.send(M::Ended(id, LOCKED_TEXT.into()));
+                        }
+                    }
+                }
                 Err(e) => {
                     out.send(M::Ended(id, e));
                 }
@@ -196,7 +208,7 @@ impl TerminalView {
     }
 
     fn input(&self, bytes: Vec<u8>) {
-        if self.ended.is_none() && !bytes.is_empty() {
+        if self.ended.is_none() && !bytes.is_empty() && !self.conn.is_read_only() {
             self.send(ToShell::Input(bytes));
         }
     }
@@ -215,6 +227,14 @@ impl TerminalView {
             line: self.view.first_row + place.line,
             ..place
         }
+    }
+}
+
+/// Ends when nothing may change the cluster any more, whichever Podscope that
+/// was decided in.
+async fn until_read_only(server: &str) {
+    while !locks().drawn(server).is_read_only() {
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -259,7 +279,7 @@ impl Model for TerminalView {
     type Request = ();
 
     fn start(&mut self, cx: &mut Cx) {
-        let (client, namespace) = (self.client.clone(), self.namespace.clone());
+        let (client, namespace) = (self.conn.client.clone(), self.namespace.clone());
         let pod = self.pod.clone();
         cx.start(CONTAINERS, move |out| async move {
             let found = fetch_containers(&client, &namespace, &pod).await;
@@ -352,6 +372,7 @@ impl TerminalView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::locks::Lock;
     use crate::test_support::conn;
 
     fn send(view: &mut TerminalView, message: TerminalMessage) -> Vec<&'static str> {
@@ -368,7 +389,7 @@ mod tests {
     fn new(initial: Option<&str>) -> TerminalView {
         let initial = initial.map(str::to_string);
         let pause = session::RENDER_INTERVAL;
-        let mut view = TerminalView::new(conn().client, "shop", "web-1", initial, pause);
+        let mut view = TerminalView::new(conn(), "shop", "web-1", initial, pause);
         let mut cx = Cx::default();
         view.start(&mut cx);
         assert_eq!(cx.started(), [CONTAINERS]);
@@ -389,6 +410,16 @@ mod tests {
     fn text(view: &TerminalView, row: usize) -> String {
         let text: String = view.view().rows[row].iter().map(|cell| cell.ch).collect();
         text.trim_end().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_lock_stops_the_keys_at_once_and_then_the_shell() {
+        let (mut view, mut shell) = connected();
+        view.conn.server = "https://shell.example".into();
+        locks().set(&view.conn.server, Lock::ReadOnly).unwrap();
+        send(&mut view, M::Text("rm".into()));
+        assert!(shell.try_recv().is_err());
+        until_read_only(&view.conn.server).await;
     }
 
     #[test]

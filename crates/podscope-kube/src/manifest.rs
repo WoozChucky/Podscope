@@ -12,6 +12,8 @@ use kube::discovery::{self, Scope};
 use kube::Client;
 use serde_json::Value;
 
+use crate::lock::ReadOnly;
+
 /// A parsed manifest: its GVK plus the object as a generic k8s object.
 struct Manifest {
     gvk: GroupVersionKind,
@@ -96,6 +98,7 @@ async fn resolve(
 pub(crate) fn explain(error: kube::Error) -> anyhow::Error {
     match error {
         kube::Error::Api(status) if !status.message.is_empty() => anyhow!(status.message),
+        kube::Error::Service(error) if error.is::<ReadOnly>() => anyhow!("{error}"),
         other => anyhow!("{other:#}"),
     }
 }

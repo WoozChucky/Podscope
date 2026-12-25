@@ -204,6 +204,7 @@ impl Frame {
             match request {
                 WindowRequest::OpenUrl(url) => cx.open_url(url),
                 WindowRequest::PickKubeconfigs => pick_kubeconfigs(cx),
+                WindowRequest::LocksChanged => cx.refresh_windows(),
                 WindowRequest::ChooseInterface(interface) => {
                     later(&frame, cx, move |frame, cx| {
                         let Some(around) = &frame.around else {
