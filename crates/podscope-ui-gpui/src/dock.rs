@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem, ShowContextMenu};
 use gpui_kit::component::Sizable;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -23,11 +23,13 @@ use crate::theme::colors;
 use crate::widgets::{column, focus_line, hint, row};
 use crate::{pod_logs, pod_terminal};
 
-/// Keeps keys that mean something in the whole window for the logs and shells.
+/// Keeps keys that mean something in the whole window for the logs and shells,
+/// and lets the Menu key open menus, for which the kit only has Shift+F10.
 pub fn bind_keys(cx: &mut App) {
     let logs = Some(pod_logs::CONTEXT);
     let terminal = Some(pod_terminal::CONTEXT);
     cx.bind_keys([
+        KeyBinding::new("menu", ShowContextMenu, None),
         KeyBinding::new("ctrl-c", NoAction, logs),
         KeyBinding::new("ctrl-c", NoAction, terminal),
         KeyBinding::new("tab", NoAction, terminal),

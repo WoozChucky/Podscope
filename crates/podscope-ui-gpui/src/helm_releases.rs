@@ -183,7 +183,12 @@ impl HelmPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sheet = self.releases.read(cx).model().sheet();
+        let model = self.releases.read(cx).model();
+        if self.rows.closes(event) && model.selected.is_some() {
+            cx.stop_propagation();
+            return self.send(M::CloseDetails, cx);
+        }
+        let sheet = model.sheet();
         let next = self.rows.next(event, place, sheet.len());
         if let Some((next, (release, _))) = next.and_then(|next| Some((next, sheet.row(next)?))) {
             let id = row_id(release);

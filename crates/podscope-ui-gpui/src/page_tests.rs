@@ -188,6 +188,10 @@ fn the_keys_walk_through_all_rows(cx: &mut TestAppContext) {
         let selected = table.read(cx).model().panel.selected.clone();
         assert_eq!(selected.unwrap().name, last);
     });
+    act(window, cx, |window, cx| window.press("escape", cx));
+    let is_open = |cx: &mut App| table.read(cx).model().panel.selected.is_some();
+    assert!(!cx.update(|cx| is_open(cx)));
+    assert_eq!(focused_row(window, cx), Some(last));
 }
 
 #[gpui_kit::test]
@@ -213,6 +217,8 @@ fn a_menu_stays_open_when_its_row_moves(cx: &mut TestAppContext) {
     act(window, cx, |window, cx| window.press("escape", cx));
     assert!(!is_there(window, cx, "popup-menu"));
     assert_eq!(focused_row(window, cx).as_deref(), Some("web-004"));
+    act(window, cx, |window, cx| window.press("menu", cx));
+    assert!(is_there(window, cx, "popup-menu"));
 }
 
 #[gpui_kit::test]

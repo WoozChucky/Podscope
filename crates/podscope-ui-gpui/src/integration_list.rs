@@ -175,7 +175,13 @@ impl IntegrationList {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let rows = self.table.read(cx).model().shown_rows();
+        let model = self.table.read(cx).model();
+        let panel = &model.panel;
+        if self.rows.closes(event) && panel.selected.is_some() && panel.editing.is_none() {
+            cx.stop_propagation();
+            return self.send(M::Panel(PanelMessage::CloseDetails), cx);
+        }
+        let rows = model.shown_rows();
         let next = self.rows.next(event, place, rows.len());
         if let Some((next, row)) = next.and_then(|next| Some((next, rows.get(next)?))) {
             let id = IntegrationTable::key(row).into();

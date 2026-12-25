@@ -189,6 +189,11 @@ impl Rows {
         Some(next.min(last))
     }
 
+    /// Whether a key on a row closes the details beside the table.
+    pub fn closes(&self, event: &KeyDownEvent) -> bool {
+        event.keystroke.key == "escape" && !event.keystroke.modifiers.modified()
+    }
+
     /// Moves the focus to a row and brings it into view.
     pub fn go_to(&mut self, place: usize, id: SharedString, window: &mut Window, cx: &mut App) {
         self.at = Some(id);

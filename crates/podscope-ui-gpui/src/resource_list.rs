@@ -213,6 +213,12 @@ impl ResourceList {
         cx: &mut Context<Self>,
     ) {
         let model = self.table.read(cx).model();
+        let panel = &model.panel;
+        // What is being edited is only closed with the button for it.
+        if self.rows.closes(event) && panel.selected.is_some() && panel.editing.is_none() {
+            cx.stop_propagation();
+            return self.send(M::Panel(PanelMessage::CloseDetails), cx);
+        }
         let next = self.rows.next(event, place, model.len());
         if let Some((next, row)) = next.and_then(|next| Some((next, model.row(next)?))) {
             let id = row_id(row);
