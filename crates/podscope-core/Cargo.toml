@@ -50,6 +50,7 @@ vte = "0.15"
 keyboard-types = "0.7"
 arboard = { version = "3.7.0", default-features = false }
 regex = "1.13.2"
+url = "2"
 cargo-packager-updater = { version = "0.2.3", default-features = false, features = ["rustls-tls"] }
 
 [dev-dependencies]

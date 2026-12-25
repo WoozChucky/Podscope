@@ -1,5 +1,6 @@
 //! Draws Markdown such as the replies of the AI, as the core reads it. Nothing
-//! in it is fetched or opened: what an AI writes is not to be trusted.
+//! in it is fetched, and a link opens only with a click: what an AI writes is
+//! not to be trusted.
 
 use std::ops::Range;
 use std::time::Duration;
@@ -9,11 +10,11 @@ use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use podscope_core::chat;
-use podscope_core::markdown::{parse, parse_inline, todo_mark, Block, Inline, ListItem};
+use podscope_core::markdown::{parse, parse_inline, plain, todo_mark, Block, ListItem};
 use podscope_core::theme::Palette;
 
 use crate::theme::colors;
-use crate::widgets::{column, row, selectable};
+use crate::widgets::{column, hint, row, selectable};
 
 /// How long a copy button says that it did it.
 const COPIED_FOR: Duration = Duration::from_millis(1500);
@@ -75,50 +76,93 @@ fn draw_block(id: ElementId, block: Block, window: &mut Window, cx: &mut App) ->
     }
 }
 
-/// The text without its marks, and how its pieces look.
-fn styled(text: &str, p: &Palette) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
-    let mut plain = String::new();
-    let mut looks = Vec::new();
-    for piece in parse_inline(text) {
-        let start = plain.len();
-        let look = match piece {
-            Inline::Text(text) => {
-                plain.push_str(&text);
-                continue;
-            }
-            Inline::Bold(text) => {
-                plain.push_str(&text);
-                HighlightStyle {
-                    font_weight: Some(FontWeight::BOLD),
-                    ..HighlightStyle::default()
-                }
-            }
-            Inline::Italic(text) => {
-                plain.push_str(&text);
-                HighlightStyle {
-                    font_style: Some(FontStyle::Italic),
-                    ..HighlightStyle::default()
-                }
-            }
-            Inline::Code(text) => {
-                plain.push_str(&text);
-                HighlightStyle {
-                    color: Some(rgba(p.text_code).into()),
-                    background_color: Some(rgba(p.bg_code).into()),
-                    ..HighlightStyle::default()
-                }
-            }
-        };
-        if plain.len() > start {
-            looks.push((start..plain.len(), look));
-        }
-    }
-    (plain, looks)
+/// A text without its marks.
+struct Line {
+    text: String,
+    looks: Vec<(Range<usize>, HighlightStyle)>,
+    links: Vec<(Range<usize>, String)>,
 }
 
-fn spans(id: ElementId, text: &str, p: &Palette) -> base::SelectableText {
-    let (plain, looks) = styled(text, p);
-    selectable(id, plain).highlights(looks)
+fn styled(text: &str, p: &Palette) -> Line {
+    let mut all = Line {
+        text: String::new(),
+        looks: Vec::new(),
+        links: Vec::new(),
+    };
+    for span in parse_inline(text) {
+        let start = all.text.len();
+        all.text.push_str(&span.text);
+        let range = start..all.text.len();
+        let color = match (span.is_host, span.code, &span.link) {
+            (true, ..) => Some(p.text_dimmed),
+            (_, _, Some(_)) => Some(p.accent),
+            (_, true, None) => Some(p.text_code),
+            _ => None,
+        };
+        let look = HighlightStyle {
+            color: color.map(|color| rgba(color).into()),
+            font_weight: span.bold.then_some(FontWeight::BOLD),
+            font_style: span.italic.then_some(FontStyle::Italic),
+            background_color: span.code.then(|| rgba(p.bg_code).into()),
+            underline: (span.link.is_some() && !span.is_host).then(|| UnderlineStyle {
+                thickness: px(1.0),
+                ..UnderlineStyle::default()
+            }),
+            ..HighlightStyle::default()
+        };
+        if look != HighlightStyle::default() {
+            all.looks.push((range.clone(), look));
+        }
+        if let Some(url) = span.link {
+            match all.links.last_mut() {
+                // One link can have pieces that look different.
+                Some((last, to)) if last.end == start && *to == url => last.end = range.end,
+                _ => all.links.push((range, url)),
+            }
+        }
+    }
+    all
+}
+
+fn spans(id: ElementId, text: &str, p: &Palette) -> AnyElement {
+    let Line { text, looks, links } = styled(text, p);
+    let shown = selectable(id.clone(), text.clone()).highlights(looks.clone());
+    if links.is_empty() {
+        return shown.into_any_element();
+    }
+    // Text that can be marked takes no clicks. The same text lies above it, not
+    // to be seen, and takes those on the links.
+    let shapes = looks.into_iter().map(|(range, look)| {
+        let shape = HighlightStyle {
+            font_weight: look.font_weight,
+            font_style: look.font_style,
+            ..HighlightStyle::default()
+        };
+        (range, shape)
+    });
+    let (ranges, urls): (Vec<_>, Vec<_>) = links.into_iter().unzip();
+    let places = ranges.clone();
+    let addresses = urls.clone();
+    let clicks = InteractiveText::new(
+        (id, "links"),
+        StyledText::new(text).with_highlights(shapes.collect::<Vec<_>>()),
+    )
+    .on_click(ranges, move |link, _, cx| cx.open_url(&urls[link]))
+    .tooltip(move |at, window, cx| {
+        let link = places.iter().position(|place| place.contains(&at))?;
+        Some(hint(addresses[link].clone())(window, cx))
+    });
+    div()
+        .relative()
+        .child(shown)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .text_color(transparent_black())
+                .child(clicks),
+        )
+        .into_any_element()
 }
 
 /// Lines that are too long scroll, so that they can be copied as they are.
@@ -192,7 +236,7 @@ fn widths(header: &[String], rows: &[Vec<String>]) -> Vec<f32> {
     let count = count.max(header.len());
     let letters = |cells: &[String], column: usize| {
         let text = cells.get(column).map(String::as_str).unwrap_or_default();
-        text.chars().count() as f32
+        plain(text).chars().count() as f32
     };
     let width = |column| {
         let rows = rows.iter().map(|cells| letters(cells, column) * 7.0);
@@ -293,14 +337,20 @@ pub fn copy_button(
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::component::Root;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{
+        point, px, size, AppContext, Context, IntoElement, Modifiers, MouseButton, Render,
+        TestAppContext, VisualTestContext, Window,
+    };
     use podscope_core::theme::palette;
     use podscope_settings::Theme;
 
-    use super::{styled, widths};
+    use super::{markdown, styled, widths, Line};
 
     #[test]
     fn marks_become_looks() {
-        let (text, looks) = styled("a **b** `c` *é* ****", palette(Theme::Dark));
+        let Line { text, looks, .. } = styled("a **b** `c` *é* ****", palette(Theme::Dark));
         assert_eq!(text, "a b c é ");
         let places: Vec<_> = looks
             .iter()
@@ -310,10 +360,53 @@ mod tests {
     }
 
     #[test]
+    fn a_link_reaches_to_the_end_of_its_host() {
+        let line = "é [a **b**](https://c.example) d";
+        let Line { text, links, .. } = styled(line, palette(Theme::Dark));
+        assert_eq!(text, "é a b (c.example) d");
+        let [(range, url)] = &links[..] else {
+            panic!("{links:?}");
+        };
+        assert_eq!(&text[range.clone()], "a b (c.example)");
+        assert_eq!(url, "https://c.example/");
+    }
+
+    #[test]
     fn columns_are_as_wide_as_their_texts() {
         let text = |s: &str| s.to_string();
         let rows = [vec![text("a"), "x".repeat(100)], vec![text("b")]];
         assert_eq!(widths(&[text("Long name")], &rows), [90.0, 280.0]);
         assert!(widths(&[], &[]).is_empty());
+    }
+
+    struct Reply;
+
+    impl Render for Reply {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            markdown("reply", "[aaaa](https://c.example/x) bbbb", window, cx)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_click_opens_a_link_but_not_the_text_beside_it(cx: &mut TestAppContext) {
+        crate::tests::init(cx);
+        let window = crate::tests::open_window(cx, size(px(600.0), px(200.0)), |window, cx| {
+            let reply = cx.new(|_| Reply);
+            Root::new(reply, window, cx)
+        });
+        let click = |x: f32| {
+            let mut cx = VisualTestContext::from_window(window.into(), cx);
+            cx.update(|window, cx| {
+                window.render_frame(cx);
+            });
+            // Like a mouse does: a frame comes between the parts of a click.
+            let at = point(px(x), px(10.0));
+            cx.simulate_mouse_move(at, None, Modifiers::default());
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+        };
+        click(400.0);
+        click(10.0);
+        assert_eq!(cx.opened_url().as_deref(), Some("https://c.example/x"));
     }
 }

@@ -7925,6 +7925,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "tokio",
+ "url",
  "vte",
 ]
 

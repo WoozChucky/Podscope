@@ -1,17 +1,45 @@
 //! Draws Markdown, such as AI replies and release notes.
 
 use dioxus::prelude::*;
-use podscope_core::markdown::{parse, parse_inline, todo_mark, Block, Inline};
+use podscope_core::markdown::{parse, parse_inline, todo_mark, Block, Span};
+
+use super::links;
 
 // These render helpers follow the dioxus component naming convention
 // (PascalCase) even though they are plain functions returning Element.
 #[allow(non_snake_case)]
-fn InlineSpan(inline: Inline) -> Element {
-    match inline {
-        Inline::Text(t) => rsx! { "{t}" },
-        Inline::Bold(t) => rsx! { strong { "{t}" } },
-        Inline::Italic(t) => rsx! { em { "{t}" } },
-        Inline::Code(t) => rsx! { code { "{t}" } },
+fn InlineSpan(span: Span) -> Element {
+    let text = span.text;
+    let mut shown = rsx! { "{text}" };
+    if span.code {
+        shown = rsx! { code { {shown} } };
+    }
+    if span.italic {
+        shown = rsx! { em { {shown} } };
+    }
+    if span.bold {
+        shown = rsx! { strong { {shown} } };
+    }
+    let Some(url) = span.link else {
+        return shown;
+    };
+    let with_key = url.clone();
+    rsx! {
+        // Without a `href` the web view does not follow it by itself.
+        a {
+            class: if span.is_host { "md-link md-host" } else { "md-link" },
+            role: "link",
+            tabindex: if span.is_host { "-1" } else { "0" },
+            title: "{url}",
+            onclick: move |_| links::open(&url),
+            onkeydown: move |ev| {
+                if ev.key() == Key::Enter {
+                    ev.stop_propagation();
+                    links::open(&with_key);
+                }
+            },
+            {shown}
+        }
     }
 }
 

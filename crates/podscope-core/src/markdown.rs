@@ -1,99 +1,199 @@
 //! Markdown as blocks and spans, ready to draw: headings, bold/italic/code
-//! spans, fenced code blocks, ordered and unordered lists (with `- [ ]` /
+//! spans, links, fenced code blocks, ordered and unordered lists (with `- [ ]` /
 //! `- [x]` todo items), tables, blockquotes, rules and paragraphs.
 //!
 //! Deliberately small. It covers what the models emit and never panics on malformed input.
 
-/// One styled run of text within a line.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Inline {
-    Text(String),
-    Bold(String),
-    Italic(String),
-    Code(String),
+use url::Url;
+
+/// A piece of a line that looks the same from start to end.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Span {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    /// The address that a click opens: always http or https.
+    pub link: Option<String>,
+    /// Says where the link before it leads. The author did not write this.
+    pub is_host: bool,
 }
 
-/// Scan for `**bold**`, `*italic*` and `` `code` `` spans. Unterminated
-/// markers stay literal text; the nearest marker wins (bold before italic
-/// on a tie).
-pub fn parse_inline(s: &str) -> Vec<Inline> {
+/// Reads `**bold**`, `*italic*`, `` `code` ``, `[links](https://…)` and bare
+/// addresses. Marks without an end stay text.
+///
+/// What an AI writes is not to be trusted, so a link whose text hides its
+/// address is followed by the name of the host.
+pub fn parse_inline(s: &str) -> Vec<Span> {
     let mut out = Vec::new();
-    let mut rest = s;
-    while !rest.is_empty() {
-        let mut best: Option<(&'static str, Kind, usize)> = None;
-        for (marker, kind, found) in [
-            ("**", Kind::Bold, rest.find("**")),
-            ("`", Kind::Code, rest.find('`')),
-            ("*", Kind::Italic, rest.find('*')),
-        ] {
-            if let Some(i) = found {
-                if best.map(|(_, _, b)| i < b).unwrap_or(true) {
-                    best = Some((marker, kind, i));
-                }
-            }
-        }
-        let Some((marker, kind, pos)) = best else {
-            push_text(&mut out, rest);
-            break;
-        };
-        if pos > 0 {
-            push_text(&mut out, &rest[..pos]);
-        }
-        let after = &rest[pos + marker.len()..];
-        // Find the closing marker. Without one, this one is just text.
-        let close = match kind {
-            Kind::Bold => after.find("**"),
-            Kind::Code => after.find('`'),
-            Kind::Italic => after.find('*'),
-        };
-        match close {
-            Some(end) => {
-                let inner = &after[..end];
-                out.push(match kind {
-                    Kind::Bold => Inline::Bold(inner.to_string()),
-                    Kind::Italic => Inline::Italic(inner.to_string()),
-                    Kind::Code => Inline::Code(inner.to_string()),
-                });
-                rest = &after[end + marker.len()..];
-            }
-            None => {
-                push_text(&mut out, marker);
-                rest = after;
-            }
-        }
-    }
+    walk(s, &Span::default(), &mut out);
     out
 }
 
-/// Adds text, to the last piece if that is text too.
-fn push_text(out: &mut Vec<Inline>, more: &str) {
-    if let Some(Inline::Text(text)) = out.last_mut() {
-        text.push_str(more);
-    } else {
-        out.push(Inline::Text(more.to_string()));
+/// The text as it is to be seen, without its marks.
+pub fn plain(s: &str) -> String {
+    parse_inline(s).into_iter().map(|span| span.text).collect()
+}
+
+/// Adds the pieces of `rest`, which look like `look` unless marked otherwise.
+fn walk(mut rest: &str, look: &Span, out: &mut Vec<Span>) {
+    while let Some(at) = rest.find(['*', '`', '[', '!', '<', 'h']) {
+        push(out, look, &rest[..at]);
+        rest = &rest[at..];
+        rest = &rest[read(rest, look, out)..];
+    }
+    push(out, look, rest);
+}
+
+/// Adds what the mark at the start of `s` stands for. Returns its length.
+fn read(s: &str, look: &Span, out: &mut Vec<Span>) -> usize {
+    let mark = ["**", "*", "`"].into_iter().find(|m| s.starts_with(m));
+    if let Some(mark) = mark {
+        let inner = &s[mark.len()..];
+        let Some(end) = inner.find(mark) else {
+            push(out, look, mark);
+            return mark.len();
+        };
+        let inner = &inner[..end];
+        let mut look = look.clone();
+        match mark {
+            "`" => {
+                look.code = true;
+                push(out, &look, inner);
+            }
+            "**" => {
+                look.bold = true;
+                walk(inner, &look, out);
+            }
+            _ => {
+                look.italic = true;
+                walk(inner, &look, out);
+            }
+        }
+        return end + 2 * mark.len();
+    }
+    let is_in_word = s.starts_with('h')
+        && out
+            .last()
+            .is_some_and(|last| last.text.ends_with(char::is_alphanumeric));
+    if look.link.is_none() && !is_in_word {
+        if let Some((text, url, length)) = link(s) {
+            push_link(text, &url, look, out);
+            return length;
+        }
+    }
+    // All marks are one byte long.
+    push(out, look, &s[..1]);
+    1
+}
+
+fn push_link(text: &str, url: &Url, look: &Span, out: &mut Vec<Span>) {
+    let mut look = Span {
+        link: Some(url.to_string()),
+        ..look.clone()
+    };
+    let text = match text.trim() {
+        "" => url.as_str(),
+        text => text,
+    };
+    walk(text, &look, out);
+    let host = url.host_str().unwrap_or_default();
+    let shown = address(text);
+    let is_shown = text == host || shown.is_some_and(|shown| shown.host_str() == Some(host));
+    if !is_shown {
+        look.is_host = true;
+        push(out, &look, &format!(" ({host})"));
     }
 }
 
-#[cfg(test)]
-mod unclosed_marker_tests {
-    use super::{parse_inline, Inline};
+/// The text and the address of the link at the start of `s`, and its length.
+fn link(s: &str) -> Option<(&str, Url, usize)> {
+    if s.starts_with('<') {
+        let text = enclosed(s, '<', '>')?;
+        return Some((text, address(text)?, text.len() + 2));
+    }
+    if s.starts_with('h') {
+        let text = bare_address(s);
+        return Some((text, address(text)?, text.len()));
+    }
+    // An image is a link too: nothing is fetched.
+    let link = s.strip_prefix('!').unwrap_or(s);
+    let text = enclosed(link, '[', ']')?;
+    let target = enclosed(&link[text.len() + 2..], '(', ')')?;
+    // A title can follow the address.
+    let url = target.split_whitespace().next()?;
+    let url = address(url.trim_start_matches('<').trim_end_matches('>'))?;
+    let length = s.len() - link.len() + text.len() + target.len() + 4;
+    Some((text, url, length))
+}
 
-    #[test]
-    fn a_marker_without_an_end_is_text() {
-        let text = |s: &str| Inline::Text(s.to_string());
-        assert_eq!(parse_inline("2 * 3"), [text("2 * 3")]);
-        assert_eq!(
-            parse_inline("2 * 3 `x`"),
-            [text("2 * 3 "), Inline::Code("x".into())]
-        );
+/// What `open` at the start of `s` and the `close` that belongs to it enclose.
+fn enclosed(s: &str, open: char, close: char) -> Option<&str> {
+    /// Enough for any link, so that a lot of open brackets stay quick to read.
+    const LONGEST: usize = 4096;
+    if !s.starts_with(open) {
+        return None;
+    }
+    let mut depth = 0;
+    for (at, c) in s.char_indices().take(LONGEST) {
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&s[open.len_utf8()..at]);
+            }
+        }
+    }
+    None
+}
+
+/// The address at the start of `s`, without the punctuation of the sentence.
+fn bare_address(s: &str) -> &str {
+    let is_end = |c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`' | '|');
+    let mut url = &s[..s.find(is_end).unwrap_or(s.len())];
+    loop {
+        let count = |c| url.matches(c).count();
+        let is_extra = match url.chars().last() {
+            Some('.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*') => true,
+            Some(')') => count(')') > count('('),
+            Some(']') => count(']') > count('['),
+            _ => false,
+        };
+        if !is_extra {
+            return url;
+        }
+        url = &url[..url.len() - 1];
     }
 }
 
-#[derive(Clone, Copy)]
-enum Kind {
-    Bold,
-    Italic,
-    Code,
+/// An address that a browser may open. One with a user name in it only looks
+/// like that of another host.
+fn address(s: &str) -> Option<Url> {
+    let url = Url::parse(s).ok()?;
+    let is_web = matches!(url.scheme(), "http" | "https") && url.host_str().is_some();
+    let has_user = !url.username().is_empty() || url.password().is_some();
+    (is_web && !has_user).then_some(url)
+}
+
+/// Adds text, to the last piece if that looks the same.
+fn push(out: &mut Vec<Span>, look: &Span, more: &str) {
+    if more.is_empty() {
+        return;
+    }
+    if let Some(last) = out.last_mut() {
+        let text = std::mem::take(&mut last.text);
+        let is_same = last == look;
+        last.text = text;
+        if is_same {
+            last.text.push_str(more);
+            return;
+        }
+    }
+    out.push(Span {
+        text: more.to_string(),
+        ..look.clone()
+    });
 }
 
 /// One entry of a list. Its text may hold spans, see [`parse_inline`].
@@ -340,20 +440,112 @@ mod tests {
         assert_eq!(heading("text"), None);
     }
 
+    /// The pieces, each with a letter for how it looks and the address.
+    fn seen(s: &str) -> Vec<(String, &'static str, Option<String>)> {
+        let spans = parse_inline(s).into_iter().map(|span| {
+            let look = match (span.bold, span.italic, span.code, span.is_host) {
+                (false, false, false, false) => "",
+                (true, false, false, false) => "b",
+                (false, true, false, false) => "i",
+                (false, false, true, false) => "c",
+                (true, false, true, false) => "bc",
+                (false, false, false, true) => "h",
+                other => panic!("{other:?}"),
+            };
+            (span.text, look, span.link)
+        });
+        spans.collect()
+    }
+
+    fn text(s: &str, look: &'static str) -> (String, &'static str, Option<String>) {
+        (s.into(), look, None)
+    }
+
+    fn to(s: &str, look: &'static str, url: &str) -> (String, &'static str, Option<String>) {
+        (s.into(), look, Some(url.into()))
+    }
+
     #[test]
     fn spans_end_at_their_marker_and_open_ones_stay_text() {
         assert_eq!(
-            parse_inline("a **b** `c*` *d*"),
+            seen("a **b** `c*` *d*"),
             [
-                Inline::Text("a ".into()),
-                Inline::Bold("b".into()),
-                Inline::Text(" ".into()),
-                Inline::Code("c*".into()),
-                Inline::Text(" ".into()),
-                Inline::Italic("d".into()),
+                text("a ", ""),
+                text("b", "b"),
+                text(" ", ""),
+                text("c*", "c"),
+                text(" ", ""),
+                text("d", "i"),
             ]
         );
-        assert_eq!(parse_inline("*open"), [Inline::Text("*open".into())]);
+        for open in ["*open", "2 * 3", "**open", "[ ] h [x] ![y] <z>", "a [b (c"] {
+            assert_eq!(seen(open), [text(open, "")]);
+        }
+        assert_eq!(seen("2 * 3 `x`"), [text("2 * 3 ", ""), text("x", "c")]);
+        assert_eq!(seen("**`x`**"), [text("x", "bc")]);
+        assert_eq!(seen("****"), []);
+    }
+
+    #[test]
+    fn a_link_says_where_it_leads() {
+        let url = "https://kubernetes.io/docs/a_(b)";
+        assert_eq!(
+            seen(&format!("See [the `docs`]({url} \"Title\").")),
+            [
+                text("See ", ""),
+                to("the ", "", url),
+                to("docs", "c", url),
+                to(" (kubernetes.io)", "h", url),
+                text(".", ""),
+            ]
+        );
+        // The text can claim something else.
+        let evil = "https://evil.example/";
+        assert_eq!(
+            seen("[https://kubernetes.io](https://evil.example)"),
+            [
+                to("https://kubernetes.io", "", evil),
+                to(" (evil.example)", "h", evil)
+            ]
+        );
+        assert_eq!(
+            seen("![x](https://evil.example)"),
+            [to("x", "", evil), to(" (evil.example)", "h", evil)]
+        );
+        assert_eq!(seen("[](https://evil.example)"), [to(evil, "", evil)]);
+    }
+
+    #[test]
+    fn an_address_in_the_text_is_a_link() {
+        let url = "https://a.example/b?c=d*e";
+        for (s, before, after) in [
+            (format!("({url})."), "(", ")."),
+            (format!("see <{url}>, or"), "see ", ", or"),
+            (format!("see {url}, or"), "see ", ", or"),
+        ] {
+            let expected = [text(before, ""), to(url, "", url), text(after, "")];
+            assert_eq!(seen(&s), expected, "{s}");
+        }
+        let bold = seen("**https://a.example/b**");
+        assert_eq!(
+            bold,
+            [to("https://a.example/b", "b", "https://a.example/b")]
+        );
+        assert_eq!(plain("**a** [b](https://c.example)"), "a b (c.example)");
+    }
+
+    #[test]
+    fn other_addresses_are_not_links() {
+        for s in [
+            "[a](javascript:alert)",
+            "[a](file:///C:/Windows/notepad.exe)",
+            "[a](/docs)",
+            "[a](https://kubernetes.io@evil.example)",
+            "xhttps://a.example",
+            "https://",
+        ] {
+            assert_eq!(seen(s), [text(s, "")], "{s}");
+        }
     }
 
     #[test]

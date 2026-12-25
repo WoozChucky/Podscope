@@ -4850,6 +4850,21 @@ table.cost-table td.dim {
     font-size: 12px;
 }
 
+.md-link {
+    color: var(--accent);
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+.md-link code {
+    color: inherit;
+}
+
+.md-host {
+    color: var(--text-dimmed);
+    text-decoration: none;
+}
+
 .md-code {
     background: var(--bg-code);
     color: var(--text-code);
