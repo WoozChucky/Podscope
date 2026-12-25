@@ -2,11 +2,16 @@
 
 Podscope draws its window in one of two ways, and the user chooses which:
 
-- **Web view** (`podscope-ui-dioxus`), drawn with Dioxus in WebView2. It is the default.
-- **Native** (`podscope-ui-gpui`), drawn with GPUI. It starts no browser. It is marked as a preview.
+- **Native** (`podscope-ui-gpui`), drawn with GPUI. It starts no browser. It is the default.
+- **Web view** (`podscope-ui-dioxus`), drawn with Dioxus in WebView2. It is deprecated since 0.3: it
+  gets fixes, but no new features. It is also what opens when the native interface cannot start.
 
-Both have the same features, texts, colors and shortcuts, and use the same settings. Fonts, scroll
-bars and small distances may differ.
+Both use the same settings, texts, colors and shortcuts. Only the native interface has the review of
+YAML changes, the logs of whole workloads, debug containers and the copying of files. A command that
+only one of them has is left out of the menus of the other by `Place` in the core.
+
+What protects a cluster is below both: a read-only cluster is refused by the client itself, in
+`podscope-kube`.
 
 ## Structure
 
@@ -38,10 +43,13 @@ GPUI comes through `gpui-kit`, pinned to an exact version, because its API still
 ## Choosing and starting
 
 The choice is in the About window and in the command palette, and is saved as `interface`. It takes a
-restart. `--interface web` or `native` applies to one start.
+restart. `--interface web` or `native` applies to one start. Who chose the web view in an earlier
+version keeps it, and is told once that it is deprecated.
 
-Podscope notes on disk that an interface is starting, and removes the note once something was drawn. If
-the chosen interface did not come up twice in a row, the next start uses the other one and says why.
+If the native interface reports an error while it starts, the web view takes over at once, on the same
+page, and says why. A crash cannot be caught like that, so Podscope also notes on disk that an interface
+is starting, and removes the note once something was drawn. If the chosen interface did not come up twice
+in a row, the next start uses the other one.
 
 ## Plugins
 
@@ -49,4 +57,4 @@ Plugins are experimental and not part of the app. They do not draw: they return 
 texts, states, buttons and tables, which the app checks. No plugin has to know which interface runs.
 
 When plugins are enabled, the state of a plugin's page belongs in `podscope-core` like any other, and
-both interfaces have to draw every `UiComponent`.
+the native interface has to draw every `UiComponent`.

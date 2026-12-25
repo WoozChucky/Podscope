@@ -14,11 +14,12 @@ come next.
 - Pages open in tabs too. Put two side by side, or move them to a window of their own.
 - Pin pages to the hotbar, or find anything with <kbd>Ctrl</kbd> + <kbd>`</kbd>.
 
-## Two interfaces
+## Read-only clusters
 
-- The web view, or a native interface that starts no browser and needs less memory. Both have the same
-  features. The native one is new and marked as a preview.
-- To change it, click the version at the bottom right, choose one and restart.
+- Lock a cluster with the lock at the bottom left. Podscope then refuses every change to it, also with
+  Helm, opens no shells and copies no files. Looking, logs and port forwards still work.
+- Allow changes again for good, or only until Podscope closes.
+- It protects from mistakes and is not access control: `kubectl` and other programs do not know of it.
 
 ## Overview
 
@@ -31,6 +32,8 @@ come next.
 - Live lists and details of built-in kinds and any CRD.
 - A summary made for each kind, with its state and the reason for it first.
 - YAML with colors, to read and edit. Unknown and repeated fields are errors.
+- A review before a change is saved: old and new side by side, as the cluster itself would store it. If
+  somebody else changed the object meanwhile, Podscope says so.
 - Links between related objects, such as a pod, its node and its Deployment.
 
 ## Actions
@@ -50,10 +53,16 @@ Right-click an object, or use the buttons in its details.
 Deleting says what else goes with the object. If the object was replaced after you opened the menu,
 Podscope refuses to act on the new one.
 
+What the cluster does not allow you to do is grey and says why, before you click it.
+
 ## Pods
 
 - Logs as they come, with search, for each container.
+- The logs of all Pods of a Deployment, StatefulSet, DaemonSet, ReplicaSet or Job in one view, with a
+  color for each Pod. New Pods join by themselves.
 - A terminal in a container.
+- A debug container for Pods whose image has no shell. It ends with its terminal.
+- Copy files and folders to and from a container.
 - Port forwards, listed on a page and in the status bar.
 
 ## Helm
@@ -68,6 +77,12 @@ Podscope refuses to act on the new one.
 
 - Charts from metrics-server or Prometheus.
 - Costs from OpenCost or Kubecost, or an estimate from Prometheus data and list prices you can change.
+
+## The window
+
+- Native, drawn with the graphics card. There is no browser inside.
+- The earlier web view is deprecated. It still gets fixes, but no new features. To choose it, click the
+  version at the bottom right. Podscope also opens it if the native window cannot start.
 
 ## Ask AI and MCP
 

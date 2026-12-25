@@ -58,16 +58,17 @@ cargo test --workspace --locked
 | `installer/` | WiX project for the MSI |
 | `site/` | The website |
 
-### Two interfaces, one behavior
+### Two interfaces, one core
 
 Loading, sorting, commands and texts belong in `podscope-core`, where a test needs no
-window. The two interface crates only draw its state and send it messages. A change
-that people can see goes into both, so try it in both. See
+window. The two interface crates only draw its state and send it messages. New
+features go into the native one. The web view is deprecated and only gets fixes, but
+it has to keep working, so try a change to shared code in both. See
 [Two interfaces](docs/TWO_INTERFACES.md) for how they are built.
 
 ```powershell
-cargo run -- --interface web
 cargo run -- --interface native
+cargo run -- --interface web
 ```
 
 ## Releasing

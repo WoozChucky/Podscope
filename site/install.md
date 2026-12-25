@@ -4,9 +4,7 @@ title: Install
 
 # Install Podscope
 
-You need 64-bit Windows 11, or Windows 10 with the
-[WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/), and a kubeconfig for at
-least one cluster.
+You need 64-bit Windows 10 or 11, and a kubeconfig for at least one cluster.
 
 1. Download [Podscope-Setup.msi](https://github.com/WoozChucky/Podscope/releases/latest/download/Podscope-Setup.msi).
    [All releases](https://github.com/WoozChucky/Podscope/releases) are on GitHub, with notes.
@@ -45,6 +43,8 @@ To look for updates yourself, or to turn this off, click the version at the bott
 - The [`helm`](https://helm.sh/docs/intro/install/) command on your `PATH`, to change Helm releases.
   Looking at them works without it.
 - metrics-server or Prometheus in the cluster, for usage and cost.
+- On Windows 10, the [WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/), if you
+  want to use the deprecated web view. Podscope also opens that if its own window cannot start.
 
 ## Something wrong?
 

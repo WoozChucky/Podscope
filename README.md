@@ -36,10 +36,8 @@ repository, use the [GitHub CLI](https://cli.github.com):
 gh attestation verify Podscope-Setup.msi --repo WoozChucky/Podscope
 ```
 
-Windows 10 may need the
-[WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/). To change
-Helm releases you need the `helm` command on your `PATH`; usage and cost need
-metrics-server or Prometheus in the cluster. The [install page](https://woozchucky.github.io/Podscope/install)
+To change Helm releases you need the `helm` command on your `PATH`; usage and cost
+need metrics-server or Prometheus in the cluster. The [install page](https://woozchucky.github.io/Podscope/install)
 has more, including how to turn off the update check and how to uninstall.
 
 ## Screenshots
@@ -55,10 +53,19 @@ has more, including how to turn off the update check and how to uninstall.
   extra kubeconfig files
 - **Overview:** CPU and memory over time, what is in use, requested and limited of
   what the nodes offer, and current warnings
-- **Resources:** live lists and details for built-in kinds and any CRD, with YAML
-  editing. Right-click an object to scale, restart, roll back, suspend, run or
-  drain it, whichever fits its kind, or to go to related objects
+- **Resources:** live lists and details for built-in kinds and any CRD. Right-click
+  an object to scale, restart, roll back, suspend, run or drain it, whichever fits
+  its kind, or to go to related objects
+- **YAML editing with a review:** old and new side by side before anything is saved,
+  as the cluster itself would store it
+- **Read-only clusters:** lock a cluster, so that nothing in Podscope changes it by
+  accident
+- **Permissions:** what you are not allowed to do is grey and says why
 - **Pods:** streaming logs with search, a terminal, and port forwarding
+- **Logs of a whole workload:** all Pods of a Deployment, StatefulSet, DaemonSet,
+  ReplicaSet or Job in one view. New Pods join by themselves
+- **Debug containers:** a shell for Pods whose image has none
+- **Copy files** to and from a container
 - **Helm:** browse releases; install, upgrade, roll back and uninstall
 - **Flux and External Secrets Operator:** dedicated pages when they are installed
 - **Metrics and cost:** metrics-server and Prometheus charts, plus costs from
@@ -66,31 +73,40 @@ has more, including how to turn off the update check and how to uninstall.
 - **Ask AI:** a chat with read-only access to the cluster, using your own
   Anthropic or OpenAI-compatible provider, including local models
 - **MCP server:** the same read-only tools for other AI clients
-- **Two interfaces:** the web view, or a native one that needs less memory. See
-  [below](#two-interfaces)
+- **Native:** drawn with the graphics card, without a browser inside. The earlier
+  web view is [still there](#the-web-view-is-deprecated)
 
 The plugin system in this repository is experimental and is not enabled in the
 app.
 
-## Two interfaces
+## Read-only clusters
 
-Podscope can draw its window in two ways, with the same features, clusters and
-settings:
+Click the lock beside the version of the cluster at the bottom left. Podscope then
+refuses every change to that cluster, also with Helm. It ends open shells and copies
+of files there, and starts no new ones. Looking, logs and port forwards still work.
+It counts for all contexts with the same API server, and you can allow changes again
+for good or until Podscope closes.
 
-- **Web view**, the default, uses the WebView2 runtime of Windows.
-- **Native** draws with the graphics card and starts no browser, so it needs less
-  memory. It is new and marked as a preview.
+The lock protects from mistakes. It is not access control: `kubectl` and other
+programs do not know of it. For that, use the permissions of the cluster.
 
-Podscope asks once whether you want to try the native one. To change it at any time,
-click the version at the bottom right, choose one and restart. If the
-native interface does not start twice in a row, Podscope opens the web view and
-says why. `podscope.exe --interface web` or `native` chooses one for a single start.
+## The web view is deprecated
+
+Until 0.2, Podscope drew its window in the WebView2 runtime of Windows. The native
+interface is now the default, and new features come only to it. The web view stays
+for now and gets fixes. It has no review of YAML changes, logs of whole workloads,
+debug containers or copying of files.
+
+To choose it, click the version at the bottom right, or start `podscope.exe
+--interface web`. If the native interface cannot start, Podscope opens the web view
+by itself and says why. On Windows 10, the web view may need the
+[WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
 
 ## Build from source
 
 Podscope is written in Rust with [kube-rs](https://kube.rs),
-[Dioxus](https://dioxuslabs.com) for the web view and
-[GPUI](https://github.com/zed-industries/gpui) for the native interface. Install a current stable
+[GPUI](https://github.com/zed-industries/gpui) for the native interface and
+[Dioxus](https://dioxuslabs.com) for the web view. Install a current stable
 [Rust toolchain](https://rustup.rs) with the MSVC build tools and the Windows SDK,
 then:
 
