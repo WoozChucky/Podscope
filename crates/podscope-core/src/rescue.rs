@@ -107,7 +107,7 @@ fn explain(failed: Interface, why: &str) -> String {
         Interface::Native => "native interface",
     };
     let (failed, shown) = (name(failed), name(failed.other()));
-    format!("The {failed} did not start the last time, so this is the {shown}. To try it again, choose Restart now in the About window. What went wrong: {why}")
+    format!("The {failed} did not start, so this is the {shown}. To try it again, choose Restart now in the About window. What went wrong: {why}")
 }
 
 // ------------------------------------------------------------- the notes ---
@@ -119,6 +119,8 @@ struct Note {
     /// How many starts right before this one ended for no known reason.
     ended: u64,
     is_failed: bool,
+    /// Whether the file says why it failed.
+    is_saved: bool,
 }
 
 impl Note {
@@ -135,6 +137,7 @@ impl Note {
             file,
             ended,
             is_failed: false,
+            is_saved: false,
         };
         let written = note.file.lock().and_then(|()| note.write(None));
         if let Err(error) = written {
@@ -157,8 +160,13 @@ impl Note {
         if !self.is_failed {
             self.is_failed = true;
             // Without the reason it still says that the start did not work.
-            let _ = self.write(Some(why));
+            self.is_saved = self.write(Some(why)).is_ok();
         }
+    }
+
+    /// Closes and unlocks the file. Returns whether it says why this failed.
+    fn hand_over(self) -> bool {
+        self.is_failed && self.is_saved
     }
 
     fn remove(self) {
@@ -317,6 +325,18 @@ pub fn failed(why: &str) {
     }
 }
 
+/// Whether the front end did not come up.
+pub fn has_failed() -> bool {
+    note().as_ref().is_some_and(|note| note.is_failed)
+}
+
+/// Lets the next start read why this one did not work, although this process
+/// has not ended. Returns whether there is something to read: without it, the
+/// next start would fail in the same way.
+pub fn hand_over() -> bool {
+    note().take().is_some_and(Note::hand_over)
+}
+
 /// The user wants `interface`, whatever happened to it before.
 pub fn forget(interface: Interface) {
     if let Some(folder) = settings::starts_dir() {
@@ -435,6 +455,17 @@ mod tests {
         drop(note);
         let state = State::Failed("No graphics.".into());
         assert_eq!(folder.states(), [(Native, state)]);
+    }
+
+    #[test]
+    fn a_failed_start_hands_over_to_the_other_front_end_while_it_still_runs() {
+        let folder = Folder::new("hand-over");
+        let (_, note) = folder.begin(Native);
+        assert!(!note.hand_over(), "the next one would fail in the same way");
+        let (_, mut note) = folder.begin(Native);
+        note.fail("No graphics.");
+        assert!(note.hand_over());
+        assert_eq!(folder.begin(Native).0.interface, Web);
     }
 
     #[test]

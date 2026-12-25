@@ -112,13 +112,13 @@ pub enum Theme {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Interface {
-    #[default]
     Web,
+    #[default]
     Native,
 }
 
 impl Interface {
-    pub const ALL: [Self; 2] = [Self::Web, Self::Native];
+    pub const ALL: [Self; 2] = [Self::Native, Self::Web];
 
     /// Its name in the settings file and on the command line.
     pub fn name(self) -> &'static str {
@@ -320,9 +320,13 @@ impl Default for UpdateSettings {
 #[serde(default)]
 struct Settings {
     updates: UpdateSettings,
+    /// See [`Settings::interface`] for what it means.
     interface: Interface,
-    /// Whether the user has decided about the native interface, or has seen it.
+    /// Whether the user has decided about the interface. Version 0.2 saved the
+    /// web view also for those who never did.
     native_offer_answered: bool,
+    /// Whether the user knows that the web view is deprecated.
+    web_notice_answered: bool,
     theme: Theme,
     cost: CostSettings,
     ai: AiSettings,
@@ -462,8 +466,19 @@ pub fn save_panel_width(kind: PanelKind, width: u16) {
     save_settings(&settings);
 }
 
+impl Settings {
+    /// The interface that the user wants. The web view only if the user has
+    /// decided for it.
+    fn interface(&self) -> Interface {
+        match self.native_offer_answered {
+            true => self.interface,
+            false => Interface::Native,
+        }
+    }
+}
+
 pub fn load_interface() -> Interface {
-    load_settings().interface
+    load_settings().interface()
 }
 
 /// Counts from the next start on.
@@ -471,20 +486,20 @@ pub fn save_interface(interface: Interface) {
     let mut settings = load_settings();
     settings.interface = interface;
     settings.native_offer_answered = true;
+    // The choice says what is deprecated.
+    settings.web_notice_answered = true;
     save_settings(&settings);
 }
 
-pub fn is_native_offer_answered() -> bool {
-    load_settings().native_offer_answered
+pub fn is_web_notice_answered() -> bool {
+    load_settings().web_notice_answered
 }
 
-/// Podscope does not offer the native interface again.
-pub fn answer_native_offer() {
+/// Podscope does not say again that the web view is deprecated.
+pub fn answer_web_notice() {
     let mut settings = load_settings();
-    if !settings.native_offer_answered {
-        settings.native_offer_answered = true;
-        save_settings(&settings);
-    }
+    settings.web_notice_answered = true;
+    save_settings(&settings);
 }
 
 /// Read the persisted theme; missing file or corrupt JSON falls back to dark.
@@ -808,9 +823,12 @@ mod tests {
     }
 
     #[test]
-    fn the_interface_is_the_web_view_unless_the_native_one_is_named() {
+    fn the_interface_is_native_unless_the_user_decided_for_the_web_view() {
         let read = |json| serde_json::from_str::<Settings>(json).unwrap();
         for json in [
+            // As version 0.2 saves it for those who never chose.
+            r#"{"theme":"light","interface":"web","native_offer_answered":false}"#,
+            r#"{"theme":"light","interface":"native","native_offer_answered":true}"#,
             r#"{"theme":"light"}"#,
             r#"{"theme":"light","interface":"vulkan"}"#,
             r#"{"theme":"light","interface":"Native"}"#,
@@ -818,13 +836,15 @@ mod tests {
             r#"{"theme":"light","interface":{"name":"native"}}"#,
         ] {
             let settings = read(json);
-            assert_eq!(settings.interface, super::Interface::Web, "{json}");
+            assert_eq!(settings.interface(), super::Interface::Native, "{json}");
             assert_eq!(settings.theme, super::Theme::Light, "the rest is kept");
         }
-        let settings = read(r#"{"interface":"native"}"#);
-        assert_eq!(settings.interface, super::Interface::Native);
+        // Chosen, or "No thanks" to the native one, which looks the same.
+        let settings = read(r#"{"interface":"web","native_offer_answered":true}"#);
+        assert_eq!(settings.interface(), super::Interface::Web);
+        assert!(!settings.web_notice_answered);
         let saved = serde_json::to_string(&settings).unwrap();
-        assert_eq!(read(&saved).interface, super::Interface::Native);
+        assert_eq!(read(&saved).interface(), super::Interface::Web);
     }
 
     #[test]

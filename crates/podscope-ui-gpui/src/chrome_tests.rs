@@ -354,7 +354,7 @@ fn the_interface_is_chosen_in_the_about_window(cx: &mut TestAppContext) {
     all.click(cx, "version");
     all.act(cx, |window, _| {
         let native = window.find("native");
-        assert_eq!(native.label(), Some("Interface: native (Preview)"));
+        assert_eq!(native.label(), Some("Interface: native"));
         assert!(window.try_find("restart").is_none());
     });
     all.click(cx, "web");

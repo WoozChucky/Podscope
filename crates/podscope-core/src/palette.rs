@@ -582,7 +582,7 @@ mod tests {
         assert!(labels(false).is_empty());
         assert_eq!(
             labels(true),
-            ["Interface: web view", "Interface: native (Preview)"]
+            ["Interface: native", "Interface: web view (Deprecated)"]
         );
     }
 

@@ -4,6 +4,8 @@
 mod architecture_tests;
 
 use podscope_core::interface::{self, Interface};
+#[cfg(feature = "gpui")]
+use podscope_core::{rescue, restart};
 use podscope_tools::mcp_server;
 
 fn main() {
@@ -40,15 +42,32 @@ fn main() {
     match interface {
         Interface::Web => podscope_ui_dioxus::run(start),
         #[cfg(feature = "gpui")]
-        Interface::Native => {
-            if let Err(why) = podscope_ui_gpui::run(start) {
-                refuse(&format!(
-                    "The native interface did not start. Start Podscope again to use the web view.\n\n{why}"
-                ));
-            }
-        }
+        Interface::Native => run_native(start),
         #[cfg(not(feature = "gpui"))]
         Interface::Native => refuse(NO_NATIVE),
+    }
+}
+
+/// Runs the native interface. If it does not come up, the web view takes over.
+#[cfg(feature = "gpui")]
+fn run_native(start: interface::Start) {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
+    let why = match catch_unwind(AssertUnwindSafe(|| podscope_ui_gpui::run(start))) {
+        Ok(Ok(())) => return,
+        Ok(Err(why)) => why,
+        // It worked before, so another interface is not the answer.
+        Err(crash) if !rescue::has_failed() => resume_unwind(crash),
+        Err(_) => "It crashed.".to_string(),
+    };
+    // Somebody who asked for it by hand gets the web view only if that is what
+    // the next start would do.
+    let is_wanted = interface::is_chosen(Interface::Native);
+    let page = argument("--page");
+    if !is_wanted || restart::restart_rescued(page.as_deref()).is_err() {
+        refuse(&format!(
+            "The native interface did not start. To use the web view, start Podscope with \"--interface web\".\n\n{why}"
+        ));
     }
 }
 

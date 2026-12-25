@@ -2973,7 +2973,7 @@ table.ev-table .ev-msg {
 }
 
 /* what is not complete yet */
-.preview-tag {
+.interface-mark {
     padding: 0 6px;
     border: 1px solid var(--border-faint);
     border-radius: var(--radius);

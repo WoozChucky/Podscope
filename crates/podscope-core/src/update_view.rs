@@ -172,11 +172,11 @@ pub struct Updates {
     is_card_open: bool,
     /// If this build has more than one interface.
     pub interfaces: Option<Interfaces>,
-    /// Whether the user is still to be asked to try the native interface.
+    /// Whether the user is still to be told that the web view is deprecated.
     is_native_offered: bool,
 }
 
-/// The card that offers the native interface.
+/// The card that offers the native interface to those who use the web view.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeOffer {
     /// Why Podscope did not restart into it.
@@ -244,7 +244,7 @@ impl Updates {
             .as_ref()
             .is_some_and(|it| (it.running, it.chosen) == (Interface::Web, Interface::Web));
         Self {
-            is_native_offered: is_web_wanted && !podscope_settings::is_native_offer_answered(),
+            is_native_offered: is_web_wanted && !podscope_settings::is_web_notice_answered(),
             interfaces,
             unsupported: updates::unsupported(),
             check_on_start: podscope_settings::load_updates().check_on_start,
@@ -384,7 +384,7 @@ impl Updates {
         match running {
             // It was tried, but Podscope could not restart.
             Some(running) if !self.is_running_chosen() => self.choose(running, cx),
-            _ => cx.save(podscope_settings::answer_native_offer),
+            _ => cx.save(podscope_settings::answer_web_notice),
         }
     }
 
@@ -411,10 +411,6 @@ impl Model for Updates {
     fn start(&mut self, cx: &mut Context<Self>) {
         if self.unsupported.is_none() && self.check_on_start {
             self.check(true, cx);
-        }
-        let running = self.interfaces.as_ref().map(|it| it.running);
-        if running == Some(Interface::Native) {
-            cx.save(podscope_settings::answer_native_offer);
         }
     }
 

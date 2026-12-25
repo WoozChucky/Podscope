@@ -35,7 +35,7 @@ pub fn UpdateCard(updates: Part<Updates>) -> Element {
     }
 }
 
-/// Offers the native interface to those who never used it.
+/// Tells that the web view is deprecated, and offers the native interface.
 #[component]
 fn NativeCard(updates: Part<Updates>) -> Element {
     let Some(NativeOffer { error }) = updates.read().native_offer() else {
@@ -45,7 +45,6 @@ fn NativeCard(updates: Part<Updates>) -> Element {
         div { class: "update-card", role: "status",
             div { class: "update-head",
                 span { class: "update-title", {interface::OFFER_TITLE} }
-                span { class: "preview-tag", {interface::PREVIEW} }
             }
             div { class: "update-text", {interface::OFFER_TEXT} }
             div { class: "update-text", {interface::OFFER_BACK} }
@@ -154,8 +153,8 @@ fn InterfaceChoice(updates: Part<Updates>, interfaces: Interfaces) -> Element {
                         onchange: move |_| updates.send(U::ChooseInterface(which)),
                     }
                     span { class: "checkbox-label", {interface::label(which)} }
-                    if interface::is_preview(which) {
-                        span { class: "preview-tag", {interface::PREVIEW} }
+                    if let Some(mark) = interface::mark(which) {
+                        span { class: "interface-mark", "{mark}" }
                     }
                 }
             }

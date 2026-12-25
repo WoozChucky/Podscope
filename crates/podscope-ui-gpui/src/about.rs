@@ -197,18 +197,17 @@ fn interface_choice(updates: &Update, interfaces: Interfaces, cx: &App) -> impl 
             let message = U::ChooseInterface(which);
             updates.update(cx, |updates, cx| updates.send(message, cx));
         });
-        let tag = div()
-            .px(px(6.0))
-            .border_1()
-            .border_color(rgba(p.border_faint))
-            .rounded(cx.theme().radius)
-            .text_size(px(11.0))
-            .text_color(rgba(p.notice))
-            .child(interface::PREVIEW);
-        row()
-            .gap(px(8.0))
-            .child(radio)
-            .children(interface::is_preview(which).then_some(tag))
+        let tag = interface::mark(which).map(|mark| {
+            div()
+                .px(px(6.0))
+                .border_1()
+                .border_color(rgba(p.border_faint))
+                .rounded(cx.theme().radius)
+                .text_size(px(11.0))
+                .text_color(rgba(p.notice))
+                .child(mark)
+        });
+        row().gap(px(8.0)).child(radio).children(tag)
     });
     let restart = interfaces.restart_text().map(|note| {
         column()
