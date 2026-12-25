@@ -68,7 +68,7 @@ impl OverviewPage {
         let model = Overview::new(conn, context);
         let overview = cx.new(|cx| Part::new(model, |_, (), _| {}, cx));
         overview.update(cx, |overview, cx| {
-            let offset = jiff::Zoned::now().offset().seconds();
+            let offset = jiff::ZonedDateTime::now().offset().seconds();
             overview.send(M::UtcOffset(offset.into()), cx);
         });
         let charts = [(); 2].map(|()| cx.focus_handle().tab_stop(true));

@@ -87,7 +87,7 @@ pub fn is_wanted(version: &str, settings: &UpdateSettings, today: &str) -> bool 
 
 /// The day where the user is.
 pub fn today() -> String {
-    jiff::Zoned::now().date().to_string()
+    jiff::ZonedDateTime::now().date().to_string()
 }
 
 /// Looks for a newer version.
