@@ -334,7 +334,7 @@ impl Model for ReleaseDetails {
         let of_release = || {
             let release = &self.release;
             let (name, namespace) = (release.name.clone(), release.storage_namespace.clone());
-            (self.conn.context.clone(), name, namespace)
+            (self.conn.connected_context(), name, namespace)
         };
         let (context, name, namespace) = of_release();
         cx.start("values", move |out| async move {

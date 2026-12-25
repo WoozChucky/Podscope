@@ -342,6 +342,7 @@ impl Model for DebugForm {
                 cx.request(DebugFormRequest::Close);
             }
             M::Added(Err(e)) => {
+                self.conn.access.forget();
                 let text = format!("{e:#}");
                 self.busy = false;
                 self.is_root_refused = !self.without_root && debug::is_security_refusal(&text);

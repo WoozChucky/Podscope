@@ -169,6 +169,10 @@ impl Reviewing {
 
     fn saved(&mut self, result: Result<Saved>, cx: &mut Context<Self>) {
         self.is_saving = false;
+        if result.is_err() {
+            // Permissions may be others now.
+            self.conn.access.forget();
+        }
         match result {
             Ok(Saved::Outdated(_)) => {
                 self.is_again = true;
@@ -321,6 +325,7 @@ impl Model for Reviewing {
                 self.found = Some(found);
             }
             ReviewMessage::Found(_, Err(e)) => {
+                self.conn.access.forget();
                 cx.request(ReviewRequest::Back(Some(format!("{e:#}"))));
             }
             ReviewMessage::Saved(_, result) => self.saved(result, cx),

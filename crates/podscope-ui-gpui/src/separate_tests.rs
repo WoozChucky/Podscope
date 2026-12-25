@@ -135,7 +135,7 @@ fn a_split_goes_along(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn the_last_window_stays_during_a_change_to_a_cluster(cx: &mut TestAppContext) {
     let (all, window) = take_out(cx);
-    let _running = Running::new();
+    let _running = Running::new("dev");
     // Podscope goes on in the other window.
     assert!(all.act(cx, may_close));
     assert!(act(window, cx, may_close));

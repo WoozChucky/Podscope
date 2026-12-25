@@ -183,7 +183,12 @@ impl Target {
         let add = |menu: PopupMenu, (label, command): &(String, Command)| {
             let (target, command) = (self.clone(), command.clone());
             let item = self.item(label, &command, cx);
-            menu.item(item.on_click(move |_, _, cx| target.run(command.clone(), cx)))
+            menu.item(item.on_click(move |_, _, cx| {
+                // The menu gives the focus back first. A dialog remembers what has
+                // it, for when it closes.
+                let (target, command) = (target.clone(), command.clone());
+                cx.defer(move |cx| target.run(command, cx));
+            }))
         };
         items.iter().fold(menu, add)
     }

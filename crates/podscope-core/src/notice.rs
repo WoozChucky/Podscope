@@ -1,6 +1,5 @@
 //! What the user has to hear although the part it is about is gone.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -23,15 +22,22 @@ pub fn outcome<T>(result: &anyhow::Result<T>, done: impl FnOnce(&T) -> String) -
 /// The windows that show notices.
 static WINDOWS: Mutex<Vec<UnboundedSender<Notice>>> = Mutex::new(Vec::new());
 
-/// How many changes to a cluster have not finished yet.
-static RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// The names of the clusters with changes that have not finished yet, once for
+/// each change.
+static RUNNING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Why Podscope does not end while a cluster is being changed.
 pub const BUSY: &str = "A change to a cluster is still running. Try again when it is done.";
 
 /// Whether a change to a cluster would be cut off if Podscope ended now.
 pub fn is_running() -> bool {
-    RUNNING.load(Ordering::Relaxed) > 0
+    !RUNNING.lock().unwrap().is_empty()
+}
+
+/// Whether one of these clusters is being changed.
+pub fn is_changing(clusters: &[String]) -> bool {
+    let running = RUNNING.lock().unwrap();
+    running.iter().any(|cluster| clusters.contains(cluster))
 }
 
 /// How long Podscope stays for a change after its last window is gone.
@@ -56,20 +62,23 @@ fn wait_for_changes(at_most: Duration) -> bool {
     true
 }
 
-/// Counts a change as running for as long as it exists.
-pub struct Running(());
+/// Counts a change to a cluster as running for as long as it exists.
+pub struct Running(String);
 
 impl Running {
-    #[allow(clippy::new_without_default)]
-    pub fn new() -> Self {
-        RUNNING.fetch_add(1, Ordering::Relaxed);
-        Self(())
+    /// `cluster` is the name of its context.
+    pub fn new(cluster: &str) -> Self {
+        RUNNING.lock().unwrap().push(cluster.to_string());
+        Self(cluster.to_string())
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        RUNNING.fetch_sub(1, Ordering::Relaxed);
+        let mut running = RUNNING.lock().unwrap();
+        if let Some(at) = running.iter().position(|cluster| *cluster == self.0) {
+            running.swap_remove(at);
+        }
     }
 }
 
@@ -100,7 +109,9 @@ mod tests {
 
     #[test]
     fn the_end_waits_for_a_change_but_not_forever() {
-        let running = Running::new();
+        let running = Running::new("busy");
+        assert!(is_changing(&["other".into(), "busy".into()]));
+        assert!(!is_changing(&["other".into()]));
         assert!(!wait_for_changes(Duration::from_millis(50)));
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));

@@ -62,6 +62,11 @@ pub struct Known {
 }
 
 impl Known {
+    /// Without the file, everything counts as read-only.
+    pub fn is_readable(&self) -> bool {
+        self.file.is_some()
+    }
+
     pub fn of(&self, server: &str) -> Lock {
         let server = address(server);
         if self.open_for_now.contains(&server) {
@@ -97,14 +102,28 @@ impl Locks {
     /// Like [`Locks::of`], but up to half a second old. For drawing, which asks
     /// many times in a row.
     pub fn drawn(&self, server: &str) -> Lock {
+        self.with_drawn(|known| known.of(server))
+    }
+
+    /// Like [`Locks::drawn`], or `None` if the cluster is only locked because
+    /// the file cannot be read. That can be over in a moment.
+    pub fn if_known(&self, server: &str) -> Option<Lock> {
+        self.with_drawn(|known| {
+            let lock = known.of(server);
+            (known.is_readable() || !lock.is_read_only()).then_some(lock)
+        })
+    }
+
+    fn with_drawn<T>(&self, look: impl FnOnce(&Known) -> T) -> T {
         let mut drawn = self.drawn.lock().unwrap();
+        let is_new = |at: &Instant| at.elapsed() < Duration::from_millis(500);
         match &*drawn {
-            Some((at, known)) if at.elapsed() < Duration::from_millis(500) => known.of(server),
+            Some((at, known)) if is_new(at) => look(known),
             _ => {
                 let known = self.known();
-                let lock = known.of(server);
+                let seen = look(&known);
                 *drawn = Some((Instant::now(), known));
-                lock
+                seen
             }
         }
     }
@@ -135,10 +154,16 @@ impl Locks {
             return Ok(());
         }
         let _writing = self.writing.lock().unwrap();
-        let mut file = self.read().unwrap_or_else(|_| File {
-            all_others: true,
-            ..File::default()
-        });
+        let mut file = match self.read() {
+            Ok(file) => file,
+            // What it said is lost.
+            Err(e) if is_broken(&e) => File {
+                all_others: true,
+                ..File::default()
+            },
+            // The file may well be fine, and another program is using it.
+            Err(e) => return Err(e),
+        };
         let is_read_only = lock.is_read_only();
         if is_read_only == file.all_others {
             file.read_only.remove(&server);
@@ -177,13 +202,21 @@ impl Locks {
     }
 }
 
-/// Another Podscope can be replacing the file right now, which Windows reports
-/// as an error.
+/// Whether the file could be read, but makes no sense.
+fn is_broken(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+    )
+}
+
+/// Another program can have the file open right now, or another Podscope can be
+/// replacing it. Windows reports both as errors, of several kinds.
 fn read_shared(path: &Path) -> io::Result<String> {
     let mut tries = 0;
     loop {
         match std::fs::read_to_string(path) {
-            Err(e) if e.kind() == ErrorKind::PermissionDenied && tries < 5 => {
+            Err(e) if e.kind() != ErrorKind::NotFound && !is_broken(&e) && tries < 5 => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -334,6 +367,29 @@ mod tests {
         assert!(locks.set(HOME, Lock::Open).is_err());
         assert_eq!(locks.of(HOME), Lock::ReadOnly);
         assert!(Locks::new(None).set(HOME, Lock::ReadOnly).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_another_program_uses_is_not_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let place = Place::new("in-use");
+        place.locks().set(WORK, Lock::ReadOnly).unwrap();
+        let exclusive = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(place.file())
+            .unwrap();
+        let locks = place.locks();
+        // Nothing changes meanwhile, but nobody knows that it is locked.
+        assert_eq!(locks.of(HOME), Lock::ReadOnly);
+        assert_eq!(locks.if_known(HOME), None);
+        assert!(locks.set(HOME, Lock::ReadOnly).is_err());
+        drop(exclusive);
+        let locks = place.locks();
+        assert_eq!(locks.if_known(HOME), Some(Lock::Open));
+        assert_eq!(locks.if_known(WORK), Some(Lock::ReadOnly));
     }
 
     #[test]

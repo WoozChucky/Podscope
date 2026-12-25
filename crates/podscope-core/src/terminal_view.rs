@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::{self, UnboundedSender};
 use k8s_openapi::api::core::v1::Pod;
@@ -335,8 +335,19 @@ impl TerminalView {
 
 /// Ends when nothing may change the cluster any more, whichever Podscope that
 /// was decided in.
+///
+/// New changes are refused at once when the locks cannot be read. What runs goes
+/// on for a while, because another program may only hold the file for a moment.
 pub(crate) async fn until_read_only(server: &str) {
-    while !locks().drawn(server).is_read_only() {
+    const PATIENCE: Duration = Duration::from_secs(10);
+    let mut unknown = None;
+    loop {
+        match locks().if_known(server) {
+            Some(lock) if lock.is_read_only() => return,
+            Some(_) => unknown = None,
+            None if unknown.get_or_insert_with(Instant::now).elapsed() >= PATIENCE => return,
+            None => {}
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }

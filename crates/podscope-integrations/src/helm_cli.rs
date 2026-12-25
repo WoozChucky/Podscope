@@ -11,8 +11,9 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use podscope_kube::ContextInfo;
+use podscope_settings::locks::is_same_server;
 use serde::Deserialize;
 
 /// One line of `helm repo list -o json`.
@@ -169,11 +170,47 @@ fn is_change(args: &[&str]) -> bool {
     !matches!(args.first(), Some(&("get" | "history"))) && !args.contains(&"--dry-run")
 }
 
-/// Run a helm command that talks to a cluster. Nothing is changed in one that is
-/// read-only in Podscope.
+/// Whether a test runs, which has no kubeconfig.
+fn is_pretended() -> bool {
+    #[cfg(feature = "test-support")]
+    return helm_path().is_some_and(|exe| exe.as_os_str() == PRETENDED);
+    #[cfg(not(feature = "test-support"))]
+    false
+}
+
+/// Fails if helm would use another cluster than the one Podscope is connected
+/// to. It only gets the name of the context, and reads the kubeconfig itself.
+fn check_cluster(context: &ContextInfo, is_change: bool) -> Result<()> {
+    let name = &context.name;
+    let Some(connected) = &context.server else {
+        ensure!(!is_change, "It is not known which cluster {name} is.");
+        return Ok(());
+    };
+    match podscope_kube::server_of(context) {
+        Ok(Some(now)) => ensure!(
+            is_same_server(&now, connected),
+            "{name} leads to another cluster since the kubeconfig changed, so Podscope did not run Helm. Close the cluster and open it again."
+        ),
+        Ok(None) => ensure!(
+            !is_change,
+            "The kubeconfig does not say any more which cluster {name} is."
+        ),
+        Err(e) if is_change => return Err(e),
+        // Helm says what is wrong.
+        Err(_) => {}
+    }
+    Ok(())
+}
+
+/// Run a helm command that talks to a cluster, whose server has to be that of
+/// the connection. Nothing is changed in one that is read-only in Podscope.
 async fn run_on(context: &ContextInfo, args: &[&str]) -> Result<String> {
-    if is_change(args) {
+    let is_change = is_change(args);
+    if is_change {
         podscope_kube::lock::check(context.server.as_deref().unwrap_or_default())?;
+    }
+    if !is_pretended() {
+        check_cluster(context, is_change)?;
     }
     let options = cluster_options(context);
     let all: Vec<&str> = args
@@ -466,6 +503,38 @@ mod tests {
         assert!(!is_change(&["get", "values", "web"]));
         assert!(!is_change(&["history", "web"]));
         assert!(!is_change(&["upgrade", "web", "a/b", "--dry-run"]));
+    }
+
+    #[test]
+    fn helm_only_runs_on_the_cluster_that_is_open() {
+        let file = format!("podscope-helm-{}.yaml", std::process::id());
+        let file = std::env::temp_dir().join(file);
+        let leads_to = |server: &str| {
+            let text = format!(
+                "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster: {{server: \"{server}\"}}\ncontexts:\n- name: main\n  context: {{cluster: c, user: u}}\n"
+            );
+            std::fs::write(&file, text).unwrap();
+        };
+        let mut context = ContextInfo {
+            name: "main".into(),
+            namespace: None,
+            server: Some("https://test.example/".into()),
+            source: Some(file.clone()),
+            file: file.clone(),
+        };
+        leads_to("https://test.example");
+        assert!(check_cluster(&context, true).is_ok());
+        // Another program changed the file meanwhile.
+        leads_to("https://production.example");
+        for is_change in [true, false] {
+            let error = check_cluster(&context, is_change).unwrap_err();
+            assert!(error.to_string().contains("another cluster"), "{error}");
+        }
+        context.name = "gone".into();
+        assert!(check_cluster(&context, true).is_err());
+        assert!(check_cluster(&context, false).is_ok());
+        std::fs::remove_file(&file).unwrap();
+        assert!(check_cluster(&context, true).is_err());
     }
 
     #[test]

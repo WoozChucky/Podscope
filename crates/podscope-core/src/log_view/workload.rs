@@ -6,7 +6,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::{stream, StreamExt};
 use k8s_openapi::api::core::v1::Pod;
@@ -28,6 +28,10 @@ const MAX_STREAMS: usize = 40;
 const MIN_TAIL: i64 = 50;
 /// A container that does not answer by then does not hold up the others.
 const LOAD_TIME: Duration = Duration::from_secs(5);
+/// The same without *Follow*, when no stream brings the lines later.
+const LOAD_TIME_ALONE: Duration = Duration::from_secs(30);
+/// A stream that was open for so long did not fail.
+const STEADY: Duration = Duration::from_secs(60);
 /// How often a log that is over is asked for when that fails.
 const MAX_TRIES: u32 = 3;
 /// Errors that are shown at once.
@@ -55,6 +59,8 @@ struct Source {
     opening: u64,
     /// The stream that is open or about to be.
     open: Option<Open>,
+    /// Since when the stream that is open answers.
+    answers: Option<Instant>,
     /// The run of the container that was read last.
     last_run: Option<String>,
     /// The run that was read to its end.
@@ -255,6 +261,7 @@ impl Workload {
                     position: None,
                     opening: 0,
                     open: None,
+                    answers: None,
                     last_run: None,
                     read: None,
                     failures: 0,
@@ -601,11 +608,15 @@ impl LogView {
             return self.loaded(Vec::new(), cx);
         }
         workload.is_loading = true;
+        let time = match workload.is_following {
+            true => LOAD_TIME,
+            false => LOAD_TIME_ALONE,
+        };
         cx.start(LOAD, move |out| async move {
             let api = &api;
             let loads = readings.into_iter().map(|(opening, reading)| async move {
                 let source = reading.label.source;
-                let read = tokio::time::timeout(LOAD_TIME, reading.read(api));
+                let read = tokio::time::timeout(time, reading.read(api));
                 Loaded {
                     source,
                     opening,
@@ -681,8 +692,10 @@ impl LogView {
         let (wanted, _) = workload.wanted(container.as_ref());
         let numbers: HashSet<usize> = wanted.iter().map(|(source, _)| *source).collect();
         for (number, source) in workload.sources.iter_mut().enumerate() {
-            // The last lines of a Pod that is gone may still be on their way.
-            if source.open.is_some() && !source.is_gone && !numbers.contains(&number) {
+            // The last lines of a Pod that is gone may still be on their way. A
+            // stream that is yet to begin would find the next Pod of that name.
+            let is_ending = source.is_gone && source.answers.is_some();
+            if source.open.is_some() && !is_ending && !numbers.contains(&number) {
                 source.open = None;
                 source.opening += 1;
                 source.error = None;
@@ -700,6 +713,7 @@ impl LogView {
                 source.last_run = Some(open.run.clone());
             }
             source.open = Some(open);
+            source.answers = None;
             let (opening, pause) = (source.opening, pause_after(source.failures));
             // What was missed is read in full, up to what the view can keep.
             let (tail, position) = match source.position.clone() {
@@ -736,6 +750,7 @@ impl LogView {
             let position = source.position.get_or_insert_default();
             position.go_on(batch.position);
             let Some(end) = batch.end else {
+                source.answers.get_or_insert_with(Instant::now);
                 source.error = None;
                 continue;
             };
@@ -743,6 +758,10 @@ impl LogView {
             let Some(open) = source.open.take() else {
                 continue;
             };
+            let answers = source.answers.take();
+            if answers.is_some_and(|since| since.elapsed() >= STEADY) {
+                source.failures = 0;
+            }
             let failed = end.is_err();
             source.failures += 1;
             // The first one can be a connection that broke off, or a container
@@ -1092,6 +1111,37 @@ mod tests {
             is_gone: false,
         };
         assert_eq!(view.pods(), [there]);
+    }
+
+    #[test]
+    fn a_stream_never_goes_on_with_the_next_pod_of_that_name() {
+        let restart = |view: &mut LogView| {
+            let mut pods = view.workload().unwrap().pods.clone().unwrap();
+            pods[0].uid = "another".into();
+            send(view, M::Pods(Ok(pods)));
+            view.workload().unwrap().sources[0].open.is_some()
+        };
+        // This one waits to be opened again, by the name of the Pod.
+        let mut waiting = view(&[("db-0", WEB)], &[]);
+        assert_eq!(end(&mut waiting, "db-0", Ok(())).started(), [STREAM]);
+        assert!(!restart(&mut waiting));
+        // This one has the last lines of the old Pod.
+        let mut open = view(&[("db-0", WEB)], &[]);
+        add(&mut open, &[("db-0/web", &[(1, "a")])]);
+        assert!(restart(&mut open));
+    }
+
+    #[test]
+    fn a_quiet_stream_that_was_open_for_long_did_not_fail() {
+        let mut view = view(&[("web-1", WEB)], &[]);
+        for _ in 0..4 {
+            end(&mut view, "web-1", Ok(()));
+        }
+        assert_eq!(source(&view, "web-1").failures, 4);
+        let long_ago = Instant::now().checked_sub(STEADY).unwrap();
+        view.workload_mut().unwrap().sources[0].answers = Some(long_ago);
+        end(&mut view, "web-1", Ok(()));
+        assert_eq!(source(&view, "web-1").failures, 1);
     }
 
     #[test]

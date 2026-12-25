@@ -378,7 +378,7 @@ fn podscope_does_not_end_during_a_change_to_a_cluster(cx: &mut TestAppContext) {
     let all = Opened::new(cx);
     all.click(cx, "version");
     all.click(cx, "web");
-    let running = Running::new();
+    let running = Running::new("dev");
     // A restart would panic in a test.
     all.click(cx, "restart");
     all.act(cx, |window, _| {

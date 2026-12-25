@@ -277,8 +277,9 @@ fn the_copy_dialog_asks_before_it_replaces_something(cx: &mut TestAppContext) {
         let question = Question {
             text: "It exists already.\nThe copy takes its place.".into(),
             agree: "Replace",
+            replaces: None,
         };
-        CopyMessage::Checked(request.clone(), Ok(Some(question)))
+        CopyMessage::Checked(Box::new(request.clone()), Ok(Some(question)))
     };
     give(cx, &form, ask());
     assert!(is_there(test.window, cx, "copy-question"));

@@ -117,8 +117,8 @@ impl<T: Model + ?Sized> Context<T> {
         describe: impl FnOnce(&Result<R>) -> (bool, String) + Send + 'static,
         message: impl FnOnce(Result<R>) -> T::Message + Send + 'static,
     ) {
+        let running = notice::Running::new(cluster);
         let cluster = cluster.to_string();
-        let running = notice::Running::new();
         self.effects.push(Effect::Finish(Box::new(move |out| {
             Box::pin(async move {
                 let result = tokio::spawn(work).await;

@@ -11,11 +11,11 @@ use gpui_kit::component::{ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use podscope_core::interface::{self, Interface};
-use podscope_core::links;
 use podscope_core::page::Page;
 use podscope_core::update_view::{
     self, Interfaces, Offer, State, UpdateMessage as U, UpdateRequest, Updates,
 };
+use podscope_core::{copy_files, debug_container, links};
 
 use crate::dialogs::{text, Modal};
 use crate::frame::Main;
@@ -31,6 +31,9 @@ pub fn updates(model: Updates, main: &Main, cx: &mut App) -> Update {
     let on_request = move |updates: &mut Part<Updates>, request, cx: &mut Context<_>| match request
     {
         UpdateRequest::Install(installer) => {
+            // The installer ends Podscope at once.
+            debug_container::end_all();
+            copy_files::end_copies_from_pods();
             if let Some(problem) = installer.run() {
                 updates.send(U::Failed(problem), cx);
             }

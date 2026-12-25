@@ -127,7 +127,7 @@ pub fn download_text(percent: Option<u64>) -> String {
 
 /// What installing an update does.
 pub fn install_text() -> String {
-    format!("You have {}. Podscope closes to install the update and starts again. Terminals and port forwards end.", updates::VERSION)
+    format!("You have {}. Podscope closes to install the update and starts again. Terminals, port forwards and copies from Pods end.", updates::VERSION)
 }
 
 /// The update that was found, for its texts and buttons.

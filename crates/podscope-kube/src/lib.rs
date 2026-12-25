@@ -217,6 +217,15 @@ fn kubeconfig_of(
     }
 }
 
+/// The API server that a context leads to right now, if any. The files can have
+/// changed since they were listed.
+pub fn server_of(context: &ContextInfo) -> Result<Option<String>> {
+    let all = kubeconfig_of(context, &default_files())?;
+    let contexts = contexts_of(&all, &all, None, &context.file).into_iter();
+    let mut same = contexts.filter(|other| other.name == context.name);
+    Ok(same.next().and_then(|context| context.server))
+}
+
 /// A client that repeats what is safe to repeat, and that does not change a
 /// cluster that is read-only in Podscope.
 pub fn client_for(mut config: kube::Config) -> Result<Client, kube::Error> {

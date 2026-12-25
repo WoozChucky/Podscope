@@ -13,11 +13,24 @@ use tower::{BoxError, Layer, Service};
 
 /// The error of a change to a cluster that is read-only.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ReadOnly;
+pub enum ReadOnly {
+    /// The user decided that.
+    Locked,
+    /// It cannot be read what the user decided.
+    Unknown,
+}
 
 impl std::fmt::Display for ReadOnly {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("The cluster is read-only in Podscope, which refused this change.")
+        // The web view has no switch, so this has to say where there is one.
+        let why = match self {
+            Self::Locked => "The cluster is read-only in Podscope, which refused this change.",
+            Self::Unknown => {
+                "Podscope cannot read which clusters are read-only, so it refused this change."
+            }
+        };
+        let how = "The lock at the bottom left of the native interface can allow changes.";
+        write!(f, "{why} {how}")
     }
 }
 
@@ -25,9 +38,11 @@ impl std::error::Error for ReadOnly {}
 
 /// Whether the cluster with this API server may be changed right now.
 pub fn check(server: &str) -> Result<(), ReadOnly> {
-    match locks().of(server).is_read_only() {
-        true => Err(ReadOnly),
+    let known = locks().known();
+    match known.of(server).is_read_only() {
         false => Ok(()),
+        true if known.is_readable() => Err(ReadOnly::Locked),
+        true => Err(ReadOnly::Unknown),
     }
 }
 

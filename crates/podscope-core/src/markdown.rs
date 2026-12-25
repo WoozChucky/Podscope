@@ -4,7 +4,7 @@
 //!
 //! Deliberately small. It covers what the models emit and never panics on malformed input.
 
-use url::Url;
+use url::{Position, Url};
 
 /// A piece of a line that looks the same from start to end.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -15,7 +15,8 @@ pub struct Span {
     pub code: bool,
     /// The address that a click opens: always http or https.
     pub link: Option<String>,
-    /// Says where the link before it leads. The author did not write this.
+    /// Says where the link before it leads: its host, or all of the address if
+    /// the text is another one. The author did not write this.
     pub is_host: bool,
 }
 
@@ -23,7 +24,7 @@ pub struct Span {
 /// addresses. Marks without an end stay text.
 ///
 /// What an AI writes is not to be trusted, so a link whose text hides its
-/// address is followed by the name of the host.
+/// address is followed by where it leads.
 pub fn parse_inline(s: &str) -> Vec<Span> {
     let mut out = Vec::new();
     walk(s, &Span::default(), &mut out);
@@ -92,18 +93,39 @@ fn push_link(text: &str, url: &Url, look: &Span, out: &mut Vec<Span>) {
         link: Some(url.to_string()),
         ..look.clone()
     };
-    let text = match text.trim() {
-        "" => url.as_str(),
-        text => text,
-    };
-    walk(text, &look, out);
+    let mut spans = Vec::new();
+    match text.trim() {
+        "" => push(&mut spans, &look, url.as_str()),
+        // Marks in an address belong to it.
+        text if address(text).is_some() => push(&mut spans, &look, text),
+        text => walk(text, &look, &mut spans),
+    }
+    let seen: String = spans.iter().map(|span| span.text.as_str()).collect();
+    out.append(&mut spans);
     let host = url.host_str().unwrap_or_default();
-    let shown = address(text);
-    let is_shown = text == host || shown.is_some_and(|shown| shown.host_str() == Some(host));
-    if !is_shown {
-        look.is_host = true;
+    let claimed = claimed(&seen, host);
+    let is_other = claimed.as_ref().is_some_and(|claimed| {
+        // Without a scheme, the text does not claim one.
+        let has_other_scheme = seen.contains("://") && claimed.scheme() != url.scheme();
+        has_other_scheme || claimed[Position::BeforeHost..] != url[Position::BeforeHost..]
+    });
+    // Letters that only look like others are written out in the host.
+    let names_host = seen.to_ascii_lowercase().contains(host);
+    look.is_host = true;
+    if is_other && seen != host {
+        push(out, &look, &format!(" ({url})"));
+    } else if claimed.is_none() || !names_host {
         push(out, &look, &format!(" ({host})"));
     }
+}
+
+/// The address that the text of a link to `host` seems to be. The scheme can be
+/// missing.
+fn claimed(text: &str, host: &str) -> Option<Url> {
+    let has_host = text.to_ascii_lowercase().starts_with(host);
+    let is_one = has_host && !text.contains(char::is_whitespace);
+    let whole = || address(&format!("https://{text}")).filter(|_| is_one);
+    address(text).or_else(whole)
 }
 
 /// The text and the address of the link at the start of `s`, and its length.
@@ -505,9 +527,38 @@ mod tests {
             seen("[https://kubernetes.io](https://evil.example)"),
             [
                 to("https://kubernetes.io", "", evil),
-                to(" (evil.example)", "h", evil)
+                to(" (https://evil.example/)", "h", evil)
             ]
         );
+        // Also on the same host.
+        let evil_path = "https://github.com/evil/tool";
+        for text in [
+            "https://github.com/kubernetes/kubernetes",
+            "github.com/kubernetes/kubernetes",
+            "http://github.com/evil/tool",
+        ] {
+            let more = format!(" ({evil_path})");
+            assert_eq!(
+                seen(&format!("[{text}]({evil_path})")),
+                [to(text, "", evil_path), to(&more, "h", evil_path)]
+            );
+        }
+        for text in [evil_path, "github.com/evil/tool"] {
+            let link = format!("[{text}]({evil_path})");
+            assert_eq!(seen(&link), [to(text, "", evil_path)]);
+        }
+        let docs = "https://kubernetes.io/docs";
+        let link = format!("[kubernetes.io]({docs})");
+        assert_eq!(seen(&link), [to("kubernetes.io", "", docs)]);
+        // The third letter from the end of the name is Cyrillic.
+        let alike = "https://kubern\u{435}tes.io/";
+        let real = address(alike).unwrap();
+        let host = format!(" ({})", real.host_str().unwrap());
+        assert!(host.contains("xn--"));
+        for s in [alike.to_string(), format!("[{alike}]({alike})")] {
+            let expected = [to(alike, "", real.as_str()), to(&host, "h", real.as_str())];
+            assert_eq!(seen(&s), expected, "{s}");
+        }
         assert_eq!(
             seen("![x](https://evil.example)"),
             [to("x", "", evil), to(" (evil.example)", "h", evil)]
@@ -526,6 +577,9 @@ mod tests {
             let expected = [text(before, ""), to(url, "", url), text(after, "")];
             assert_eq!(seen(&s), expected, "{s}");
         }
+        let marks = "https://a.example/*x*/`y`";
+        let marks_up_to = "https://a.example/*x*/";
+        assert_eq!(seen(marks)[0], to(marks_up_to, "", marks_up_to));
         let bold = seen("**https://a.example/b**");
         assert_eq!(
             bold,

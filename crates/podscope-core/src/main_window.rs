@@ -828,6 +828,17 @@ impl MainWindow {
         }));
     }
 
+    /// The names of all contexts that lead to this API server.
+    fn names_of(&self, server: &str) -> Vec<String> {
+        let listed = self.contexts.iter().map(|context| &context.name);
+        let open = self.tabs.iter().map(|tab| &tab.context);
+        let is_same = |name: &&String| {
+            let of_it = self.server(name);
+            of_it.is_some_and(|of_it| is_same_server(of_it, server))
+        };
+        listed.chain(open).filter(is_same).cloned().collect()
+    }
+
     fn set_lock(&mut self, lock: Lock, cx: &mut Cx) {
         let Some(Dialog::Lock(dialog)) = &mut self.dialog else {
             return;
@@ -837,13 +848,14 @@ impl MainWindow {
         }
         (dialog.error, dialog.is_busy) = (None, true);
         let server = dialog.server.clone();
+        let names = self.names_of(&server);
         cx.start(LOCK, move |out| async move {
             // These can take long, and the user agreed to it.
             if lock.is_read_only() {
                 copy::stop_on(&server);
             }
             // Half of a change can be worse than all of it.
-            while lock.is_read_only() && notice::is_running() {
+            while lock.is_read_only() && notice::is_changing(&names) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             let saved = blocking(move || locks().set(&server, lock)).await;

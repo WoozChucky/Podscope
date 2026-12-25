@@ -3,12 +3,12 @@
 //! [`podscope_kube::copy`].
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use kube::Client;
-use podscope_kube::copy::{self, clean_path, name_here, Copied, CopyInfo, CopyRequest, Way};
+use podscope_kube::copy::{self, clean_path, name_here, Copied, CopyInfo, CopyRequest, There, Way};
 use podscope_kube::debug;
 use serde_json::Value;
 
@@ -127,9 +127,12 @@ fn describe(request: &CopyRequest, result: &Result<Copied>) -> (bool, String) {
         text += &format!(" Left out: {}.", left_out.join(", "));
     }
     if copied.has_changed {
-        text += " Some files changed while they were read, so they can lack their latest lines.";
+        text += " Some files changed or were deleted while they were read, so the copy can lack them or their latest lines.";
     }
-    (true, text)
+    if copied.is_unconfirmed {
+        text += " The cluster did not confirm that all of it arrived, as Kubernetes before 1.30 never does, so look at it there.";
+    }
+    (!copied.is_unconfirmed, text)
 }
 
 /// Copies whatever becomes of the form, and tells how it ended.
@@ -138,7 +141,7 @@ fn describe(request: &CopyRequest, result: &Result<Copied>) -> (bool, String) {
 /// result never goes to the form, which is about to close and could lose it.
 fn copy_to_the_end(client: Client, request: CopyRequest) {
     let is_change = matches!(request.way, Way::ToPod { .. });
-    let running = is_change.then(notice::Running::new);
+    let running = is_change.then(|| notice::Running::new(&request.cluster));
     model::handle().spawn(async move {
         let server = request.server.clone();
         // The lock can also be set by another Podscope.
@@ -152,6 +155,16 @@ fn copy_to_the_end(client: Client, request: CopyRequest) {
         notice::show(ok, format!("{}: {text}", request.cluster));
         drop(running);
     });
+}
+
+/// Said once before Podscope closes and with it ends a copy to this PC.
+pub const ENDS_COPY: &str =
+    "Files are still being copied from a Pod. Close Podscope again to stop that.";
+
+/// Whether something is still being copied to this PC.
+pub fn is_copying_here() -> bool {
+    let mut copies = copy::list().into_iter();
+    copies.any(|copy| !copy.is_stopping && matches!(copy.request.way, Way::FromPod { .. }))
 }
 
 /// How long the end of Podscope waits for copies that clean up.
@@ -209,6 +222,8 @@ pub struct Question {
     pub text: String,
     /// What the button says that agrees.
     pub agree: &'static str,
+    /// What is lost on this PC then.
+    pub replaces: Option<There>,
 }
 
 /// The form for a copy.
@@ -239,7 +254,7 @@ pub enum CopyMessage {
     Here(String),
     Copy,
     /// The files on this PC were looked at.
-    Checked(CopyRequest, Result<Option<Question>, String>),
+    Checked(Box<CopyRequest>, Result<Option<Question>, String>),
     Agree,
     Back,
     Close,
@@ -248,6 +263,17 @@ pub enum CopyMessage {
 #[derive(Debug, PartialEq)]
 pub enum CopyFormRequest {
     Close,
+}
+
+/// Whether a copy puts something in this place on this PC.
+fn goes_to(request: &CopyRequest, place: &Path) -> bool {
+    let Way::FromPod { path, folder, .. } = &request.way else {
+        return false;
+    };
+    let name = name_here(path, &request.pod);
+    // Windows does not tell upper from lower case.
+    let same = |name| folder.join(name).as_os_str().eq_ignore_ascii_case(place);
+    name.is_ok_and(same)
 }
 
 /// Looks at this PC before a copy. Returns what the user has to agree to.
@@ -268,7 +294,12 @@ fn check(request: &CopyRequest) -> Result<Option<Question>, String> {
                 request.cluster,
             );
             let agree = "Copy to the Pod";
-            return Ok(Some(Question { text, agree }));
+            let replaces = None;
+            return Ok(Some(Question {
+                text,
+                agree,
+                replaces,
+            }));
         }
         Way::FromPod { path, folder, .. } => (folder, path),
     };
@@ -276,11 +307,17 @@ fn check(request: &CopyRequest) -> Result<Option<Question>, String> {
         return Err(format!("There is no folder {}.", folder.display()));
     }
     let to = folder.join(name_here(path, &request.pod)?);
-    let Ok(there) = fs::symlink_metadata(&to) else {
+    if copy::list().iter().any(|copy| goes_to(&copy.request, &to)) {
+        return Err(format!(
+            "Another copy to {} is still running.",
+            to.display()
+        ));
+    }
+    let Some(there) = There::at(&to) else {
         return Ok(None);
     };
     let to = to.display();
-    let (what, agree) = match (there.is_symlink(), there.is_dir()) {
+    let (what, agree) = match (there.is_link, there.is_folder) {
         (true, _) => (
             "It is a link. The copy takes its place, and what it leads to stays.",
             "Replace",
@@ -294,6 +331,7 @@ fn check(request: &CopyRequest) -> Result<Option<Question>, String> {
     Ok(Some(Question {
         text: format!("{to} exists already.\n{what}"),
         agree,
+        replaces: Some(there),
     }))
 }
 
@@ -374,7 +412,7 @@ impl CopyForm {
                 Way::FromPod {
                     path: there,
                     folder: here,
-                    replace: false,
+                    replace: None,
                 }
             }
         };
@@ -441,7 +479,7 @@ impl Model for CopyForm {
                             (request, checked)
                         });
                         if let Ok((request, checked)) = checking.await {
-                            out.send(M::Checked(request, checked));
+                            out.send(M::Checked(Box::new(request), checked));
                         }
                     });
                 }
@@ -451,15 +489,15 @@ impl Model for CopyForm {
             M::Checked(request, checked) => {
                 self.busy = false;
                 match checked {
-                    Ok(None) => self.copy(request, cx),
-                    Ok(Some(question)) => self.asking = Some((request, question)),
+                    Ok(None) => self.copy(*request, cx),
+                    Ok(Some(question)) => self.asking = Some((*request, question)),
                     Err(e) => self.error = Some(e),
                 }
             }
             M::Agree => {
-                if let Some((mut request, _)) = self.asking.take() {
+                if let Some((mut request, question)) = self.asking.take() {
                     if let Way::FromPod { replace, .. } = &mut request.way {
-                        *replace = true;
+                        *replace = question.replaces;
                     }
                     self.copy(request, cx);
                 }
@@ -472,8 +510,6 @@ impl Model for CopyForm {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use podscope_kube::copy::LeftOut;
     use serde_json::json;
 
@@ -591,7 +627,7 @@ mod tests {
             way: Way::FromPod {
                 path: "/var/app".into(),
                 folder: folder.to_path_buf(),
-                replace: false,
+                replace: None,
             },
         }
     }
@@ -610,7 +646,8 @@ mod tests {
         assert!(check(&from_pod(&folder.0.join("nothing"))).is_err());
 
         let mut form = form();
-        let checked = || CopyMessage::Checked(request.clone(), Ok(Some(question.clone())));
+        let checked =
+            || CopyMessage::Checked(Box::new(request.clone()), Ok(Some(question.clone())));
         assert!(send(&mut form, checked()).take_requests().is_empty());
         assert_eq!(form.question(), Some(&question));
         // Enter in a field does not answer it.
@@ -653,11 +690,11 @@ mod tests {
     fn nothing_new_to_ask_starts_at_once() {
         let mut form = form();
         let request = from_pod(Path::new("x"));
-        let mut cx = send(&mut form, CopyMessage::Checked(request, Ok(None)));
+        let mut cx = send(&mut form, CopyMessage::Checked(Box::new(request), Ok(None)));
         assert_eq!(cx.take_requests(), [CopyFormRequest::Close]);
         let error = Err("There is no folder.".to_string());
         let request = from_pod(Path::new("x"));
-        let mut cx = send(&mut form, CopyMessage::Checked(request, error));
+        let mut cx = send(&mut form, CopyMessage::Checked(Box::new(request), error));
         assert!(cx.take_requests().is_empty() && form.error.is_some());
     }
 
@@ -669,6 +706,7 @@ mod tests {
             bytes: 3 * 1024 * 1024 / 2,
             left_out: LeftOut::default(),
             has_changed: false,
+            is_unconfirmed: false,
         };
         let (ok, text) = describe(&request, &Ok(copied));
         assert!(ok);
@@ -684,7 +722,10 @@ mod tests {
         let (_, text) = describe(&request, &Ok(copied));
         assert!(text.ends_with("Left out: 2 links, 1 name that is not allowed."));
         copied.has_changed = true;
-        assert!(describe(&request, &Ok(copied)).1.contains("changed while"));
+        assert!(describe(&request, &Ok(copied)).1.contains("deleted while"));
+        copied.is_unconfirmed = true;
+        let (ok, text) = describe(&request, &Ok(copied));
+        assert!(!ok && text.contains("did not confirm"), "{text}");
         let (ok, text) = describe(&request, &Err(anyhow::anyhow!("The copy was stopped.")));
         assert!(!ok && text.starts_with("Not copied: "), "{text}");
     }
@@ -720,6 +761,10 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(is_begun() && copy::list().iter().any(is_own));
+        assert!(is_copying_here());
+        // Two would replace what the other one brings.
+        let error = check(&request).unwrap_err();
+        assert!(error.contains("still running"), "{error}");
 
         end_copies_from_pods();
         assert!(!copy::list().iter().any(is_own));

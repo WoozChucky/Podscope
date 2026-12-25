@@ -12,14 +12,14 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, AttachParams};
 use kube::Client;
 use podscope_settings::locks::is_same_server;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 
 use crate::exec::{self, ExecProblem};
@@ -35,8 +35,8 @@ pub enum Way {
         path: String,
         /// The folder on this PC that it is put into.
         folder: PathBuf,
-        /// The user agreed to lose what is there under this name.
-        replace: bool,
+        /// What is there under this name, which the user agreed to lose.
+        replace: Option<There>,
     },
     ToPod {
         /// The file or folder on this PC.
@@ -45,6 +45,29 @@ pub enum Way {
         /// [`clean_path`].
         folder: String,
     },
+}
+
+/// What tells something on this PC from what took its place, or from itself
+/// before it changed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct There {
+    pub is_link: bool,
+    pub is_folder: bool,
+    created: Option<SystemTime>,
+    changed: Option<SystemTime>,
+}
+
+impl There {
+    /// `None` if there is nothing.
+    pub fn at(path: &Path) -> Option<Self> {
+        let there = fs::symlink_metadata(path).ok()?;
+        Some(Self {
+            is_link: there.is_symlink(),
+            is_folder: there.is_dir(),
+            created: there.created().ok(),
+            changed: there.modified().ok(),
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -77,8 +100,10 @@ pub struct Copied {
     pub files: u64,
     pub bytes: u64,
     pub left_out: LeftOut,
-    /// Files grew or changed while they were read, as logs do.
+    /// Files grew, changed or went away while they were read, as logs do.
     pub has_changed: bool,
+    /// The cluster did not say whether all of it arrived in the Pod.
+    pub is_unconfirmed: bool,
 }
 
 /// How far a copy is.
@@ -87,6 +112,7 @@ pub(crate) struct Progress {
     files: AtomicU64,
     bytes: AtomicU64,
     has_changed: AtomicBool,
+    is_unconfirmed: AtomicBool,
 }
 
 impl Progress {
@@ -274,7 +300,7 @@ pub async fn run(client: &Client, request: &CopyRequest) -> Result<Copied> {
             replace,
         } => {
             let name = name_here(path, &request.pod).map_err(|e| anyhow!(e))?;
-            let to = (folder.clone(), name, *replace);
+            let to = (folder.clone(), name, replace.clone());
             from_pod(client, request, path, to, &progress, stopped).await
         }
         Way::ToPod { source, folder } => {
@@ -286,6 +312,7 @@ pub async fn run(client: &Client, request: &CopyRequest) -> Result<Copied> {
         bytes: progress.bytes(),
         left_out,
         has_changed: progress.has_changed.load(Ordering::Relaxed),
+        is_unconfirmed: progress.is_unconfirmed.load(Ordering::Relaxed),
     })
 }
 
@@ -352,16 +379,64 @@ impl Write for Sending {
     }
 }
 
-/// What a program says about its problems, or the start of it.
-async fn complaints(mut from: impl AsyncRead + Unpin) -> String {
-    let (mut said, mut buffer) = (Vec::new(), [0; 1024]);
-    while let Ok(read @ 1..) = from.read(&mut buffer).await {
+/// What a program says about its problems.
+#[derive(Debug, Default)]
+struct Complaints {
+    /// The start of it.
+    text: String,
+    /// All of it is about files that changed while `tar` read them.
+    is_harmless: bool,
+}
+
+async fn complaints(from: impl AsyncRead + Unpin) -> Complaints {
+    /// No name in a container is longer than this.
+    const LONGEST: u64 = 16 * 1024;
+    let mut from = BufReader::new(from);
+    let (mut text, mut has_changed, mut is_harmless) = (String::new(), false, true);
+    loop {
+        let mut line = Vec::new();
         // The rest is read too, so that the program does not wait.
-        if said.len() < 64 * 1024 {
-            said.extend_from_slice(&buffer[..read]);
+        match (&mut from).take(LONGEST).read_until(b'\n', &mut line).await {
+            Ok(1..) => {}
+            _ => break,
+        }
+        let line = String::from_utf8_lossy(&line);
+        match kind_of(line.trim_end()) {
+            Complaint::Changed => has_changed = true,
+            Complaint::Nothing => {}
+            Complaint::Other => is_harmless = false,
+        }
+        if text.len() < 64 * 1024 {
+            text.push_str(&line);
         }
     }
-    String::from_utf8_lossy(&said).trim().to_string()
+    Complaints {
+        text: text.trim().to_string(),
+        is_harmless: is_harmless && has_changed,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Complaint {
+    /// A file grew, changed or went away while GNU `tar` read it. It then ends
+    /// with 1.
+    Changed,
+    /// Does not count as a problem for `tar` either.
+    Nothing,
+    /// Also a file that became shorter. It is filled up with zeros, which is not
+    /// the file any more.
+    Other,
+}
+
+fn kind_of(line: &str) -> Complaint {
+    let ends = |with: &str| line.ends_with(with);
+    if ends(": file changed as we read it") || ends(": File removed before we read it") {
+        Complaint::Changed
+    } else if line.is_empty() || ends(": socket ignored") {
+        Complaint::Nothing
+    } else {
+        Complaint::Other
+    }
 }
 
 /// How long to wait for the last words of a program that has ended.
@@ -371,7 +446,7 @@ const LAST_WORDS: Duration = Duration::from_secs(3);
 async fn explain(
     problem: ExecProblem,
     container: &str,
-    complaints: tokio::task::JoinHandle<String>,
+    complaints: tokio::task::JoinHandle<Complaints>,
 ) -> anyhow::Error {
     match problem {
         ExecProblem::Missing => anyhow!(
@@ -380,11 +455,11 @@ async fn explain(
         ),
         ExecProblem::NotStarted(why) => anyhow!("\"tar\" did not start: {}", printable(&why)),
         ExecProblem::Lost => anyhow!("The connection to the Pod was lost."),
-        ExecProblem::Code(code) => anyhow!(failed_with(code, &last_words(complaints).await)),
+        ExecProblem::Code(code) => anyhow!(failed_with(code, &last_words(complaints).await.text)),
     }
 }
 
-async fn last_words(complaints: tokio::task::JoinHandle<String>) -> String {
+async fn last_words(complaints: tokio::task::JoinHandle<Complaints>) -> Complaints {
     let said = tokio::time::timeout(LAST_WORDS, complaints).await;
     said.ok().and_then(Result::ok).unwrap_or_default()
 }
@@ -416,11 +491,18 @@ impl Partial {
 
     /// Gives the complete copy its name. What had that name before goes away as a
     /// whole, so that nothing is written into it or through links in it.
-    fn finish(self, to: &Path, replace: bool) -> Result<()> {
+    fn finish(self, to: &Path, replace: Option<&There>) -> Result<()> {
         let old = self.0.join("old");
-        let is_there = fs::symlink_metadata(to).is_ok();
+        let there = There::at(to);
+        let is_there = there.is_some();
         if is_there {
-            ensure!(replace, "{} exists by now.", to.display());
+            ensure!(replace.is_some(), "{} exists by now.", to.display());
+            // Nobody agreed to lose this.
+            ensure!(
+                replace == there.as_ref(),
+                "{} changed during the copy, so it was left as it is.",
+                to.display()
+            );
             fs::rename(to, &old).with_context(|| format!("Could not replace {}", to.display()))?;
         }
         if let Err(e) = fs::rename(self.content(), to) {
@@ -456,7 +538,7 @@ async fn from_pod(
     client: &Client,
     request: &CopyRequest,
     path: &str,
-    (folder, name, replace): (PathBuf, String, bool),
+    (folder, name, replace): (PathBuf, String, Option<There>),
     progress: &Arc<Progress>,
     stopped: watch::Receiver<bool>,
 ) -> Result<LeftOut> {
@@ -490,7 +572,7 @@ async fn from_pod(
     };
     blocking(move || {
         let left_out = result?;
-        partial.finish(&to, replace)?;
+        partial.finish(&to, replace.as_ref())?;
         Ok(left_out)
     })
     .await?
@@ -534,20 +616,12 @@ async fn receive(
         // The archive is whole, which the other side looks at too.
         Err(ExecProblem::Code(1)) => {
             let said = last_words(complaints).await;
-            ensure!(only_changed(&said), failed_with(1, &said));
+            ensure!(said.is_harmless, failed_with(1, &said.text));
             progress.has_changed.store(true, Ordering::Relaxed);
             Ok(Received::All)
         }
         Err(problem) => Err(explain(problem, &request.container, complaints).await),
     }
-}
-
-/// Whether GNU `tar` only complains about files that grew or changed while it
-/// read them. It then ends with 1. Those that became shorter are filled up with
-/// zeros, which is not the file any more.
-fn only_changed(said: &str) -> bool {
-    let has_changed = |line: &str| line.ends_with(": file changed as we read it");
-    !said.is_empty() && said.lines().all(has_changed)
 }
 
 // ----------------------------------------------------------- to the Pod ---
@@ -585,6 +659,7 @@ async fn to_pod(
         tokio::pin!(status);
 
         let (to, mut pieces) = mpsc::channel(PIECES);
+        let unconfirmed = &progress.is_unconfirmed;
         let progress = progress.clone();
         let packing = tokio::spawn(blocking(move || {
             let piece = Vec::new();
@@ -608,10 +683,15 @@ async fn to_pod(
             None => {
                 // Before `tar` hears that this is all.
                 let left_out = packing.await???;
-                // Before Kubernetes 1.30 this ends the whole connection, and then
-                // nobody says how `tar` ended. That counts as lost.
                 input.shutdown().await?;
-                (Some(left_out), status.await)
+                let status = status.await;
+                if status.is_none() {
+                    // Before Kubernetes 1.30 the end of the input ends the whole
+                    // connection, and then nobody says how `tar` ended.
+                    unconfirmed.store(true, Ordering::Relaxed);
+                    return Ok(left_out);
+                }
+                (Some(left_out), status)
             }
             Some(status) => {
                 // It does not have to read the empty end of the archive.
@@ -695,21 +775,28 @@ mod tests {
         assert_eq!(to, ["tar", "-xmof", "-", "-C", "/tmp"]);
     }
 
-    #[test]
-    fn a_log_that_grows_while_it_is_read_is_no_problem() {
-        let grew = "tar: ./app/a.log: file changed as we read it";
-        assert!(only_changed(grew) && only_changed(&format!("{grew}\n{grew}")));
+    #[tokio::test]
+    async fn files_that_change_while_they_are_read_are_no_problem() {
+        let is_harmless = async |said: &str| complaints(said.as_bytes()).await.is_harmless;
+        let grew = "tar: ./app/a.log: file changed as we read it\n";
+        let gone = "tar: ./app/b.log: File removed before we read it\n";
+        let socket = "tar: ./app/s: socket ignored\n";
+        for said in [grew, gone, &format!("{grew}{socket}{gone}")] {
+            assert!(is_harmless(said).await, "{said}");
+        }
+        // The one at the end counts, however much there is before it.
+        let many = grew.repeat(5000);
+        assert!(is_harmless(&many).await);
         for other in [
             "tar: ./app/a: File shrank by 9 bytes; padding with zeros",
             "tar: ./app/a: Cannot open: Permission denied",
-            "",
         ] {
-            assert!(!only_changed(other), "{other}");
-            assert!(
-                !only_changed(&format!("{grew}\n{other}\n{grew}")),
-                "{other}"
-            );
+            assert!(!is_harmless(&format!("{grew}{other}\n{grew}")).await);
+            assert!(!is_harmless(&format!("{many}{other}")).await, "{other}");
         }
+        // Something else made it fail.
+        assert!(!is_harmless("").await && !is_harmless(socket).await);
+        assert!(complaints(many.as_bytes()).await.text.len() < 70_000);
     }
 
     #[test]
@@ -755,7 +842,7 @@ mod tests {
         let to = folder.path().join("app");
         let partial = arrived(&folder);
         assert!(!to.exists());
-        partial.finish(&to, false).unwrap();
+        partial.finish(&to, None).unwrap();
         assert_eq!(names(folder.path()), ["app"]);
         assert_eq!(names(&to), ["a"]);
     }
@@ -774,11 +861,19 @@ mod tests {
         let to = folder.path().join("app");
         fs::create_dir(&to).unwrap();
         fs::write(to.join("old"), "old").unwrap();
-        assert!(arrived(&folder).finish(&to, false).is_err());
+        assert!(arrived(&folder).finish(&to, None).is_err());
         assert_eq!(names(folder.path()), ["app"]);
         assert_eq!(names(&to), ["old"]);
 
-        arrived(&folder).finish(&to, true).unwrap();
+        // Another one took its place since, which nobody agreed to lose.
+        let agreed = There::at(&to);
+        fs::remove_dir_all(&to).unwrap();
+        fs::write(&to, "another").unwrap();
+        assert!(arrived(&folder).finish(&to, agreed.as_ref()).is_err());
+        assert_eq!(fs::read_to_string(&to).unwrap(), "another");
+
+        let agreed = There::at(&to);
+        arrived(&folder).finish(&to, agreed.as_ref()).unwrap();
         assert_eq!(names(folder.path()), ["app"]);
         assert_eq!(names(&to), ["a"]);
     }
@@ -789,8 +884,9 @@ mod tests {
         fs::write(other.path().join("a"), "mine").unwrap();
         let to = folder.path().join("app");
         link(other.path(), &to);
-        assert!(arrived(&folder).finish(&to, false).is_err());
-        arrived(&folder).finish(&to, true).unwrap();
+        assert!(arrived(&folder).finish(&to, None).is_err());
+        let agreed = There::at(&to);
+        arrived(&folder).finish(&to, agreed.as_ref()).unwrap();
         // The link is gone, and what it led to is as it was.
         assert!(!fs::symlink_metadata(&to).unwrap().is_symlink());
         assert_eq!(fs::read_to_string(to.join("a")).unwrap(), "new");

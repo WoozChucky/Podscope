@@ -349,7 +349,7 @@ impl ChartForm {
     }
 
     fn load_current_values(&self, release: &Release, cx: &mut Context<Self>) {
-        let context = self.conn.context.clone();
+        let context = self.conn.connected_context();
         let (name, namespace) = (release.name.clone(), release.namespace.clone());
         cx.start("current values", move |out| async move {
             let values = user_values(&context, &name, &namespace).await;
@@ -471,7 +471,7 @@ impl ChartForm {
         self.applying = !dry_run;
         self.error = None;
         self.preview = None;
-        let context = self.conn.context.clone();
+        let context = self.conn.connected_context();
         let done = match is_upgrade {
             true => helm_view::upgraded_text(&request.release),
             false => helm_view::installed_text(&request.release),
@@ -635,7 +635,7 @@ impl RollbackForm {
     }
 
     fn load_history(&self, cx: &mut Context<Self>) {
-        let context = self.conn.context.clone();
+        let context = self.conn.connected_context();
         let (name, namespace) = (self.release.name.clone(), self.release.namespace.clone());
         cx.start("history", move |out| async move {
             let history = helm_cli::history(&context, &name, &namespace).await;
@@ -653,7 +653,7 @@ impl RollbackForm {
         };
         self.busy = true;
         self.error = None;
-        let (context, wait) = (self.conn.context.clone(), self.wait);
+        let (context, wait) = (self.conn.connected_context(), self.wait);
         let (name, namespace) = (self.release.name.clone(), self.release.namespace.clone());
         let done = helm_view::rolled_back_text(&name, revision);
         cx.finish(
@@ -755,7 +755,7 @@ impl UninstallForm {
     fn apply(&mut self, cx: &mut Context<Self>) {
         self.busy = true;
         self.error = None;
-        let context = self.conn.context.clone();
+        let context = self.conn.connected_context();
         let (name, namespace) = (self.release.name.clone(), self.release.namespace.clone());
         let done = helm_view::uninstalled_text(&name);
         cx.finish(

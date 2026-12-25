@@ -34,6 +34,15 @@ impl ClusterConn {
     pub fn is_read_only(&self) -> bool {
         locks().drawn(&self.server).is_read_only()
     }
+
+    /// The context with the server that this is connected to. The one that was
+    /// listed can be older.
+    pub fn connected_context(&self) -> Arc<ContextInfo> {
+        Arc::new(ContextInfo {
+            server: Some(self.server.clone()),
+            ..ContextInfo::clone(&self.context)
+        })
+    }
 }
 
 impl PartialEq for ClusterConn {

@@ -215,6 +215,24 @@ fn the_long_menu_of_a_pod_shows_its_last_command(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_dialog_from_the_menu_gives_the_focus_back_to_the_row(cx: &mut TestAppContext) {
+    let (window, ..) = table(cx, Page::Pods, many(3));
+    tab_to_rows(window, cx, "check-all");
+    assert_eq!(go(window, cx, "end"), "web-002");
+    act(window, cx, |window, cx| window.press("menu", cx));
+    act(window, cx, |window, cx| {
+        let item = window.within("popup-menu").find_by_label("Delete…");
+        let id = item.path().last().unwrap().clone();
+        window.within("popup-menu").click(id, cx);
+    });
+    act(window, cx, |window, _| {
+        assert_eq!(window.find_all_by_role(Role::Dialog).len(), 1);
+    });
+    act(window, cx, |window, cx| window.press("escape", cx));
+    assert_eq!(focused_row(window, cx).as_deref(), Some("web-002"));
+}
+
+#[gpui_kit::test]
 fn a_menu_stays_open_when_its_row_moves(cx: &mut TestAppContext) {
     let (window, table, _) = table(cx, Page::Pods, many(5));
     tab_to_rows(window, cx, "check-all");

@@ -8,7 +8,8 @@
 //!   long.
 //! - It names a reason: that front end did not come up.
 //! - It names none: the process was ended from outside, or it crashed. The user
-//!   may have ended it, so this counts only when it happens twice in a row.
+//!   may have ended it, so once this version of the front end has come up, this
+//!   counts only when it happens twice in a row.
 //!
 //! A note about a front end that did not come up stays until that one is tried
 //! again, which the user asks for, or a new version does.
@@ -27,7 +28,8 @@ use crate::updates::VERSION;
 /// How long a front end may take to draw something.
 const PATIENCE: Duration = Duration::from_secs(30);
 
-/// How many starts in a row have to end without a reason to count as one.
+/// How many starts in a row have to end without a reason to count as one, for a
+/// front end that has come up before.
 const TOO_MANY: u64 = 2;
 
 // ---------------------------------------------------------- the decision ---
@@ -49,6 +51,8 @@ struct Past {
     /// How long ago it was.
     age: Duration,
     state: State,
+    /// This front end has come up before, in this version.
+    has_drawn: bool,
 }
 
 impl Past {
@@ -62,6 +66,9 @@ impl Past {
             )),
             State::Ended(times) if *times >= TOO_MANY => {
                 Some(format!("It ended {times} times before it showed anything."))
+            }
+            State::Ended(_) if !self.has_drawn => {
+                Some("It ended before it showed anything.".to_string())
             }
             State::Running | State::Ended(_) => None,
         }
@@ -116,6 +123,7 @@ fn explain(failed: Interface, why: &str) -> String {
 struct Note {
     path: PathBuf,
     file: File,
+    interface: Interface,
     /// How many starts right before this one ended for no known reason.
     ended: u64,
     is_failed: bool,
@@ -135,6 +143,7 @@ impl Note {
         let mut note = Self {
             path,
             file,
+            interface,
             ended,
             is_failed: false,
             is_saved: false,
@@ -169,10 +178,31 @@ impl Note {
         self.is_failed && self.is_saved
     }
 
+    /// Remembers that this front end works.
+    fn drawn(self) {
+        if let Some(folder) = self.path.parent() {
+            // Without it, the next problem only counts sooner.
+            if !has_drawn(folder, self.interface) {
+                let _ = std::fs::write(proof(folder, self.interface), VERSION);
+            }
+        }
+        self.remove();
+    }
+
     fn remove(self) {
         // Still locked, so that no other start takes it for one that ended.
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// Says which version of a front end has come up.
+fn proof(folder: &Path, interface: Interface) -> PathBuf {
+    folder.join(format!("drawn-{}", interface.name()))
+}
+
+fn has_drawn(folder: &Path, interface: Interface) -> bool {
+    let version = std::fs::read_to_string(proof(folder, interface));
+    version.is_ok_and(|version| version == VERSION)
 }
 
 /// The notes in `folder`. Those of another version are thrown away: it may well
@@ -200,6 +230,7 @@ fn read_one(path: PathBuf) -> Option<(PathBuf, Past)> {
         interface,
         age,
         state,
+        has_drawn: has_drawn(path.parent()?, interface),
     };
     Some((path, past))
 }
@@ -303,7 +334,7 @@ pub fn begin(wanted: Interface, is_by_hand: bool) -> Choice {
 /// The front end has come up: something is to be seen.
 pub fn drawn() {
     if let Some(note) = note().take() {
-        note.remove();
+        note.drawn();
     }
 }
 
@@ -354,6 +385,7 @@ mod tests {
             interface,
             age: Duration::from_secs(seconds),
             state,
+            has_drawn: true,
         }
     }
 
@@ -400,6 +432,10 @@ mod tests {
         // Two windows that were ended together.
         let both = [3, 4].map(|age| past(Native, age, State::Ended(1)));
         assert_eq!(start(&both), (Native, false));
+        // One that never came up may never do.
+        let mut first = past(Native, 3, State::Ended(1));
+        first.has_drawn = false;
+        assert_eq!(start(&[first]), (Web, true));
     }
 
     #[test]
@@ -442,7 +478,7 @@ mod tests {
         let folder = Folder::new("states");
         let (_, note) = folder.begin(Native);
         assert_eq!(folder.states(), [(Native, State::Running)]);
-        note.remove();
+        note.drawn();
         assert!(folder.states().is_empty());
 
         // Dropping it is what the end of the process does.
@@ -455,6 +491,21 @@ mod tests {
         drop(note);
         let state = State::Failed("No graphics.".into());
         assert_eq!(folder.states(), [(Native, state)]);
+    }
+
+    #[test]
+    fn a_front_end_has_to_come_up_once_before_it_gets_a_second_chance() {
+        let folder = Folder::new("proof");
+        // A crash without a word.
+        drop(folder.begin(Native));
+        let (choice, note) = folder.begin(Native);
+        assert_eq!(choice.interface, Web);
+        note.drawn();
+        forget_in(&folder.0, Native);
+        folder.begin(Native).1.drawn();
+        assert!(folder.states().is_empty());
+        drop(folder.begin(Native));
+        assert_eq!(folder.begin(Native).0.interface, Native);
     }
 
     #[test]
@@ -488,6 +539,7 @@ mod tests {
     #[test]
     fn ended_starts_add_up_until_one_comes_up() {
         let folder = Folder::new("ended");
+        folder.begin(Native).1.drawn();
         drop(folder.begin(Native));
         let (choice, note) = folder.begin(Native);
         assert_eq!(choice.interface, Native);

@@ -1,5 +1,8 @@
 //! The window: clusters, navigator and page tabs around the page.
 
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use futures::StreamExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::notification::Notification;
@@ -8,6 +11,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use podscope_core::clipboard::copy;
 use podscope_core::clusters::PICK_FILES;
+use podscope_core::copy_files;
 use podscope_core::helm_releases::HelmMessage;
 use podscope_core::integration_table::{IntegrationMessage, IntegrationTable, Source};
 use podscope_core::k8s::ClusterConn;
@@ -313,8 +317,8 @@ impl Frame {
 
     /// Opens the pages that are to be seen now.
     fn main_changed(&mut self, main: Main, window: &mut Window, cx: &mut Context<Self>) {
-        // Without pages it still can have to tell how a change went.
-        if main.read(cx).model().is_done() && may_close(window, cx) {
+        // Without pages it still can have to tell how a change or a copy went.
+        if main.read(cx).model().is_done() && !ends_copy(cx) && may_close(window, cx) {
             window.remove_window();
             return;
         }
@@ -713,14 +717,30 @@ fn pick_kubeconfigs(cx: &mut Context<Part<MainWindow>>) {
 }
 
 /// Podscope ends with its last window, and with it a change to a cluster that is
-/// not done yet. The window stays to tell how that went.
+/// not done yet. The window stays to tell how that went. It also stays once for a
+/// copy to this PC, which the user may have forgotten.
 pub fn may_close(window: &mut Window, cx: &mut App) -> bool {
+    /// How long the user has to close it again.
+    const AGAIN: Duration = Duration::from_secs(15);
+    static WARNED: Mutex<Option<Instant>> = Mutex::new(None);
+
     let is_last = cx.windows().len() <= 1;
-    let cuts_off = is_last && notice::is_running();
-    if cuts_off {
-        window.push_notification(Notification::warning(notice::BUSY), cx);
-    }
-    !cuts_off
+    let mut warned = WARNED.lock().unwrap();
+    let why = if is_last && notice::is_running() {
+        notice::BUSY
+    } else if ends_copy(cx) && warned.is_none_or(|at| at.elapsed() > AGAIN) {
+        *warned = Some(Instant::now());
+        copy_files::ENDS_COPY
+    } else {
+        return true;
+    };
+    window.push_notification(Notification::warning(why), cx);
+    false
+}
+
+/// Whether the end of this window would end a copy to this PC.
+fn ends_copy(cx: &App) -> bool {
+    cx.windows().len() <= 1 && copy_files::is_copying_here()
 }
 
 /// Does what the tables ask for, and tells them what went wrong.
