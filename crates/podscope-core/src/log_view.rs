@@ -1,20 +1,32 @@
-//! The view of the logs of one Pod: which lines there are, and what is looked
-//! for in them.
+//! The view of the logs of one Pod or of all Pods of a workload: which lines
+//! there are, and what is looked for in them.
+
+mod sources;
+mod workload;
 
 use futures::StreamExt;
 use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
+use k8s_openapi::jiff::Timestamp;
 use kube::api::Api;
 use kube::Client;
 use regex::Regex;
 
 use crate::ansi;
-use crate::logs::{self, LogEvent, Match, Piece, SearchState};
+use crate::logs::{self, LogEvent, Match, Piece, Role, SearchState};
 use crate::model::{Context, Model, Out};
 use crate::selection::{word_at, Place, Selection};
+use sources::{Batch, LogPod};
+use workload::Workload;
+
+pub use workload::{Loaded, PodChoice};
 
 /// What is asked of the list to choose a container from.
 pub const CONTAINER_HINT: &str = "Container (all-container logs are combined in arrival order)";
 pub const ALL_CONTAINERS: &str = "All containers";
+/// What is asked of the list to choose a Pod from.
+pub const POD_HINT: &str = "Pod (the logs of all Pods are combined)";
+pub const ALL_PODS: &str = "All Pods";
 
 /// Lines that are read at once from streams that have many.
 const BATCH: usize = 1000;
@@ -23,10 +35,36 @@ const BATCH: usize = 1000;
 const STREAM: &str = "stream";
 const DOWNLOAD: &str = "download";
 
+/// Whose logs they are.
+enum Of {
+    /// The Pod with this name.
+    Pod(String),
+    Workload(Box<Workload>),
+}
+
+/// What is known of a line besides its text.
+#[derive(Clone, Copy)]
+pub struct About {
+    /// Where in the workload it is from.
+    source: Option<usize>,
+    /// Said by the view, not by a container.
+    is_note: bool,
+    at: Option<Timestamp>,
+    columns: usize,
+}
+
+/// A line of one of several Pods.
+pub struct Entry {
+    /// As it arrived, with its timestamp and the codes that carry the colors.
+    raw: String,
+    plain: String,
+    about: About,
+}
+
 pub struct LogView {
     client: Client,
     namespace: String,
-    pod: String,
+    of: Of,
     /// The container to show first, when the caller knows it.
     initial: Option<String>,
 
@@ -42,6 +80,7 @@ pub struct LogView {
     lines: Vec<String>,
     /// The same without them, to search in. No match can be inside a code.
     plain: Vec<String>,
+    about: Vec<About>,
     /// How many lines there were before the first one here.
     dropped: usize,
     /// The place of the longest line and its columns.
@@ -70,6 +109,8 @@ pub struct LogView {
 
 pub enum LogMessage {
     PickContainer(Option<String>),
+    /// One of the Pods of the workload, or `None` for all.
+    PickPod(Option<String>),
     Follow(bool),
     Timestamps(bool),
     Previous(bool),
@@ -96,6 +137,13 @@ pub enum LogMessage {
     Arrived(u64, Arrived),
     Ended(u64),
     Downloaded(String),
+
+    /// The Pods that the workload has now.
+    Pods(Result<Vec<LogPod>, String>),
+    /// The last lines of all of them.
+    Loaded(u64, Vec<Loaded>),
+    /// What their streams had since the last time.
+    Batches(u64, Vec<Batch>),
 }
 
 /// What the streams had at one time.
@@ -103,6 +151,7 @@ pub enum LogMessage {
 pub struct Arrived {
     lines: Vec<String>,
     plain: Vec<String>,
+    about: Vec<About>,
     /// The containers that failed, and why.
     errors: Vec<(String, String)>,
 }
@@ -114,13 +163,29 @@ impl Arrived {
             match line {
                 Ok(line) => {
                     let line = logs::shown_line(&container, line, all_containers, timestamps);
-                    arrived.plain.push(ansi::strip(&line));
-                    arrived.lines.push(line);
+                    let plain = ansi::strip(&line);
+                    let about = About {
+                        source: None,
+                        is_note: false,
+                        at: None,
+                        columns: logs::columns(&plain),
+                    };
+                    arrived.push(Entry {
+                        raw: line,
+                        plain,
+                        about,
+                    });
                 }
                 Err(e) => arrived.errors.push((container, e)),
             }
         }
         arrived
+    }
+
+    fn push(&mut self, entry: Entry) {
+        self.lines.push(entry.raw);
+        self.plain.push(entry.plain);
+        self.about.push(entry.about);
     }
 }
 
@@ -135,11 +200,28 @@ type Cx = Context<LogView>;
 use LogMessage as M;
 
 impl LogView {
+    /// The logs of one Pod.
     pub fn new(client: Client, namespace: &str, pod: &str, initial: Option<String>) -> Self {
+        Self::with(client, namespace, Of::Pod(pod.to_string()), initial)
+    }
+
+    /// The logs of the Pods that belong to a workload, also of those to come.
+    pub fn of_workload(
+        client: Client,
+        namespace: &str,
+        kind: &str,
+        name: &str,
+        pods: LabelSelector,
+    ) -> Self {
+        let workload = Workload::new(kind, name, pods);
+        Self::with(client, namespace, Of::Workload(Box::new(workload)), None)
+    }
+
+    fn with(client: Client, namespace: &str, of: Of, initial: Option<String>) -> Self {
         Self {
             client,
             namespace: namespace.to_string(),
-            pod: pod.to_string(),
+            of,
             container: initial.clone(),
             initial,
             containers: Vec::new(),
@@ -148,6 +230,7 @@ impl LogView {
             previous: false,
             lines: Vec::new(),
             plain: Vec::new(),
+            about: Vec::new(),
             dropped: 0,
             longest: None,
             version: 0,
@@ -189,10 +272,37 @@ impl LogView {
 
     /// The pieces to draw of one of the lines shown.
     pub fn pieces(&self, shown: usize) -> Vec<Piece> {
-        let raw = &self.lines[self.search.buffer_index(shown)];
+        let index = self.search.buffer_index(shown);
+        let (mut raw, about) = (self.lines[index].as_str(), &self.about[index]);
         let active = self.active_match().filter(|m| m.line_idx == shown);
         let active = active.map(|m| (m.start, m.end));
-        logs::layout_line(raw, self.timestamps, self.search.matches_on(shown), active)
+        let matches = self.search.matches_on(shown);
+        if about.is_note {
+            let mut pieces = logs::layout_line(raw, false, matches, active);
+            pieces.iter_mut().for_each(|piece| piece.role = Role::Note);
+            return pieces;
+        }
+        // Lines of several Pods always have it, to order them.
+        if about.source.is_some() && !self.timestamps {
+            raw = logs::without_ts(raw);
+        }
+        logs::layout_line_of(self.origin(index), raw, self.timestamps, matches, active)
+    }
+
+    /// The Pod that a line starts with, and the number of its color.
+    fn origin(&self, index: usize) -> Option<(&str, usize)> {
+        let About {
+            source, is_note, ..
+        } = self.about[index];
+        let workload = self.workload().filter(|_| !is_note)?;
+        workload.origin(source?)
+    }
+
+    /// The full name of the Pod that a shown line starts with, if there was only
+    /// room for a part of it.
+    pub fn cut_name(&self, shown: usize) -> Option<&str> {
+        let (name, _) = self.origin(self.search.buffer_index(shown))?;
+        (logs::short_name(name) != name).then_some(name)
     }
 
     /// The text of one of the lines shown, as it is drawn.
@@ -250,7 +360,16 @@ impl LogView {
         let marked = shown.filter_map(|shown| {
             let text = self.text(shown);
             let columns = selection.columns(self.line_number(shown), text.len())?;
-            text.get(columns).map(str::to_string)
+            let marked = text.get(columns.clone())?;
+            // Elsewhere, a name is of no use without its middle.
+            let full = self.cut_name(shown).filter(|_| columns.start == 0);
+            Some(match full {
+                Some(name) => match marked.strip_prefix(&logs::short_name(name)) {
+                    Some(rest) => format!("{name}{rest}"),
+                    None => marked.to_string(),
+                },
+                None => marked.to_string(),
+            })
         });
         let marked: Vec<_> = marked.collect();
         (!marked.is_empty()).then(|| marked.join("\n"))
@@ -275,6 +394,7 @@ impl LogView {
         self.dropped += self.lines.len();
         self.lines.clear();
         self.plain.clear();
+        self.about.clear();
         self.longest = None;
         self.selection = None;
         self.error = None;
@@ -284,22 +404,25 @@ impl LogView {
 
     /// Starts the stream again with the options there are now.
     fn restart(&mut self, cx: &mut Cx) {
+        let Of::Pod(pod) = &self.of else {
+            return self.restart_workload(cx);
+        };
+        let pod = pod.clone();
         self.clear();
         self.errors.clear();
         self.run += 1;
         let run = self.run;
         if !self.containers.is_empty() {
-            return self.stream(cx);
+            return self.stream(pod, cx);
         }
         let (client, namespace) = (self.client.clone(), self.namespace.clone());
-        let pod = self.pod.clone();
         cx.start(STREAM, move |out| async move {
             let found = logs::fetch_log_containers(&client, &namespace, &pod).await;
             out.send(M::Containers(run, found));
         });
     }
 
-    fn stream(&mut self, cx: &mut Cx) {
+    fn stream(&mut self, pod: String, cx: &mut Cx) {
         let containers = self.selected_containers();
         if containers.is_empty() {
             self.is_streaming = false;
@@ -307,7 +430,7 @@ impl LogView {
             return;
         }
         self.is_streaming = true;
-        let (run, pod) = (self.run, self.pod.clone());
+        let run = self.run;
         let (all_containers, timestamps) = (self.container.is_none(), self.timestamps);
         let params = logs::stream_params(self.follow, timestamps, self.previous);
         let api = Api::<Pod>::namespaced(self.client.clone(), &self.namespace);
@@ -335,6 +458,7 @@ impl LogView {
         }
         let old = self.lines.len();
         logs::push_lines(&mut self.lines, arrived.lines);
+        logs::push_lines(&mut self.about, arrived.about);
         let dropped = logs::push_lines(&mut self.plain, arrived.plain);
         self.dropped += dropped;
         self.version += 1;
@@ -344,8 +468,8 @@ impl LogView {
         let longest = longest.and_then(|(index, n)| Some((index.checked_sub(dropped)?, n)));
         // All have to be looked at when the longest one went away.
         let from = if longest.is_some() { kept } else { 0 };
-        let new = self.plain.iter().enumerate().skip(from);
-        let new = new.map(|(index, line)| (index, logs::columns(line)));
+        let new = self.about.iter().enumerate().skip(from);
+        let new = new.map(|(index, about)| (index, about.columns));
         self.longest = longest.into_iter().chain(new).max_by_key(|(_, n)| *n);
         if let Some(pattern) = &self.pattern {
             let gone = self.search.drop_lines(dropped.min(old));
@@ -395,14 +519,20 @@ impl LogView {
     }
 
     fn save(&self, text: String, cx: &mut Cx) {
-        let name = logs::log_file_name(&self.pod);
+        let name = logs::log_file_name(match &self.of {
+            Of::Pod(pod) => pod,
+            Of::Workload(workload) => workload.shown_name(),
+        });
         cx.request(LogRequest::Save { name, text });
     }
 
     fn download_all(&mut self, cx: &mut Cx) {
         self.is_downloading = true;
+        let Of::Pod(pod) = &self.of else {
+            return self.download_workload(cx);
+        };
         let (client, namespace) = (self.client.clone(), self.namespace.clone());
-        let (pod, containers) = (self.pod.clone(), self.selected_containers());
+        let (pod, containers) = (pod.clone(), self.selected_containers());
         let all_containers = self.container.is_none();
         let (timestamps, previous) = (self.timestamps, self.previous);
         cx.start(DOWNLOAD, move |out: Out<M>| async move {
@@ -466,6 +596,9 @@ impl Model for LogView {
     type Request = LogRequest;
 
     fn start(&mut self, cx: &mut Cx) {
+        if let Of::Workload(_) = self.of {
+            self.watch_pods(cx);
+        }
         self.restart(cx);
     }
 
@@ -475,6 +608,7 @@ impl Model for LogView {
                 self.container = container;
                 self.restart(cx);
             }
+            M::PickPod(pod) => self.pick_pod(pod, cx),
             M::Follow(on) => {
                 self.follow = on;
                 self.restart(cx);
@@ -487,8 +621,18 @@ impl Model for LogView {
                 self.previous = on;
                 self.restart(cx);
             }
-            M::Clear => self.clear(),
-            M::Retry => self.restart(cx),
+            M::Clear => {
+                self.clear();
+                if let Of::Workload(workload) = &mut self.of {
+                    workload.forget_lines();
+                }
+            }
+            M::Retry => {
+                if let Of::Workload(_) = self.of {
+                    self.watch_pods(cx);
+                }
+                self.restart(cx);
+            }
 
             M::Search(query) => {
                 self.query = query;
@@ -532,7 +676,9 @@ impl Model for LogView {
                 Ok(containers) => {
                     self.container = logs::pick_container(self.initial.as_ref(), &containers);
                     self.containers = containers;
-                    self.stream(cx);
+                    if let Of::Pod(pod) = &self.of {
+                        self.stream(pod.clone(), cx);
+                    }
                 }
                 Err(e) => {
                     self.is_streaming = false;
@@ -541,8 +687,11 @@ impl Model for LogView {
             },
             M::Arrived(run, arrived) if run == self.run => self.add(arrived),
             M::Ended(run) if run == self.run => self.is_streaming = false,
+            M::Pods(pods) => self.pods_changed(pods, cx),
+            M::Loaded(run, loaded) if run == self.run => self.loaded(loaded, cx),
+            M::Batches(run, batches) if run == self.run => self.batches(batches, cx),
             // They are from a stream that was started again since.
-            M::Containers(..) | M::Arrived(..) | M::Ended(_) => {}
+            M::Containers(..) | M::Arrived(..) | M::Ended(_) | M::Loaded(..) | M::Batches(..) => {}
         }
     }
 }

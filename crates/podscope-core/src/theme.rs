@@ -85,9 +85,53 @@ pub fn palette(theme: Theme) -> &'static Palette {
     }
 }
 
+/// How many colors there are for the names of Pods.
+pub const POD_COLORS: usize = 8;
+
+/// The color of the name of a Pod before the lines of its log. Those with
+/// numbers next to each other are easy to tell apart.
+pub fn pod_color(theme: Theme, number: usize) -> u32 {
+    let colors: [u32; POD_COLORS] = match theme {
+        Theme::Dark => [
+            0x4cc2b4ff, 0xf58a5cff, 0x8fb0ffff, 0xd9d06aff, 0xf08bc0ff, 0x7fcf6bff, 0xc49bffff,
+            0xe8a33dff,
+        ],
+        Theme::Light => [
+            0x0b6f66ff, 0xa83808ff, 0x2f4fc0ff, 0x685a00ff, 0xa3216fff, 0x2c6e1cff, 0x7038b8ff,
+            0x8a5200ff,
+        ],
+    };
+    colors[number % POD_COLORS]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_of_pods_can_be_read_in_both_themes() {
+        let luminance = |color: u32| {
+            let [r, g, b, _] = color.to_be_bytes().map(|part| {
+                let part = f64::from(part) / 255.0;
+                match part {
+                    ..=0.04045 => part / 12.92,
+                    _ => ((part + 0.055) / 1.055).powf(2.4),
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        for theme in [Theme::Dark, Theme::Light] {
+            let palette = palette(theme);
+            for number in 0..POD_COLORS {
+                for behind in [palette.logs_bg, palette.logs_hover] {
+                    let color = luminance(pod_color(theme, number));
+                    let behind = luminance(behind);
+                    let contrast = (color.max(behind) + 0.05) / (color.min(behind) + 0.05);
+                    assert!(contrast >= 4.5, "{number}: {contrast}");
+                }
+            }
+        }
+    }
 
     /// The colours in the rule that starts with `selector`, by name.
     fn colours(selector: &str) -> Vec<(String, u32)> {

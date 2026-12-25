@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use podscope_kube::manifest::Opened;
+use podscope_kube::manifest::{self, Opened};
 use podscope_kube::portforward::ForwardRequest;
-use podscope_kube::{manifest, related};
+use podscope_kube::related::{self, Members};
 use serde_json::Value;
 
 use crate::actions::Action;
@@ -329,6 +329,20 @@ impl ObjectPanel {
                     out.send(PanelMessage::PodFound(pod.map(|pod| related::pod_id(&pod))));
                 });
             }
+            Command::LogsOfWorkload => match related::pods_of(&group, &kind, &row.object) {
+                Some(Members::Selected(namespace, pods)) => {
+                    cx.request(PanelRequest::OpenDock(DockRequest::WorkloadLogs {
+                        namespace,
+                        kind,
+                        name,
+                        pods,
+                    }));
+                }
+                _ => {
+                    let text = format!("{kind} {name} does not select any pods");
+                    self.status = Some((false, text));
+                }
+            },
             Command::Events => cx.request(PanelRequest::OpenDock(DockRequest::Events {
                 namespace,
                 kind,
@@ -969,6 +983,32 @@ spec:
         }
         let mut cx = run(&mut panel, Command::Copy("web".into()));
         assert!(matches!(&cx.take_requests()[..], [PanelRequest::Copy(text)] if text == "web"));
+    }
+
+    #[test]
+    fn the_logs_of_a_workload_open_with_its_selector() {
+        let mut panel = ObjectPanel::new(conn(), Place::native(true));
+        let run = |panel: &mut ObjectPanel, selector: serde_json::Value| {
+            let mut row = row("shop", "web");
+            row.object["spec"] = json!({"selector": selector});
+            let message = PanelMessage::Run {
+                group: "apps".into(),
+                kind: "Deployment".into(),
+                row,
+                command: Command::LogsOfWorkload,
+            };
+            send(panel, message).take_requests().pop()
+        };
+        match run(&mut panel, json!({"matchLabels": {"app": "web"}})) {
+            Some(PanelRequest::OpenDock(DockRequest::WorkloadLogs { kind, pods, .. })) => {
+                assert_eq!(kind, "Deployment");
+                assert_eq!(pods.match_labels.unwrap()["app"], "web");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(run(&mut panel, json!(null)).is_none());
+        let status = "Deployment web does not select any pods";
+        assert_eq!(panel.status, Some((false, status.into())));
     }
 
     #[test]

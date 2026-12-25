@@ -243,6 +243,7 @@ mod tests {
                 namespace: "shop".into(),
                 target: "web-1".into(),
                 kind_label: "Pod".into(),
+                pods: None,
                 container: None,
             });
             rsx! {

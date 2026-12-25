@@ -116,6 +116,32 @@ impl<'a> Test<'a> {
         logs
     }
 
+    /// The logs of a Deployment with these Pods, which have a container each.
+    fn workload_logs(&mut self, pods: &[&str]) -> Entity<Part<LogView>> {
+        self.tell(W::OpenDock(DockRequest::WorkloadLogs {
+            namespace: "shop".into(),
+            kind: "Deployment".into(),
+            name: "web".into(),
+            pods: Default::default(),
+        }));
+        let logs = self.cx.update(|cx| {
+            let frame = self.frame.read(cx);
+            let id = frame
+                .main()
+                .read(cx)
+                .model()
+                .dock
+                .active("test")
+                .unwrap()
+                .id;
+            let logs = frame.dock().read(cx).logs(id).unwrap();
+            logs.read(cx).part()
+        });
+        let pods: Vec<(&str, &[&str])> = pods.iter().map(|pod| (*pod, &["app"][..])).collect();
+        self.log(&logs, |logs| logs.test_pods(&pods));
+        logs
+    }
+
     fn log(&mut self, logs: &Entity<Part<LogView>>, message: impl FnOnce(&LogView) -> LogMessage) {
         self.act(|_, cx| {
             logs.update(cx, |logs, cx| {
@@ -292,6 +318,64 @@ fn only_the_newest_log_lines_are_laid_out(cx: &mut TestAppContext) {
         assert!(window.try_find(("log-line", last - 100)).is_none());
         assert!(window.try_find(("log-line", 1usize)).is_none());
     });
+}
+
+#[gpui_kit::test]
+fn lines_of_a_workload_start_with_their_pod(cx: &mut TestAppContext) {
+    let mut test = Test::new(cx);
+    let long = "a-very-long-name-of-a-workload-7d9f8c6b5d-x2k4z";
+    let logs = test.workload_logs(&["web-1", long]);
+    let of_long = format!("{long}/app");
+    test.log(&logs, |logs| {
+        logs.test_loaded(&[("web-1/app", &[(2, "b")]), (&of_long, &[(1, "a")])])
+    });
+    test.act(|window, _| {
+        let label = |line: usize| window.find(("log-line", line)).label().map(str::to_string);
+        let short = "a-very-long-name-of-…ad-7d9f8c6b5d-x2k4z";
+        assert_eq!(label(0), Some(format!("{short} │ a")));
+        assert_eq!(label(1).as_deref(), Some("web-1 │ b"));
+        // Only a name that is cut needs a hint.
+        assert!(window.try_find(("log-pod", 0usize)).is_some());
+        assert!(window.try_find(("log-pod", 1usize)).is_none());
+        assert!(window.try_find("logs-hint").is_none());
+    });
+    test.press("tab");
+    test.click("log-lines");
+    test.press("ctrl-a");
+    test.press("ctrl-c");
+    let copied = format!("{long} │ a\nweb-1 │ b");
+    assert_eq!(test.copied(), Some(copied));
+}
+
+#[gpui_kit::test]
+fn one_pod_of_a_workload_can_be_chosen(cx: &mut TestAppContext) {
+    let mut test = Test::new(cx);
+    let logs = test.workload_logs(&["web-1", "web-2"]);
+    test.log(&logs, |logs| {
+        logs.test_loaded(&[("web-1/app", &[(1, "a")]), ("web-2/app", &[(2, "b")])])
+    });
+    test.click("pod");
+    // The first entry is for all of them.
+    for key in ["down", "down", "down", "enter"] {
+        test.press(key);
+    }
+    let pod = test.see_logs(&logs, |logs| logs.pod().map(str::to_string));
+    assert_eq!(pod.as_deref(), Some("web-2"));
+    test.log(&logs, |logs| {
+        logs.test_loaded(&[("web-2/app", &[(2, "b")])])
+    });
+    test.act(|window, _| {
+        assert_eq!(window.find(("log-line", 0usize)).label(), Some("b"));
+    });
+    // The view says when it has nothing to show.
+    test.log(&logs, |logs| logs.test_pods(&[]));
+    test.act(|window, _| {
+        let hint = window.find("logs-hint").label().map(str::to_string);
+        assert!(hint.unwrap().starts_with("web-2 is gone."));
+    });
+    // The logs of a Pod have no such choice.
+    test.logs();
+    assert!(!test.is_there("pod"));
 }
 
 #[gpui_kit::test]

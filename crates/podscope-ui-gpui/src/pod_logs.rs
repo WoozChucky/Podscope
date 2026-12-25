@@ -1,4 +1,4 @@
-//! The logs of a Pod in a tab of the dock, drawn from [`podscope_core::log_view`].
+//! The logs of a Pod or a workload in a tab of the dock, drawn from [`podscope_core::log_view`].
 //! Only the lines in view are laid out.
 
 use std::ops::Range;
@@ -16,17 +16,18 @@ use gpui_kit::*;
 use podscope_core::dock::DockTab;
 use podscope_core::k8s::ClusterConn;
 use podscope_core::log_view::{
-    LogMessage as M, LogRequest, LogView, ALL_CONTAINERS, CONTAINER_HINT,
+    LogMessage as M, LogRequest, LogView, ALL_CONTAINERS, ALL_PODS, CONTAINER_HINT, POD_HINT,
 };
 use podscope_core::logs::{self, Piece};
 use podscope_core::notice;
 use podscope_core::selection::Place;
-use podscope_core::theme::Palette;
+use podscope_core::theme::{palette, pod_color};
+use podscope_settings::Theme;
 
 use crate::dock::follow_mouse;
 use crate::part::Part;
-use crate::theme::colors;
-use crate::widgets::{button, column, dot, row, selectable, Secondary};
+use crate::theme::{colors, current};
+use crate::widgets::{button, column, dot, hint, row, selectable, Secondary};
 
 /// Where the keys for the lines work.
 pub const CONTEXT: &str = "Logs";
@@ -53,7 +54,11 @@ impl PodLogs {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let model = LogView::new(conn.client, &tab.namespace, &tab.target, tab.container);
+        let (client, namespace, name) = (conn.client, &tab.namespace, &tab.target);
+        let model = match tab.pods {
+            Some(pods) => LogView::of_workload(client, namespace, &tab.kind_label, name, pods),
+            None => LogView::new(client, namespace, name, tab.container),
+        };
         let lines = UniformListScrollHandle::new();
         let scrolled = lines.clone();
         let logs = cx.new(|cx| {
@@ -143,6 +148,7 @@ impl PodLogs {
             .pb(px(8.0))
             .text_size(px(12.0))
             .text_color(rgba(p.text_secondary))
+            .when(model.has_pods(), |this| this.child(self.pod_choice(model)))
             .when(!model.containers.is_empty(), |this| {
                 this.child(self.container_choice(model))
             })
@@ -173,6 +179,37 @@ impl PodLogs {
                     .tooltip("Clear logs")
                     .on_click(self.sends(|_| M::Clear)),
             )
+    }
+
+    fn pod_choice(&self, model: &LogView) -> impl IntoElement {
+        let shown = model.pod().map(logs::short_name);
+        let logs = self.logs.clone();
+        button("pod", shown.unwrap_or_else(|| ALL_PODS.into()))
+            .secondary()
+            .max_w(px(340.0))
+            .dropdown_caret(true)
+            .tooltip(model.pod().unwrap_or(POD_HINT).to_string())
+            .dropdown_menu(move |menu, _, cx| {
+                let model = logs.read(cx).model();
+                let item = |label: String, name: Option<String>| {
+                    let logs = logs.clone();
+                    let is_shown = name.as_deref() == model.pod();
+                    let item = PopupMenuItem::new(label).checked(is_shown);
+                    item.on_click(move |_, _, cx| {
+                        let name = name.clone();
+                        logs.update(cx, |logs, cx| logs.send(M::PickPod(name), cx));
+                    })
+                };
+                let menu = menu.scrollable(true).max_h(px(400.0));
+                let menu = menu.item(item(ALL_PODS.into(), None));
+                model.pods().into_iter().fold(menu, |menu, pod| {
+                    let label = match pod.is_gone {
+                        true => format!("{} (gone)", pod.name),
+                        false => pod.name.clone(),
+                    };
+                    menu.item(item(label, Some(pod.name)))
+                })
+            })
     }
 
     fn container_choice(&self, model: &LogView) -> impl IntoElement {
@@ -307,6 +344,20 @@ impl PodLogs {
             )
     }
 
+    fn pods_hint(&self, text: String, cx: &Context<Self>) -> impl IntoElement {
+        let text_color = rgba(colors(cx).text_dimmed);
+        div()
+            .id("logs-hint")
+            .test_support()
+            .role(Role::Status)
+            .aria_label(text.clone())
+            .flex_none()
+            .pb(px(8.0))
+            .text_size(px(12.0))
+            .text_color(text_color)
+            .child(text)
+    }
+
     // ----------------------------------------------------------- the lines ---
 
     fn visible_lines(
@@ -321,12 +372,23 @@ impl PodLogs {
         // Room for some letters that are wider than they should be.
         let width = letter_width(&font, FONT_SIZE, window) * (model.longest() + 4) as f32;
         let lines = range.map(|shown| {
-            let line = Line::new(model.pieces(shown), &font, p, window);
+            let line = Line::new(model.pieces(shown), &font, current(cx), window);
             let marked = model.selected(shown, line.length());
             let marked = marked.map(|marked| line.x(marked.start)..line.x(marked.end));
             let active = line.active.clone();
             let active = active.map(|found| line.shaped_x(found.start)..line.shaped_x(found.end));
             let text = line.shaped.text.clone();
+            let cut_name = model.cut_name(shown).map(|name| {
+                let width = line.x(logs::short_name(name).len());
+                let place = div()
+                    .id(("log-pod", shown))
+                    .test_support()
+                    .absolute()
+                    .left_0()
+                    .top_0();
+                let place = place.h(LINE_HEIGHT).w(width);
+                place.tooltip(hint(name.to_string()))
+            });
             let paint = move |bounds: Bounds<Pixels>, _, window: &mut Window, cx: &mut App| {
                 let origin = bounds.origin;
                 let shaped = &line.shaped;
@@ -350,11 +412,13 @@ impl PodLogs {
                 .test_support()
                 .role(Role::ListItem)
                 .aria_label(text)
+                .relative()
                 .h(LINE_HEIGHT)
                 .min_w_full()
                 .w(width)
                 .hover(|style| style.bg(rgba(p.logs_hover)))
                 .child(canvas(|_, _, _| (), paint).size_full())
+                .children(cut_name)
                 .into_any_element()
         });
         lines.collect()
@@ -368,7 +432,7 @@ impl PodLogs {
         let inside = position - handle.bounds().origin - handle.offset();
         let shown = (inside.y / LINE_HEIGHT).max(0.0) as usize;
         let shown = shown.min(last);
-        let line = Line::new(model.pieces(shown), &mono(cx), colors(cx), window);
+        let line = Line::new(model.pieces(shown), &mono(cx), current(cx), window);
         Some(Place {
             line: shown,
             column: line.column_at(inside.x),
@@ -499,6 +563,7 @@ impl Render for PodLogs {
             .size_full()
             .child(self.toolbar(model, cx))
             .children(model.error.as_ref().map(|text| self.error(text, cx)))
+            .children(model.hint().map(|text| self.pods_hint(text, cx)))
             .child(self.lines(model.len(), cx))
     }
 }
@@ -551,7 +616,7 @@ struct Line {
 }
 
 impl Line {
-    fn new(pieces: Vec<Piece>, font: &Font, p: &Palette, window: &Window) -> Self {
+    fn new(pieces: Vec<Piece>, font: &Font, theme: Theme, window: &Window) -> Self {
         let (mut text, mut runs) = (String::new(), Vec::new());
         let (mut tabs, mut active) = (Vec::new(), None::<Range<usize>>);
         let (mut byte, mut column) = (0, 0);
@@ -579,7 +644,7 @@ impl Line {
                 active = Some(from..text.len());
             }
             if text.len() > start {
-                runs.push(run(&piece, text.len() - start, font, p));
+                runs.push(run(&piece, text.len() - start, font, theme));
             }
         }
         let system = window.text_system();
@@ -625,14 +690,17 @@ impl Line {
 }
 
 /// How a piece of a line looks.
-fn run(piece: &Piece, len: usize, font: &Font, p: &Palette) -> TextRun {
+fn run(piece: &Piece, len: usize, font: &Font, theme: Theme) -> TextRun {
+    let p = palette(theme);
     let of = |[r, g, b]: [u8; 3]| rgba(u32::from_be_bytes([r, g, b, 0xff]));
     let style = piece.style.unwrap_or_default();
-    let normal = match (piece.ts, piece.hl) {
-        (true, _) => rgba(p.text_primary),
-        (false, true) => rgba(p.on_accent),
-        (false, false) => rgba(p.logs_fg),
-    };
+    let normal = rgba(match (piece.ts, piece.hl, piece.role) {
+        (true, ..) => p.text_primary,
+        (false, true, _) => p.on_accent,
+        (false, false, logs::Role::Text) => p.logs_fg,
+        (false, false, logs::Role::Pod(number)) => pod_color(theme, number),
+        (false, false, logs::Role::Note) => p.text_dimmed,
+    });
     let mut color: Hsla = style.fg.map_or(normal, of).into();
     if style.dim {
         color = color.opacity(0.5);

@@ -50,6 +50,7 @@ fn is_change(command: &Command) -> bool {
         Command::Details
         | Command::Logs(_)
         | Command::LogsOfOnePod
+        | Command::LogsOfWorkload
         | Command::Events
         | Command::Jump(_)
         | Command::OnlyNamespace
@@ -73,7 +74,9 @@ fn needs(command: &Command, resource: &ApiResource, version: Option<&str>) -> Ve
         },
         Command::Terminal(_) => stream_needs("exec", On::Object, version),
         Command::Logs(_) => vec![Need::of_pod("get", "log", On::Object)],
-        Command::LogsOfOnePod => vec![Need::of_pod("get", "log", On::Namespace)],
+        Command::LogsOfOnePod | Command::LogsOfWorkload => {
+            vec![Need::of_pod("get", "log", On::Namespace)]
+        }
         Command::Details
         | Command::Events
         | Command::Jump(_)

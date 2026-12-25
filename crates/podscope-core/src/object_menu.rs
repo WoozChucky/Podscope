@@ -143,8 +143,10 @@ pub enum Command {
     Request(What),
     Logs(Option<String>),
     Terminal(Option<String>),
-    /// Logs of one of the pods of a workload.
+    /// Logs of one of the pods of a workload, in the web view.
     LogsOfOnePod,
+    /// Logs of all pods of a workload.
+    LogsOfWorkload,
     Events,
     Jump(Jump),
     OnlyNamespace,
@@ -330,7 +332,10 @@ pub fn entries(
         }
         connect.push(item("Port Forward…", Command::Request(What::ForwardPod)));
     } else if is_workload && main_window {
-        connect.push(item("Logs of One Pod", Command::LogsOfOnePod));
+        connect.push(match place.native {
+            true => item("Logs", Command::LogsOfWorkload),
+            false => item("Logs of One Pod", Command::LogsOfOnePod),
+        });
     }
     if (group, kind) == ("", "Service") && pods.is_some() {
         let ports = related::service_ports(&row.object);
@@ -488,7 +493,7 @@ pub fn tool_icon(command: &Command) -> Option<ToolIcon> {
     use IconName as I;
     Some(ToolIcon::Named(match command {
         Command::AskAi(_) => return Some(ToolIcon::Assistant),
-        Command::Logs(_) | Command::LogsOfOnePod => I::Logs,
+        Command::Logs(_) | Command::LogsOfOnePod | Command::LogsOfWorkload => I::Logs,
         Command::Terminal(_) => I::Terminal,
         Command::OpenUrl(_) => I::Browser,
         Command::Copy(_) => I::Copy,
@@ -938,6 +943,17 @@ mod tests {
                 "Events",
             ]
         );
+        // The native interface has the logs of all its Pods.
+        let object = json!({"spec": {"selector": {"matchLabels": {"app": "web"}}}});
+        for kind in ["Deployment", "StatefulSet", "DaemonSet", "ReplicaSet"] {
+            let row = row("shop", "web", object.clone());
+            let discovery = DiscoveryCache::default();
+            let of = |place| entries("dev", &discovery, "apps", kind, &row, place);
+            let logs = Entry::Item("Logs".into(), Command::LogsOfWorkload);
+            assert!(of(Place::native(true)).contains(&logs), "{kind}");
+            assert!(!of(Place::native(false)).contains(&logs), "{kind}");
+            assert!(!of(Place::web(true)).contains(&logs), "{kind}");
+        }
         let node = labels("", "Node", json!({"spec": {"unschedulable": true}}), true);
         assert_eq!(node[3..7], ["Uncordon…", "Drain…", "-", "Show Pods"]);
 

@@ -17,10 +17,10 @@ use crate::ansi::{self, Style};
 /// Lines kept in the viewer before the oldest are dropped.
 pub const MAX_LINES: usize = 50_000;
 /// Lines from before the viewer opened that a stream starts with.
-const TAIL_LINES: i64 = 2000;
+pub(crate) const TAIL_LINES: i64 = 2000;
 /// Cap for the Download → All Logs fetch, so a months-old pod doesn't pull
 /// an unbounded stream into memory.
-const ALL_LOGS_LIMIT: i64 = 50_000;
+pub(crate) const ALL_LOGS_LIMIT: i64 = 50_000;
 
 /// Shown when there is no container to stream.
 pub const NO_CONTAINERS: &str = "This pod has no containers to show logs for.";
@@ -203,6 +203,33 @@ pub fn match_scroll_top(line_idx: usize, line_height: f64, viewport_height: f64)
 
 // ---------------------------------------------------------------- layout
 
+/// What a fragment of a line is, apart from the timestamp.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Role {
+    #[default]
+    Text,
+    /// The name of the Pod that the line is from, with the number of its color.
+    Pod(usize),
+    /// Said by the viewer, not by a container.
+    Note,
+}
+
+/// What stands between the name of a Pod and its line.
+pub const PREFIX_END: &str = " │ ";
+/// Names of Pods that are longer than this are cut when they are drawn.
+const MAX_PREFIX: usize = 40;
+
+/// A name that is short enough to stand before each line. The start tells the
+/// workload and the end tells the Pod, so the middle goes.
+pub fn short_name(name: &str) -> String {
+    // Names in Kubernetes are ASCII. Anything else is not worth cutting.
+    if name.len() <= MAX_PREFIX || !name.is_ascii() {
+        return name.to_string();
+    }
+    let end = name.len() - (MAX_PREFIX / 2 - 1);
+    format!("{}…{}", &name[..MAX_PREFIX / 2], &name[end..])
+}
+
 /// One rendered fragment of a log line: plain text plus where it came from
 /// (the timestamp prefix or the ANSI-styled content) and whether it falls
 /// inside a search match.
@@ -214,6 +241,7 @@ pub struct Piece {
     pub style: Option<Style>,
     /// Part of the timestamp prefix (drawn with its own look).
     pub ts: bool,
+    pub role: Role,
     /// Inside a search match.
     pub hl: bool,
     /// Inside the *active* match (gets the outline).
@@ -222,7 +250,7 @@ pub struct Piece {
 
 /// Does `tok` look like the RFC 3339 timestamp the API prepends when
 /// `timestamps: true` is requested (`2026-12-21T14:32:05.123456789Z`)?
-fn looks_like_ts(tok: &str) -> bool {
+pub(crate) fn looks_like_ts(tok: &str) -> bool {
     let b = tok.as_bytes();
     b.len() >= 11
         && b[..4].iter().all(|c| c.is_ascii_digit())
@@ -251,6 +279,17 @@ fn shorten_ts(tok: &str) -> String {
     format!("{}.{}{}", &tok[..dot], &rest[..3], &rest[digits..])
 }
 
+/// The timestamp is not part of the text that a line is searched for when it is
+/// not shown. The API puts exactly one space after it.
+pub(crate) fn without_ts(raw: &str) -> &str {
+    let (ts, rest) = raw.split_once(' ').unwrap_or((raw, ""));
+    if looks_like_ts(ts) {
+        rest
+    } else {
+        raw
+    }
+}
+
 /// Build the render fragments for one raw log line. With `ts_on`, the
 /// leading RFC 3339 timestamp token is split off and rendered shortened to
 /// milliseconds; the rest is parsed into ANSI-styled content spans.
@@ -262,6 +301,21 @@ fn shorten_ts(tok: &str) -> String {
 /// the timestamp are not highlighted (the shortened rendering would not
 /// line up with the match offsets); they still count for navigation.
 pub fn layout_line(
+    raw: &str,
+    ts_on: bool,
+    matches: &[Match],
+    active: Option<(usize, usize)>,
+) -> Vec<Piece> {
+    layout_line_of(None, raw, ts_on, matches, active)
+}
+
+/// Like [`layout_line`], for a line that starts with the name of its Pod, which
+/// has a color. `matches` count from the start of the full name.
+///
+/// Matches inside a name that is cut are not highlighted, like those inside the
+/// timestamp.
+pub fn layout_line_of(
+    pod: Option<(&str, usize)>,
     raw: &str,
     ts_on: bool,
     matches: &[Match],
@@ -286,23 +340,44 @@ pub fn layout_line(
         (None, raw, 0)
     };
 
-    // Base pieces: the timestamp (if split off) plus one piece per ANSI
-    // span. `plain_len` is how many characters of the *plain* line the
-    // piece covers (the shortened timestamp renders shorter than its plain
-    // counterpart, hence the separate field).
+    // Base pieces: the name of the Pod, the timestamp (if split off) plus one
+    // piece per ANSI span. `plain_len` is how many characters of the *plain*
+    // line the piece covers (the shortened timestamp renders shorter than its
+    // plain counterpart, hence the separate field).
     struct Base {
         text: String,
         style: Option<Style>,
         ts: bool,
+        role: Role,
         plain_len: usize,
+        /// Not the text of the plain line, but a shorter one.
+        cut: bool,
     }
     let mut base: Vec<Base> = Vec::new();
+    if let Some((name, color)) = pod {
+        let short = short_name(name);
+        for (cut, text, plain_len, role) in [
+            (short != name, short, name.len(), Role::Pod(color)),
+            (false, PREFIX_END.into(), PREFIX_END.len(), Role::Note),
+        ] {
+            base.push(Base {
+                text,
+                style: None,
+                ts: false,
+                role,
+                plain_len,
+                cut,
+            });
+        }
+    }
     if let Some(ts) = ts {
         base.push(Base {
             text: format!("{} ", shorten_ts(ts)),
             style: None,
             ts: true,
+            role: Role::Text,
             plain_len: content_off,
+            cut: true,
         });
     }
     for span in ansi::spans(content_raw) {
@@ -311,7 +386,9 @@ pub fn layout_line(
             text: span.text,
             style: Some(span.style),
             ts: false,
+            role: Role::Text,
             plain_len,
+            cut: false,
         });
     }
     let plain_len: usize = base.iter().map(|b| b.plain_len).sum();
@@ -333,16 +410,17 @@ pub fn layout_line(
         }
     }
 
-    // Split each piece at flag-run boundaries (timestamps are never
-    // highlighted — see fn doc).
+    // Split each piece at flag-run boundaries (timestamps and names that are
+    // cut are never highlighted — see fn doc).
     let mut pieces: Vec<Piece> = Vec::new();
     let mut cursor = 0usize;
     for b in base {
-        if b.ts {
+        if b.cut {
             pieces.push(Piece {
                 text: b.text,
                 style: None,
-                ts: true,
+                ts: b.ts,
+                role: b.role,
                 hl: false,
                 active: false,
             });
@@ -361,6 +439,7 @@ pub fn layout_line(
                 text: text[i..j].to_string(),
                 style: b.style,
                 ts: false,
+                role: b.role,
                 hl: f > 0,
                 active: f == 2,
             });
@@ -375,7 +454,7 @@ pub fn layout_line(
 
 /// Append lines to a buffer and drop the oldest above the line cap. Returns how
 /// many were dropped.
-pub fn push_lines(buffer: &mut Vec<String>, lines: impl IntoIterator<Item = String>) -> usize {
+pub fn push_lines<T>(buffer: &mut Vec<T>, lines: impl IntoIterator<Item = T>) -> usize {
     buffer.extend(lines);
     let drop = buffer.len().saturating_sub(MAX_LINES);
     buffer.drain(..drop);
@@ -431,7 +510,7 @@ pub fn selected_containers(selected: Option<String>, containers: &[String]) -> V
 
 /// Log selection includes init and ephemeral containers too; the terminal's
 /// separate selector still only offers regular containers.
-fn log_container_names(pod: &Pod) -> Vec<String> {
+pub(crate) fn log_container_names(pod: &Pod) -> Vec<String> {
     let Some(spec) = &pod.spec else {
         return Vec::new();
     };
@@ -861,6 +940,35 @@ mod tests {
         assert!(ps[0].ts && !ps[0].hl && !ps[0].active);
         assert_eq!(ps[1].text, "hello");
         assert!(!ps[1].hl);
+    }
+
+    #[test]
+    fn the_name_of_the_pod_comes_first_and_can_be_searched() {
+        let raw = "2026-12-21T14:32:05.123456789Z ready";
+        let plain = format!("web-1 │ {raw}");
+        let found = |query| {
+            let lines = std::slice::from_ref(&plain);
+            compute_search_state(query, false, false, false, lines).matches
+        };
+        let pod = Some(("web-1", 3));
+        let pieces = layout_line_of(pod, raw, true, &found("web"), None);
+        let texts: Vec<&str> = pieces.iter().map(|p| p.text.as_str()).collect();
+        let time = "2026-12-21T14:32:05.123Z ";
+        assert_eq!(texts, ["web", "-1", " │ ", time, "ready"]);
+        assert!(pieces[0].hl && !pieces[1].hl && pieces[3].ts);
+        assert_eq!((pieces[0].role, pieces[4].role), (Role::Pod(3), Role::Text));
+        let pieces = layout_line_of(pod, raw, true, &found("ready"), None);
+        assert!(pieces.last().unwrap().hl);
+
+        // A match still points at the right letters after a name that was cut.
+        let name = "a-very-long-name-of-a-workload-7d9f8c6b5d-x2k4z";
+        assert_eq!(short_name(name), "a-very-long-name-of-…ad-7d9f8c6b5d-x2k4z");
+        let plain = format!("{name} │ ready");
+        let lines = std::slice::from_ref(&plain);
+        let matches = compute_search_state("ready", false, false, false, lines).matches;
+        let pieces = layout_line_of(Some((name, 0)), "ready", false, &matches, None);
+        assert_eq!(pieces[0].text, short_name(name));
+        assert!(pieces[2].hl && pieces[2].text == "ready");
     }
 
     #[test]

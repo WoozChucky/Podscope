@@ -1,5 +1,7 @@
 //! The tabs at the bottom of the window: logs, terminals and events.
 
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
+
 /// What a dock tab shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DockTabKind {
@@ -15,10 +17,14 @@ pub struct DockTab {
     pub context: String,
     pub kind: DockTabKind,
     pub namespace: String,
-    /// Pod name (Logs / Terminal) or resource name (Events).
+    /// Pod name (Logs / Terminal) or resource name (Events, and Logs of a
+    /// workload).
     pub target: String,
-    /// GVK kind of the resource, for Events tabs (empty otherwise).
+    /// GVK kind of the resource, for Events tabs and Logs of a workload (empty
+    /// otherwise).
     pub kind_label: String,
+    /// Which Pods belong to the workload, for Logs of all of them.
+    pub pods: Option<LabelSelector>,
     /// The container that was picked, for Logs and Terminal tabs.
     pub container: Option<String>,
 }
@@ -67,6 +73,13 @@ pub enum DockRequest {
         namespace: String,
         pod: String,
         container: Option<String>,
+    },
+    /// The logs of all Pods of a workload.
+    WorkloadLogs {
+        namespace: String,
+        kind: String,
+        name: String,
+        pods: LabelSelector,
     },
     Terminal {
         namespace: String,
@@ -225,12 +238,22 @@ impl Dock {
 
 impl DockTab {
     fn new(context: &str, request: DockRequest) -> Self {
+        let mut selector = None;
         let (kind, namespace, target, kind_label, container) = match request {
             DockRequest::Logs {
                 namespace,
                 pod,
                 container,
             } => (DockTabKind::Logs, namespace, pod, String::new(), container),
+            DockRequest::WorkloadLogs {
+                namespace,
+                kind,
+                name,
+                pods,
+            } => {
+                selector = Some(pods);
+                (DockTabKind::Logs, namespace, name, kind, None)
+            }
             DockRequest::Terminal {
                 namespace,
                 pod,
@@ -252,6 +275,7 @@ impl DockTab {
             namespace,
             target,
             kind_label,
+            pods: selector,
             container,
         }
     }
@@ -288,6 +312,25 @@ mod tests {
         assert_eq!(dock.active("home").unwrap().id, 1);
         dock.close(3);
         assert!(dock.active("work").is_none());
+    }
+
+    #[test]
+    fn the_logs_of_a_workload_are_not_those_of_a_pod_with_its_name() {
+        let mut dock = Dock::default();
+        let workload = |kind: &str| DockRequest::WorkloadLogs {
+            namespace: "default".into(),
+            kind: kind.into(),
+            name: "a".into(),
+            pods: LabelSelector::default(),
+        };
+        dock.open("home", logs("a"));
+        dock.open("home", workload("Deployment"));
+        dock.open("home", workload("StatefulSet"));
+        dock.open("home", workload("Deployment"));
+        assert_eq!(ids(&dock), [1, 2, 3]);
+        let tab = dock.active("home").unwrap();
+        assert_eq!((tab.id, tab.kind), (2, DockTabKind::Logs));
+        assert!(tab.pods.is_some() && dock.tabs[0].pods.is_none());
     }
 
     #[test]
