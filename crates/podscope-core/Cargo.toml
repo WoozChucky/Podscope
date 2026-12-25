@@ -43,6 +43,8 @@ futures = "0.3"
 serde_json = "1"
 # maintained fork of the deprecated serde_yaml, for the resource YAML view
 serde_yaml_ng = "0.10"
+# compares the lines of a review
+similar = { version = "2.7", default-features = false }
 anyhow = "1"
 vte = "0.15"
 # keyboard_types::Key is used in the terminal key encoder's public signature;

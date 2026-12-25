@@ -7924,6 +7924,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "serde_yaml_ng",
+ "similar",
  "tokio",
  "url",
  "vte",

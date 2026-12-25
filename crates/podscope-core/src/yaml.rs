@@ -58,7 +58,7 @@ fn quote_end(text: &str, quote: char, from: usize) -> Option<usize> {
 }
 
 /// The length of the key that `text` starts with, if a colon follows it.
-fn key_len(text: &str) -> Option<usize> {
+pub(crate) fn key_len(text: &str) -> Option<usize> {
     let ends_key = |rest: &str| {
         let after = rest.strip_prefix(':');
         after.is_some_and(|after| after.is_empty() || after.starts_with([' ', '\t']))
