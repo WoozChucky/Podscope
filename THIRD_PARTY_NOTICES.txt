@@ -6362,6 +6362,7 @@ Apache License 2.0
   - scopeguard 1.2.0 (https://github.com/bluss/scopeguard)
   - shellexpand 3.1.2 (https://gitlab.com/ijackson/rust-shellexpand)
   - similar 2.7.0 (https://github.com/mitsuhiko/similar)
+  - similar 3.3.0 (https://github.com/mitsuhiko/similar)
   - simplecss 0.2.2 (https://github.com/linebender/simplecss)
   - smallvec 1.16.7 (https://github.com/smallvec/smallvec)
   - smol 2.0.2 (https://github.com/smol-rs/smol)
